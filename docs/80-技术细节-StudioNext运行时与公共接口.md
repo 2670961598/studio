@@ -2992,6 +2992,8 @@ declare function openLedgerReadonly(o: ReadOnlyLedgerOpen): Result<ReadOnlyLedge
 
 〔事实〕现状 `merge-lease` 是进程内 TTL + 每拍续租 + 死主回收（`engine/merge/merge-lease.ts`）；跨进程归后续刀（`EngineConfig.mergeLeaseTtlMs` 注释）。本卷把它登记为 §12 未证项。
 
+〔注记 2026-11-28 / ARCH-01〕跨进程写者 fencing 最小可验收切片已落仓（见 `docs/quality/writer-fencing.md`）：在 `packages/store/src/writer-lease.ts` 与 `fencing/` 上实现持久化单调 `FenceToken`（`daemon_kv`）、TTL 续期、SQLite 全写口事务内代次校验，并覆盖平台网关写（含 LocalFile 目标根高水位）与公司 git 提交（`company-commit`/`reports-commit` + `StudioNext-Fence-Token` 高水位）及回执未知审计；本注记不改写上文规范原文与历史事实，完整 `WriterLeasePort` 端口化及 PRB-14 主表收口另按流程办理。
+
 ### 8.6 时间、ID、随机的注入
 
 | 依赖 | 注入点 | 现状 | 约束 |

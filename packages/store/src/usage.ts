@@ -20,6 +20,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { configInvalid, UlidSchema } from '@studio-next/contract'
 import { z } from 'zod'
 import { assertRecord, optNum, str, type SqlRow } from './row-helpers.ts'
+import { runAtomic } from './ledger/shared.ts'
 
 /** 'YYYY-MM-DD'（真日历日校验——R1 日键；pricing.isCalendarDate 同式） */
 const USAGE_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
@@ -216,8 +217,7 @@ export function createUsageFace(db: DatabaseSync): UsageFace {
       configInvalid('store/usage-daily:invalid', 'replaceUsageDaily 的 rows 须为数组（core.foldUsageDaily 产物+daemon 补 id/updated_at）')
     }
     const checked = rows.map((row) => assertRecord(UsageDailyRecordSchema, row, 'store/usage-daily:invalid'))
-    db.exec('BEGIN')
-    try {
+    runAtomic(db, 'replace_usage_daily', () => {
       db.prepare('DELETE FROM usage_daily WHERE company = ?').run(company)
       const ins = db.prepare(
         `INSERT INTO usage_daily (
@@ -249,11 +249,7 @@ export function createUsageFace(db: DatabaseSync): UsageFace {
           r.updated_at,
         )
       }
-      db.exec('COMMIT')
-    } catch (err) {
-      db.exec('ROLLBACK')
-      throw err
-    }
+    })
     const row = db.prepare('SELECT COUNT(*) AS n FROM usage_daily WHERE company = ?').get(company) as { n: unknown }
     return { rows: Number(row.n) }
   }

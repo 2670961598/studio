@@ -63,7 +63,7 @@ import {
 } from './order.ts'
 import { applyOps, restoreSnapshots, snapshotPaths } from './workspace.ts'
 import type { PathSnapshot } from './workspace.ts'
-import type { CommitEvidence, GitStatusEntry, OrgChangeOrder, SoleWriterAudit } from './types.ts'
+import type { ApplyOptions, CommitEvidence, CommitFenceGrant, GitCommit, GitStatusEntry, OrgChangeOrder, SoleWriterAudit } from './types.ts'
 
 // ───────────────────────── 出口面（唯一编排入口 + 只读审计） ─────────────────────────
 
@@ -78,12 +78,12 @@ import type { CommitEvidence, GitStatusEntry, OrgChangeOrder, SoleWriterAudit } 
  * 结果三态见 {@link CommitEvidence.status}：`committed`（本次恰一个 commit）／`replayed`
  * （同单号同摘要：返回既有 commit，**零新副作用**）／`unchanged`（字节无变化：不造空 commit）。
  */
-export async function applyOrgChangeOrder(companyDir: string, orderInput: unknown, options: { readonly onAudit?: (audit: SoleWriterAudit) => void } = {}): Promise<CommitEvidence> {
+export async function applyOrgChangeOrder(companyDir: string, orderInput: unknown, options: ApplyOptions = {}): Promise<CommitEvidence> {
   const order = parseOrgChangeOrder(orderInput)
   for (const op of order.ops) assertWritableCompanyPath(op.path)
   const dir = await resolveCompanyDir(companyDir)
   for (const op of order.ops) await assertNoSymlinkEscape(dir, op.path)
-  return withDirLock(dir, () => commitOrder(dir, order, options.onAudit))
+  return withDirLock(dir, () => commitOrder(dir, order, options))
 }
 
 /** 只读巡检：旁路写审计报告（零写；不因发现而抛错——由调用方决定拒/报） */
@@ -101,15 +101,41 @@ export * from './types.ts'
 
 // ───────────────────────── 编排内核 ─────────────────────────
 
-async function commitOrder(dir: string, order: OrgChangeOrder, onAudit: ((audit: SoleWriterAudit) => void) | undefined): Promise<CommitEvidence> {
+/** 从 git log 提取历史已提交的最高写者围栏代次（无则 0） */
+export function maxCommittedFenceToken(commits: readonly GitCommit[]): number {
+  let max = 0
+  for (const commit of commits) {
+    const parsed = parseCommitMessage(commit.message)
+    if (parsed.fenceToken !== null && parsed.fenceToken > max) max = parsed.fenceToken
+  }
+  return max
+}
+
+async function commitOrder(dir: string, order: OrgChangeOrder, options: ApplyOptions): Promise<CommitEvidence> {
+  const { onAudit, fence } = options
+  // 前置零（ARCH-01 写者围栏）：写前校验本写者代次仍有效（旧代次/过期在触碰工作树前即拒）
+  let fenceGrant: CommitFenceGrant | undefined
+  if (fence !== undefined) {
+    fenceGrant = fence.assertCurrent('company-commit:pre-write')
+  }
   // 前置一：公司目录必须**自己就是**工作树根（防把上级仓库当公司目录提交）
   await assertCompanyWorkTreeRoot(dir)
   const digest = orderDigest(order)
   const paths = orderPaths(order)
-  const message = renderCommitMessage(order)
+  const message = renderCommitMessage(order, fenceGrant?.token)
   const audit = await assertSoleWriter(dir)
   if (onAudit !== undefined) onAudit(audit)
-  const replay = findOrderCommit(await readLog(dir), order.orderId)
+  const history = await readLog(dir)
+  if (fenceGrant !== undefined) {
+    const highWater = maxCommittedFenceToken(history)
+    if (fenceGrant.token < highWater) {
+      commitRejected(
+        'company-commit/fence-stale',
+        `挂单写者代次 token=${fenceGrant.token} < 公司仓历史最高围栏代次 ${highWater}（fail-closed 拒写）`,
+      )
+    }
+  }
+  const replay = findOrderCommit(history, order.orderId)
   if (replay !== null) return replayEvidence(dir, order, replay.hash, replay.digest, digest, paths, audit)
   const expectedHead = audit.head
   if (expectedHead === null) commitInvalid('company-commit/no-baseline', '仓库无 commit 基线——先完成 init/create 首提（空仓不挂单，避免无父提交的孤立写）')
@@ -138,6 +164,7 @@ async function commitOrder(dir: string, order: OrgChangeOrder, onAudit: ((audit:
         previousHead: expectedHead,
         baseline: audit.ownedCommits === 0 ? expectedHead : null,
         verified: true,
+        ...(fenceGrant !== undefined ? { fenceToken: fenceGrant.token } : {}),
       }
     }
     committed = entries.map((entry) => entry.path).sort()
@@ -151,8 +178,28 @@ async function commitOrder(dir: string, order: OrgChangeOrder, onAudit: ((audit:
     if (headBefore !== expectedHead) {
       commitRejected('company-commit/head-moved', `写期间 HEAD 已变（前置 ${expectedHead.slice(0, 12)}→现在 ${(headBefore ?? '空').slice(0, 12)}）：疑似并发/旁路写，拒提交并回滚`)
     }
+    // 提交前二次围栏校验（收窄写工作树→git commit 间的窗口；换代即抛并回滚工作树，零 commit 产出）
+    if (fence !== undefined && fenceGrant !== undefined) {
+      const preCommitGrant = fence.assertCurrent('company-commit:pre-commit')
+      if (preCommitGrant.token !== fenceGrant.token || preCommitGrant.leaseId !== fenceGrant.leaseId) {
+        commitRejected(
+          'company-commit/fence-stale',
+          `提交前写者代次已变化（写前 ${fenceGrant.token}→当前 ${preCommitGrant.token}），拒提交并回滚`,
+        )
+      }
+    }
     commit = await createCommit(dir, message)
+    fence?.afterCommitHook?.(commit)
   } catch (err) {
+    // 回执未知检测（ARCH-01）：若 git commit 实际已推进 HEAD 但响应/后续校验丢失，
+    // 严禁回滚/重写历史，也严禁宣称失败无副作用——明确报 company-commit/receipt-unknown 供对账与幂等重放
+    const headAfter = await headCommit(dir).catch(() => null)
+    if (headAfter !== null && headAfter !== expectedHead) {
+      commitRejected(
+        'company-commit/receipt-unknown',
+        `commit=${headAfter} 已推进 HEAD 但回执/后续步骤异常（orderId=${order.orderId} fence=${fenceGrant?.token ?? 'none'}；不回滚已成立历史，须对账/同单幂等重放）：${errText(err)}`,
+      )
+    }
     const rollback = await rollbackOrder(dir, snapshots, paths)
     if (!rollback.ok) {
       commitRejected('company-commit/rollback-incomplete', `挂单失败（${errText(err)}）；回滚不完整：${rollback.detail}——须人工对账工作树`)
@@ -177,6 +224,7 @@ async function commitOrder(dir: string, order: OrgChangeOrder, onAudit: ((audit:
     previousHead: expectedHead,
     baseline: audit.ownedCommits === 0 ? expectedHead : null,
     verified: true,
+    ...(fenceGrant !== undefined ? { fenceToken: fenceGrant.token } : {}),
   }
 }
 

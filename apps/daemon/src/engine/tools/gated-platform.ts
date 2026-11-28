@@ -98,6 +98,33 @@ export const PASSTHROUGH_READ_METHODS = [
   'links.children',
 ] as const
 
+/** 平台写围栏授权凭证（与 @studio-next/store WriterFenceGrant 结构同形，engine/tools 不反向引 engine） */
+export interface PlatformFenceGrant {
+  readonly token: number
+  readonly leaseId: string
+  readonly owner: string
+}
+
+/** 平台写回执未知审计载荷（外部副作用可能已落盘，但响应/回执丢失或抛异常） */
+export interface PlatformReceiptUnknown {
+  readonly op: string
+  readonly ticket: string
+  readonly fenceToken: number
+  readonly leaseId: string
+  readonly owner: string
+  readonly error: string
+}
+
+/** 平台写路径跨进程围栏（ARCH-01 / P0-07）：写前校验代次 + 平台根高水位 + 回执未知留痕 */
+export interface PlatformWriteFence {
+  /** 写前校验本写者代次仍为权威且未过期（fail-closed：旧代次/过期/已释放抛 STALL/writer-fence-*） */
+  assertCurrent(op: string): PlatformFenceGrant
+  /** 可选：平台根高水位校验与单调推进（防旧代次在无共享内存状态下直写同一平台根） */
+  checkTargetHighWater?(grant: PlatformFenceGrant, op: string): void
+  /** 可选：平台写调用抛错且无法确认外部是否已生效时的审计留痕回调（不伪造成功、不盲重放） */
+  onReceiptUnknown?(info: PlatformReceiptUnknown): void
+}
+
 /** 包装器选项（daemon 侧控制面身份——署名注入的权威来源） */
 export interface GatedPlatformOptions {
   /** 署名上下文四身份位（公司/部门/岗位/级别；构造期校验，非法抛 CONFIG_INVALID） */
@@ -117,6 +144,8 @@ export interface GatedPlatformOptions {
   authority?: AuthorityGate
   /** 授权证据的单号锚（缺省＝args.issue，再缺省 CONTROL_TICKET——控制面实例口径） */
   ticket?: TicketId
+  /** 跨进程写者围栏（ARCH-01 / P0-07；缺省不启用＝存量单测零变更；serve 生产装配恒注入） */
+  fence?: PlatformWriteFence
 }
 
 /** 运行期拒绝（两级分类的运行级通道：Error 本体 + ClassifiedError 形状，对齐 configInvalid 手法） */
@@ -126,6 +155,23 @@ function gatewayRejected(subcause: string, detail: string): Error & ClassifiedEr
   err.subcause = subcause
   err.detail = detail
   return err
+}
+
+/** 已分类错误判定（透传 STALL/writer-fence-* 等原始分类，不丢机器码） */
+function isClassifiedError(err: unknown): err is Error & ClassifiedError {
+  if (typeof err !== 'object' || err === null) return false
+  const c = err as { category?: unknown; subcause?: unknown }
+  return typeof c.category === 'string' && typeof c.subcause === 'string'
+}
+
+/** 判定底层平台写异常是否属于「回执未知」（排除明确的前置校验/业务拒收） */
+function isAmbiguousReceiptError(err: unknown): boolean {
+  if (isClassifiedError(err)) {
+    // 明确的前置配置/输入拒绝未发生副作用；STALL / 超时 / IO / 未知外部异常均按回执未知留痕
+    if (err.category === 'CONFIG_INVALID') return false
+    if (err.subcause === 'issue-not-found' || err.subcause === 'invalid-transition') return false
+  }
+  return true
 }
 
 /**
@@ -154,7 +200,20 @@ export function createGatedPlatform(platform: FlowPlatform, gateway: Gateway, op
    * 入口动词域硬化（先于授权/铸造 token）：worker 口只收 contract 六动词，ctl 口只收 ctl- 六动词；
    * 不匹配＝gw-action-mismatch（擦除后无类型仍拦，越权动词不进任何判定链）。
    */
-  function runGate(face: 'worker' | 'ctl', action: GatewayActionWord, args: Record<string, unknown>, op: string): void {
+  function resolveTicket(args: Record<string, unknown>): string {
+    const issueArg = args['issue']
+    return (
+      opts.ticket ??
+      (typeof issueArg === 'string' && issueArg.trim() !== '' ? issueArg.trim() : CONTROL_TICKET)
+    )
+  }
+
+  function runGate(
+    face: 'worker' | 'ctl',
+    action: GatewayActionWord,
+    args: Record<string, unknown>,
+    op: string,
+  ): PlatformFenceGrant | undefined {
     let entryAction: GatewayAction | CtlAction
     if (face === 'ctl') {
       if (!isCtlAction(action)) {
@@ -173,13 +232,15 @@ export function createGatedPlatform(platform: FlowPlatform, gateway: Gateway, op
       }
       entryAction = action
     }
+    // -1) 跨进程写者围栏校验（先于授权/铸造 token：旧代次/过期立即拒，底层平台零调用）
+    let fenceGrant: PlatformFenceGrant | undefined
+    if (opts.fence !== undefined) {
+      fenceGrant = opts.fence.assertCurrent(op)
+      opts.fence.checkTargetHighWater?.(fenceGrant, op)
+    }
     // 0) 授权链判定（先于铸造 token：拒绝不烧 nonce；证据由闸内 record 落点留痕）
     if (opts.authority !== undefined) {
-      // 证据单号锚：显式 ticket > args.issue（真单）> 控制面哨兵——不把全部判定都记到控制面
-      const issueArg = args['issue']
-      const ticket =
-        opts.ticket ??
-        (typeof issueArg === 'string' && issueArg.trim() !== '' ? issueArg.trim() : CONTROL_TICKET)
+      const ticket = resolveTicket(args)
       const decision = opts.authority.authorize({ action: entryAction, args, ticket })
       if (!decision.allowed) {
         throw gatewayRejected(
@@ -190,7 +251,9 @@ export function createGatedPlatform(platform: FlowPlatform, gateway: Gateway, op
       }
     }
     const token = mint(entryAction)
-    const payload = `@action ${entryAction} ${JSON.stringify(args)}`
+    // 仅在启用围栏时随信封携带 fenceToken（无围栏装配保持字节零漂移）
+    const envelopeArgs = fenceGrant === undefined ? args : { ...args, fenceToken: fenceGrant.token }
+    const payload = `@action ${entryAction} ${JSON.stringify(envelopeArgs)}`
     // 入口切换只切申报动词域：ctl- 走 gateWriteCtl，其余走 gateWrite（同一条闸链）
     const verdict: GateWriteResult = isCtlAction(entryAction)
       ? gateway.gateWriteCtl(token, entryAction, payload)
@@ -201,16 +264,42 @@ export function createGatedPlatform(platform: FlowPlatform, gateway: Gateway, op
         `平台写 ${op} 被网关拒绝（申报动作 ${entryAction}；fail-closed：底层平台未被调用）`,
       )
     }
+    return fenceGrant
+  }
+
+  /** 执行受围栏监控的底层写调用：失败且回执不可确认时记审计留痕，不伪造成功、不盲重放 */
+  async function execFenced<T>(
+    op: string,
+    args: Record<string, unknown>,
+    grant: PlatformFenceGrant | undefined,
+    exec: () => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await exec()
+    } catch (err) {
+      if (grant !== undefined && opts.fence?.onReceiptUnknown !== undefined && isAmbiguousReceiptError(err)) {
+        const error = err instanceof Error ? err.message : String(err)
+        opts.fence.onReceiptUnknown({
+          op,
+          ticket: resolveTicket(args),
+          fenceToken: grant.token,
+          leaseId: grant.leaseId,
+          owner: grant.owner,
+          error,
+        })
+      }
+      throw err
+    }
   }
 
   /** worker 面写入口（contract 六动词：comment/article 等） */
-  function gate(action: GatewayAction, args: Record<string, unknown>, op: string): void {
-    runGate('worker', action, args, op)
+  function gate(action: GatewayAction, args: Record<string, unknown>, op: string): PlatformFenceGrant | undefined {
+    return runGate('worker', action, args, op)
   }
 
   /** 控制面写入口（ctl- 六动词；禁借道 gateWrite） */
-  function gateCtl(action: CtlAction, args: Record<string, unknown>, op: string): void {
-    runGate('ctl', action, args, op)
+  function gateCtl(action: CtlAction, args: Record<string, unknown>, op: string): PlatformFenceGrant | undefined {
+    return runGate('ctl', action, args, op)
   }
 
   return {
@@ -220,47 +309,45 @@ export function createGatedPlatform(platform: FlowPlatform, gateway: Gateway, op
       get: (id: TicketId): Promise<IssueRecord> => platform.issues.get(id),
       // —— 写面过闸 ——
       async create(input: IssueCreate): Promise<IssueRecord> {
-        gateCtl(CONTROL_OP_ACTIONS['issues.create'], { op: 'issues.create', ...input }, 'issues.create')
-        return platform.issues.create(input)
+        const args = { op: 'issues.create', ...input }
+        const grant = gateCtl(CONTROL_OP_ACTIONS['issues.create'], args, 'issues.create')
+        return execFenced('issues.create', args, grant, () => platform.issues.create(input))
       },
       async transition(id: TicketId, toState: string): Promise<IssueRecord> {
-        gateCtl(CONTROL_OP_ACTIONS['issues.transition'], { op: 'issues.transition', issue: id, to: toState }, 'issues.transition')
-        return platform.issues.transition(id, toState)
+        const args = { op: 'issues.transition', issue: id, to: toState }
+        const grant = gateCtl(CONTROL_OP_ACTIONS['issues.transition'], args, 'issues.transition')
+        return execFenced('issues.transition', args, grant, () => platform.issues.transition(id, toState))
       },
       async setField(id: TicketId, field: string, value: unknown): Promise<void> {
         // JSON 无 undefined——显式归一 null（信封稳定性，不改写给平台的原值）
-        gateCtl(
-          CONTROL_OP_ACTIONS['issues.setField'],
-          { op: 'issues.setField', issue: id, field, value: value === undefined ? null : value },
-          'issues.setField',
-        )
-        return platform.issues.setField(id, field, value)
+        const args = { op: 'issues.setField', issue: id, field, value: value === undefined ? null : value }
+        const grant = gateCtl(CONTROL_OP_ACTIONS['issues.setField'], args, 'issues.setField')
+        return execFenced('issues.setField', args, grant, () => platform.issues.setField(id, field, value))
       },
     },
     comments: {
       async add(id: TicketId, body: SignedBody): Promise<void> {
         // 调用方只供正文文本；author/signature 由 daemon 侧身份统一注入（防伪造署名）——
         // 信封（@action 行）不落库，落库正文=原文（见头注「信封不落库」拟稿）
-        gate('comment', { issue: id, body: body.body }, 'comments.add')
-        return platform.comments.add(id, signedBody(opts.ctx, opts.author, body.body))
+        const args = { issue: id, body: body.body }
+        const grant = gate('comment', args, 'comments.add')
+        return execFenced('comments.add', args, grant, () => platform.comments.add(id, signedBody(opts.ctx, opts.author, body.body)))
       },
       list: (id: TicketId): Promise<Comment[]> => platform.comments.list(id),
     },
     fields: {
       schema: (): Promise<FieldSchema[]> => platform.fields.schema(),
       async provision(map: FieldProvisionMap): Promise<void> {
-        gateCtl(
-          CONTROL_OP_ACTIONS['fields.provision'],
-          { op: 'fields.provision', states: map.states, fields: Object.keys(map.fields) },
-          'fields.provision',
-        )
-        return platform.fields.provision(map)
+        const args = { op: 'fields.provision', states: map.states, fields: Object.keys(map.fields) }
+        const grant = gateCtl(CONTROL_OP_ACTIONS['fields.provision'], args, 'fields.provision')
+        return execFenced('fields.provision', args, grant, () => platform.fields.provision(map))
       },
     },
     kb: {
       async upsert(p: string, md: string): Promise<void> {
-        gate('article', { path: p, md }, 'kb.upsert')
-        return platform.kb.upsert(p, md)
+        const args = { path: p, md }
+        const grant = gate('article', args, 'kb.upsert')
+        return execFenced('kb.upsert', args, grant, () => platform.kb.upsert(p, md))
       },
       search: (q: string): Promise<KbHit[]> => platform.kb.search(q),
       get: (p: string): Promise<string> => platform.kb.get(p),
@@ -270,19 +357,22 @@ export function createGatedPlatform(platform: FlowPlatform, gateway: Gateway, op
     },
     links: {
       async link(a: TicketId, b: TicketId, type: LinkType): Promise<void> {
-        gateCtl(CONTROL_OP_ACTIONS['links.link'], { op: 'links.link', a, b, type }, 'links.link')
-        return platform.links.link(a, b, type)
+        const args = { op: 'links.link', a, b, type }
+        const grant = gateCtl(CONTROL_OP_ACTIONS['links.link'], args, 'links.link')
+        return execFenced('links.link', args, grant, () => platform.links.link(a, b, type))
       },
       children: (id: TicketId): Promise<TicketId[]> => platform.links.children(id),
     },
     guards: {
       async install(company: CompanySlug, rules: GuardRule[]): Promise<void> {
-        gateCtl(CONTROL_OP_ACTIONS['guards.install'], { op: 'guards.install', company, rules: rules.length }, 'guards.install')
-        return platform.guards.install(company, rules)
+        const args = { op: 'guards.install', company, rules: rules.length }
+        const grant = gateCtl(CONTROL_OP_ACTIONS['guards.install'], args, 'guards.install')
+        return execFenced('guards.install', args, grant, () => platform.guards.install(company, rules))
       },
       async uninstall(company: CompanySlug): Promise<void> {
-        gateCtl(CONTROL_OP_ACTIONS['guards.uninstall'], { op: 'guards.uninstall', company }, 'guards.uninstall')
-        return platform.guards.uninstall(company)
+        const args = { op: 'guards.uninstall', company }
+        const grant = gateCtl(CONTROL_OP_ACTIONS['guards.uninstall'], args, 'guards.uninstall')
+        return execFenced('guards.uninstall', args, grant, () => platform.guards.uninstall(company))
       },
     },
   }

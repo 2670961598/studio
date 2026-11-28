@@ -90,6 +90,8 @@ export interface CommitEvidence {
   readonly baseline: string | null
   /** 提交后回读校验（message 单号/摘要、改动路径集合）通过＝true */
   readonly verified: boolean
+  /** 写者围栏代次（启用跨进程围栏时写入 StudioNext-Fence-Token trailer） */
+  readonly fenceToken?: number | null
 }
 
 // ───────────────────────── 唯一写入者审计（旁路写检测） ─────────────────────────
@@ -140,9 +142,25 @@ export interface GitStatusEntry {
   readonly path: string
 }
 
-// ───────────────────────── 编排选项 ─────────────────────────
+// ───────────────────────── 编排选项与写者围栏接口 ─────────────────────────
 
-/** 挂单选项（可选审计回调：宿主落审计台账归 DOM-03，本模块不写其它事实源） */
+/** 写者围栏授权快照（纯结构接口——company-commit 保持零 store 依赖） */
+export interface CommitFenceGrant {
+  readonly token: number
+  readonly leaseId: string
+  readonly owner: string
+}
+
+/** 跨进程写者围栏守卫（ARCH-01 / P0-07）：写前与提交前双校验 + 可选回执丢失注入缝 */
+export interface CommitFenceGuard {
+  /** 校验本写者代次仍有效且未过期；旧代次/过期须抛 ClassifiedError（fail-closed） */
+  assertCurrent(op: string): CommitFenceGrant
+  /** 仅测试故障注入用：commit 已落盘后立即触发（模拟响应丢失/回执未知） */
+  readonly afterCommitHook?: (commit: string) => void
+}
+
+/** 挂单选项（可选审计回调与跨进程写者围栏：宿主落审计台账归 DOM-03，本模块不写其它事实源） */
 export interface ApplyOptions {
   readonly onAudit?: (audit: SoleWriterAudit) => void
+  readonly fence?: CommitFenceGuard
 }

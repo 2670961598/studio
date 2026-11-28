@@ -31,6 +31,7 @@ import type { DatabaseSync } from 'node:sqlite'
 import { configInvalid, type ClassifiedError } from '@studio-next/contract'
 import { openSqliteReadonly } from './driver.ts'
 import { str, type SqlRow } from './row-helpers.ts'
+import { runAtomic } from './ledger/shared.ts'
 
 /** 单条 DELETE 的 IN 参数上限（SQLite 变量上限保守值；分块删除避免超限） */
 const DELETE_CHUNK = 400
@@ -117,8 +118,7 @@ export function pruneTicketMirrors(
   }
 
   let deleted = 0
-  db.exec('BEGIN IMMEDIATE')
-  try {
+  runAtomic(db, 'prune_ticket_mirrors', () => {
     for (let offset = 0; offset < stale.length; offset += DELETE_CHUNK) {
       const chunk = stale.slice(offset, offset + DELETE_CHUNK)
       const placeholders = chunk.map(() => '?').join(',')
@@ -133,11 +133,7 @@ export function pruneTicketMirrors(
         `预读残行 ${stale.length} 条、实际删除 ${deleted} 条（单写者下不应发生；事务回滚）`,
       )
     }
-    db.exec('COMMIT')
-  } catch (err) {
-    db.exec('ROLLBACK')
-    throw err
-  }
+  })
 
   return {
     company,

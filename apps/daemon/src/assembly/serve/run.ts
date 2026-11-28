@@ -17,7 +17,8 @@
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import type { InvokeSource } from '@studio-next/contract'
-import { openLedgerWriter, verifyEventsChain, verifyEventsChainDelta, type EventsChainCheckpoint, type Ledger } from '@studio-next/store'
+import { openLedgerWriter, verifyEventsChain, verifyEventsChainDelta, type EventsChainCheckpoint, type FencedLedger } from '@studio-next/store'
+import { createGitCommitFence } from '../../engine/fencing/git-fence.ts'
 import { answerReloadNoCompanyDir } from '../../control/hot-reload.ts'
 import { consumeStopRequest, readStopRequest, STOP_LAST_SEEN_KV_KEY, writeStopResult } from '../../control/stop-channel.ts'
 import { writeExitMarkOnStop } from '../../control/restart/checkpoint.ts'
@@ -101,11 +102,12 @@ export async function runServe(
   //    上一命 last-exit/checkpoint 读回（仅开面时）+ 部署面预登记授权装载——须在
   //    openLedgerWriter **之前**（坏授权文件在拿写者围栏前拒启，与原内联实现同序）。
   const restartStartup = readRestartStartupFace(config, rootDirAbs)
-  // 台账写者围栏（PB-5 / PRB-14 正面；store/src/writer-lease.ts）：daemon 启动即取
-  // `<db>.writer.lock`——另一 daemon 持锁且进程存活 ⇒ STALL/writer-lease-held 拒启
-  // （message 含持有者 pid/owner，不覆盖锁文件）；前命崩溃留下的死 pid 锁清理一次后接管。
-  // 停机由 runtime.stop → ledger.close 先关库再释放锁（顺序见 store openLedgerWriter）。
-  const ledger: Ledger = openLedgerWriter(path.resolve(config.db))
+  // 台账写者围栏（PB-5 / PRB-14 + ARCH-01；store/src/writer-lease.ts + fencing/）：daemon 启动即取
+  // `<db>.writer.lock` 并在 SQLite 事务内认领单调递增 FenceToken（TTL 续期）；另一活写者持锁 ⇒
+  // STALL/writer-lease-held 拒启；前命崩溃或 TTL 过期可安全接管；停机先释围栏→关库→删锁。
+  const ledger: FencedLedger = openLedgerWriter(path.resolve(config.db))
+  let lastFenceRenewAt = Date.now()
+  const fenceRenewIntervalMs = Math.max(1_000, Math.floor(ledger.writerFence.currentGrant().ttlMs / 3))
 
   // —— 在途接管（DEV-13 R-B，docs/38-§2）：serve 启动例行接管 work_records running ——
   //    前命孤儿（硬杀/优雅停留 running 同款）收口 interrupted；接管≠收割（四要件无据不
@@ -323,6 +325,7 @@ export async function runServe(
   //    org-config 等其它脏路径不纳入；失败回滚索引、下拍再试；状态切换才打日志防刷屏）。
   const reportsCommit = createReportsCommitFace({
     ...(config.companyDir !== undefined ? { companyDir: config.companyDir } : {}),
+    fence: createGitCommitFence(ledger.writerFence),
     log: (line) => console.log(line),
   })
   let reportsCommitState = 'init'
@@ -418,6 +421,12 @@ export async function runServe(
 
   while (!stopped) {
     try {
+      // —— 跨进程写者围栏 TTL 续期（ARCH-01）：每 TTL/3 续一次；旧代次或已过期立即 fail-closed 停写退出 ——
+      const nowBeforeTick = Date.now()
+      if (nowBeforeTick - lastFenceRenewAt >= fenceRenewIntervalMs) {
+        ledger.writerFence.renew()
+        lastFenceRenewAt = nowBeforeTick
+      }
       const report = await engine.tick()
       lastReport = report
       ticks += 1
@@ -518,9 +527,21 @@ export async function runServe(
           `${consumed ? '（请求已消费：live 改名 .consume——重启见无请求即正常起）' : '（请求消费失败——daemon_kv 去重位兜底）'}`,
       )
     }
-    // 拍间隔等待（信号打断不硬等满）
+    // 拍间隔等待（信号打断不硬等满；长间隔期间按 TTL/3 续期围栏，失权即退出）
     const deadline = Date.now() + config.tickMs
     while (!stopped && Date.now() < deadline) {
+      const nowIdle = Date.now()
+      if (nowIdle - lastFenceRenewAt >= fenceRenewIntervalMs) {
+        try {
+          ledger.writerFence.renew()
+          lastFenceRenewAt = nowIdle
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : String(err)
+          stopReason = 'error'
+          stopped = true
+          break
+        }
+      }
       await new Promise((resolve) => setTimeout(resolve, Math.min(50, deadline - Date.now())))
     }
   }

@@ -36,11 +36,12 @@
  * company-commit 模块的写面本体与既有边界零改动。
  */
 import type { EventRecord } from '@studio-next/contract'
-import type { Ledger } from '@studio-next/store'
+import { writerFenceOf, type Ledger } from '@studio-next/store'
 import { inspectSoleWriter } from '../company-commit/bypass.ts'
 import { errText, isClassified } from '../company-commit/errors.ts'
 import { applyOrgChangeOrder } from '../company-commit/index.ts'
-import type { CommitEvidence, SoleWriterAudit } from '../company-commit/types.ts'
+import type { CommitEvidence, CommitFenceGuard, SoleWriterAudit } from '../company-commit/types.ts'
+import { createGitCommitFence } from '../fencing/git-fence.ts'
 
 // ───────────────────────── 证据形状 ─────────────────────────
 
@@ -115,6 +116,8 @@ export interface CompanyWriteDeps {
   commit?: (companyDir: string, order: unknown) => Promise<CommitEvidence>
   /** 唯一写入者审计（缺省＝inspectSoleWriter；测试注入替身） */
   audit?: (companyDir: string) => Promise<SoleWriterAudit>
+  /** 跨进程写者围栏（缺省从 `writerFenceOf(deps.ledger)` 自动派生；无围栏台账则不启用） */
+  fence?: CommitFenceGuard
   log?: (line: string) => void
 }
 
@@ -125,7 +128,13 @@ export interface CompanyWriteDeps {
  * 亦可由控制面直接 `submit()`（同一 fail-closed 协议，无旁路）。
  */
 export function createCompanyWriteFace(deps: CompanyWriteDeps): CompanyWriteFace {
-  const commit = deps.commit ?? ((dir: string, order: unknown): Promise<CommitEvidence> => applyOrgChangeOrder(dir, order))
+  const autoFence = writerFenceOf(deps.ledger)
+  const fence: CommitFenceGuard | undefined =
+    deps.fence ?? (autoFence === undefined ? undefined : createGitCommitFence(autoFence))
+  const commit =
+    deps.commit ??
+    ((dir: string, order: unknown): Promise<CommitEvidence> =>
+      applyOrgChangeOrder(dir, order, fence === undefined ? {} : { fence }))
   const audit = deps.audit ?? inspectSoleWriter
   const log = deps.log ?? ((): void => undefined)
 
@@ -148,6 +157,15 @@ export function createCompanyWriteFace(deps: CompanyWriteDeps): CompanyWriteFace
     return record.id
   }
 
+  /** 围栏失效场景下 SQLite 写也会被拒：尽力留痕，不让审计失败掩盖原始拒写结果 */
+  function tryEmit(event: 'ORG_UPGRADE' | 'ESCALATE', note: string): string {
+    try {
+      return emit(event, note)
+    } catch {
+      return ''
+    }
+  }
+
   async function safeAudit(): Promise<SoleWriterAudit | null> {
     try {
       return await audit(deps.companyDir)
@@ -158,6 +176,22 @@ export function createCompanyWriteFace(deps: CompanyWriteDeps): CompanyWriteFace
 
   async function submit(order: unknown): Promise<CompanyWriteOutcome> {
     const orderId = orderIdOf(order)
+
+    // ⓪ 跨进程写者围栏前置校验（ARCH-01：旧代次/过期写者在触碰 git/工作树前即被拒）
+    if (fence !== undefined) {
+      try {
+        fence.assertCurrent('company-write:submit')
+      } catch (err) {
+        const subcause = isClassified(err) ? err.subcause : 'writer-fence-stale'
+        const detail = errText(err)
+        const eventId = tryEmit(
+          'ESCALATE',
+          `COMPANY_COMMIT;FENCE_REJECTED;${orderId};${subcause};${detail}——旧代次或过期写者拒写公司目录`,
+        )
+        log(`[company-commit] 围栏拒写（${orderId}）：${subcause}——${detail}`)
+        return rejected(orderId, subcause, 'none', detail, eventId)
+      }
+    }
 
     // ① 前置：唯一写入者审计零发现才开写（旁路/脏树＝拒写，不洗白）
     let pre: SoleWriterAudit
@@ -180,11 +214,36 @@ export function createCompanyWriteFace(deps: CompanyWriteDeps): CompanyWriteFace
     try {
       evidence = await commit(deps.companyDir, order)
     } catch (err) {
-      const post = await safeAudit()
-      const rollback: CompanyWriteRollback = post !== null && post.soleWriter ? 'clean' : 'incomplete'
       const subcause = isClassified(err) ? err.subcause : 'apply-failed'
       const category = isClassified(err) ? err.category : 'EXTERNAL_REJECT'
-      const eventId = emit('ESCALATE', `COMPANY_COMMIT;FAIL;${orderId};${category}/${subcause};rollback=${rollback};${errText(err)}${rollback === 'incomplete' ? '——回滚不完整，须人工对账工作树，不得宣称已回滚' : '——已回滚零残留，HEAD 未变'}`)
+      // 回执未知分支（ARCH-01）：commit 已落盘但回执/后续步骤异常——不回滚、留明确对账审计
+      if (subcause === 'company-commit/receipt-unknown') {
+        const detectedCommit = extractCommitHash(errText(err))
+        const eventId = tryEmit(
+          'ESCALATE',
+          `COMPANY_COMMIT;RECEIPT_UNKNOWN;${orderId};commit=${short(detectedCommit)};${errText(err)}——提交已推进 HEAD 但回执未知，不回滚历史，须对账或由新代次同单幂等重放`,
+        )
+        log(`[company-commit] 回执未知（${orderId}，commit=${short(detectedCommit)}）——ESCALATE ${eventId}`)
+        return {
+          ok: false,
+          status: 'rejected',
+          orderId,
+          commit: detectedCommit,
+          digest: null,
+          paths: [],
+          applied: null,
+          rollback: 'none',
+          subcause,
+          detail: errText(err),
+          eventId,
+        }
+      }
+      const post = await safeAudit()
+      const rollback: CompanyWriteRollback = post !== null && post.soleWriter ? 'clean' : 'incomplete'
+      const eventId = tryEmit(
+        'ESCALATE',
+        `COMPANY_COMMIT;FAIL;${orderId};${category}/${subcause};rollback=${rollback};${errText(err)}${rollback === 'incomplete' ? '——回滚不完整，须人工对账工作树，不得宣称已回滚' : '——已回滚零残留，HEAD 未变'}`,
+      )
       log(`[company-commit] 挂单失败（${orderId}）：${category}/${subcause}；回滚=${rollback}——ESCALATE ${eventId}`)
       return {
         ok: false,
@@ -331,6 +390,11 @@ function orderIdOf(input: unknown): string {
 
 function short(value: string | null): string {
   return value === null ? '-' : value.slice(0, 12)
+}
+
+function extractCommitHash(text: string): string | null {
+  const match = /\bcommit=([0-9a-f]{40})\b/i.exec(text)
+  return match?.[1] ?? null
 }
 
 function findingKinds(audit: SoleWriterAudit): string {

@@ -155,14 +155,27 @@ export type { Migration } from './migrations.ts'
 export { openLedger } from './ledger.ts'
 export type { AppendResult, BudgetListQuery, BudgetScope, CompanySyncResult, DumpResult, EventQuery, InsertCandidateResult, Ledger, PersonnelTimelineEntry } from './ledger.ts'
 
-// WriterLease 跨进程写围栏（PB-5 / PRB-14 正面；daemon serve 写入路径）：
-// `<db>.writer.lock` 以 O_EXCL 排他创建并写入 pid/owner/at；持有者存活 → 拒绝开启
-// （STALL/writer-lease-held，含持有者信息、不覆盖）；持有者已死 → 清理一次后重试；
-// release 只删内容逐字一致的自己的锁。openLedgerWriter = 取 lease → openLedger，
-// 打开失败释放 lease，close 先关库再释放。**不是** docs/80 §8.2 的 WriterLeasePort
-// （TTL/fence 未实现）；只约束本函数的调用者，其它直接 openLedger 写点未纳围栏。
+// WriterLease + FenceToken 跨进程写围栏（PB-5 / PRB-14 + ARCH-01 / P0-07）：
+// 在既有 `<db>.writer.lock`（O_EXCL 排他 + 死 pid/TTL 过期接管）之上持久化单调递增
+// FenceToken（daemon_kv `__writer_fence__`）；openLedgerWriter 返回 FencedLedger（全 SQLite
+// 写口在事务内校验当前代次，旧代次/过期/BEGIN 后换代 fail-closed 回滚；旧代次拒续期）。
 export { acquireWriterLease, openLedgerWriter, writerLeasePath } from './writer-lease.ts'
-export type { WriterLease } from './writer-lease.ts'
+export type { AcquireWriterLeaseOptions, WriterLease } from './writer-lease.ts'
+export {
+  assertFenceInTransaction,
+  LEDGER_WRITE_METHODS,
+  writerFenceOf,
+} from './fencing/ledger-guard.ts'
+export { readPersistedFence, runFencedTransaction } from './fencing/fence.ts'
+export { DEFAULT_WRITER_LEASE_TTL_MS, WRITER_FENCE_KV_KEY } from './fencing/types.ts'
+export type {
+  FenceToken,
+  FencedLedger,
+  OpenLedgerWriterOptions,
+  PersistedWriterFence,
+  WriterFenceGrant,
+  WriterFenceVerifier,
+} from './fencing/types.ts'
 
 // ticket_mirror 投影 GC 删除面 + 一致性备份（studio-dev-511；docs/17-§3 镜像=可重建投影）：
 // pruneTicketMirrors=单事务删「company 下不在平台活动集」的残行（空活动集 fail-closed）；

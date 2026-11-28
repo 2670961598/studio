@@ -76,6 +76,7 @@ export const ORDER_TRAILERS = {
   authority: 'StudioNext-Authority',
   writer: 'StudioNext-Writer',
   records: 'StudioNext-Records',
+  fenceToken: 'StudioNext-Fence-Token',
 } as const
 
 /** 唯一写入者署名（写进 message；不是决定者——决定者在订单 decidedBy） */
@@ -280,13 +281,13 @@ export function orderPaths(order: OrgChangeOrder): readonly string[] {
   return [...order.ops.map((op) => op.path)].sort()
 }
 
-/** commit message（首行引单号；尾部 trailer 引记录引用/摘要/署名——git log 逐单可查） */
-export function renderCommitMessage(order: OrgChangeOrder): string {
+/** commit message（首行引单号；尾部 trailer 引记录引用/摘要/署名/可选围栏代次——git log 逐单可查） */
+export function renderCommitMessage(order: OrgChangeOrder, fenceToken?: number): string {
   const paths = orderPaths(order)
   const digest = orderDigest(order)
   const shown = paths.slice(0, 12)
   const pathLine = shown.length === paths.length ? shown.join('、') : `${shown.join('、')}…（共 ${paths.length} 条）`
-  return [
+  const lines = [
     `org-change(${order.orderId}): ${order.summary}`,
     '',
     `决定位置：${order.decidedBy}`,
@@ -298,7 +299,11 @@ export function renderCommitMessage(order: OrgChangeOrder): string {
     `${ORDER_TRAILERS.authority}: DOM-01`,
     `${ORDER_TRAILERS.writer}: ${WRITER_SIGNATURE}`,
     `${ORDER_TRAILERS.records}: ${order.recordRefs.join(', ')}`,
-  ].join('\n')
+  ]
+  if (fenceToken !== undefined) {
+    lines.push(`${ORDER_TRAILERS.fenceToken}: ${String(fenceToken)}`)
+  }
+  return lines.join('\n')
 }
 
 /** 解析后的 message 面（只读；旁路判定按 orderId 是否存在） */
@@ -307,6 +312,7 @@ export interface ParsedCommitMessage {
   readonly digest: string | null
   readonly authority: string | null
   readonly records: readonly string[]
+  readonly fenceToken: number | null
 }
 
 const TRAILER_LINE_RE = new RegExp(`^(${Object.values(ORDER_TRAILERS).join('|')}):[ \\t]*(.*)$`)
@@ -317,6 +323,7 @@ export function parseCommitMessage(message: string): ParsedCommitMessage {
   let digest: string | null = null
   let authority: string | null = null
   let records: readonly string[] = []
+  let fenceToken: number | null = null
   for (const line of message.split('\n')) {
     const match = TRAILER_LINE_RE.exec(line)
     if (match === null) continue
@@ -330,7 +337,10 @@ export function parseCommitMessage(message: string): ParsedCommitMessage {
         .split(',')
         .map((entry) => entry.trim())
         .filter((entry) => entry !== '')
+    } else if (key === ORDER_TRAILERS.fenceToken) {
+      const n = Number(value)
+      fenceToken = Number.isInteger(n) && n > 0 ? n : null
     }
   }
-  return { orderId, digest, authority, records }
+  return { orderId, digest, authority, records, fenceToken }
 }

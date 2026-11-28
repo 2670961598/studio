@@ -50,33 +50,67 @@
  *   - **路径别名**：锁路径按 `path.resolve(dbPath)` 取；符号链接/绑定点指向同一库的不同
  *     路径得到不同锁文件（bypass）——本件不承诺跨路径别名互斥。
  */
-import { closeSync, fsyncSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { closeSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { configInvalid, type ClassifiedError } from '@studio-next/contract'
 import { openLedger, type Ledger } from './ledger.ts'
+import { assertValidTtlMs, claimWriterFence } from './fencing/fence.ts'
+import { wrapFencedLedger } from './fencing/ledger-guard.ts'
+import {
+  DEFAULT_WRITER_LEASE_TTL_MS,
+  type FencedLedger,
+  type OpenLedgerWriterOptions,
+} from './fencing/types.ts'
 
-/** 锁记录形状（锁文件内容；owner 由调用方给，pid/at 由 acquire 填） */
+/** 锁记录形状（锁文件内容；兼容旧版 {pid,owner,at} 与带 TTL/FenceToken 的扩展形态） */
 interface LeaseFileContent {
   readonly pid: number
   readonly owner: string
   readonly at: number
+  readonly leaseId?: string
+  readonly ttlMs?: number
+  readonly expiresAt?: number
+  readonly fenceToken?: number
+}
+
+/** `acquireWriterLease` 可选参数（缺省保持传统 {pid,owner,at} 锁文件形态，向后兼容） */
+export interface AcquireWriterLeaseOptions {
+  /** 租约 TTL（ms；给出即写入 ttlMs/expiresAt，超时可被新写者安全接管） */
+  readonly ttlMs?: number
+  /** 租约唯一 id（区分同 pid 重开） */
+  readonly leaseId?: string
+  /** 时钟注入（缺省 Date.now） */
+  readonly clock?: () => number
+  /** 进程存活探针注入（缺省 process.kill(pid, 0)） */
+  readonly isPidAlive?: (pid: number) => boolean
+  /** pid 覆盖（测试用；缺省 process.pid） */
+  readonly pid?: number
 }
 
 /**
  * 写者租约句柄：`release()` 只删内容逐字等于本次写入的锁文件。
- * 同一 handle 的 release 幂等（第二次起返 false）；不代表 docs/80 的 `FenceToken`。
+ * 同一 handle 的 release 幂等（第二次起返 false）；启用 TTL 时支持 `refresh()` 原子续写到期时间。
  */
 export interface WriterLease {
   /** 台账库的规范路径（`path.resolve(dbPath)`；openLedgerWriter 用它开库） */
   readonly dbPath: string
   /** 锁文件绝对路径（`<dbPath>.writer.lock`） */
   readonly lockPath: string
-  /** 持有者进程 pid（写入锁文件时取 `process.pid`） */
+  /** 持有者进程 pid（写入锁文件时取 `opts?.pid ?? process.pid`） */
   readonly pid: number
   /** 持有者标识（调用方传入；写入锁文件，拒绝时出现在 detail 中） */
   readonly owner: string
   /** 取锁时刻（epoch ms，写入锁文件） */
   readonly acquiredAt: number
+  /** 租约唯一 id（提供 leaseId 时存在） */
+  readonly leaseId?: string
+  /** 租约 TTL（ms；启用 TTL 时存在） */
+  readonly ttlMs?: number
+  /** 当前到期时刻（epoch ms；启用 TTL 时存在，随 refresh 推进） */
+  readonly expiresAt?: number | undefined
+  /** 原子刷新锁文件的 expiresAt / fenceToken（仅当锁仍逐字等于本句柄上次写入时更新） */
+  refresh?(next: { readonly expiresAt: number; readonly fenceToken?: number }): boolean
   /** 释放：仅当锁文件内容与本次写入逐字一致时删除；返回是否真的删了 */
   release(): boolean
 }
@@ -147,7 +181,7 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-/** 锁内容解析：缺字段/类型不符=undefined（调用方按 unreadable fail-closed） */
+/** 锁内容解析：缺字段/类型不符=undefined（调用方按 unreadable fail-closed）；兼容扩展 TTL/fence 字段 */
 function parseLeaseRecord(raw: string): LeaseFileContent | undefined {
   let parsed: unknown
   try {
@@ -163,7 +197,23 @@ function parseLeaseRecord(raw: string): LeaseFileContent | undefined {
   if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return undefined
   if (typeof owner !== 'string' || owner.trim() === '') return undefined
   if (typeof at !== 'number' || !Number.isFinite(at) || at < 0) return undefined
-  return { pid, owner, at }
+  const leaseId = obj['leaseId']
+  const ttlMs = obj['ttlMs']
+  const expiresAt = obj['expiresAt']
+  const fenceToken = obj['fenceToken']
+  if (leaseId !== undefined && (typeof leaseId !== 'string' || leaseId.trim() === '')) return undefined
+  if (ttlMs !== undefined && (typeof ttlMs !== 'number' || !Number.isInteger(ttlMs) || ttlMs <= 0)) return undefined
+  if (expiresAt !== undefined && (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt) || expiresAt < 0)) return undefined
+  if (fenceToken !== undefined && (typeof fenceToken !== 'number' || !Number.isInteger(fenceToken) || fenceToken <= 0)) return undefined
+  return {
+    pid,
+    owner,
+    at,
+    ...(leaseId !== undefined ? { leaseId } : {}),
+    ...(ttlMs !== undefined ? { ttlMs } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    ...(fenceToken !== undefined ? { fenceToken } : {}),
+  }
 }
 
 /** 读锁文件原文：缺失=undefined；其它 IO 失败=STALL/writer-lease-io（不吞分类） */
@@ -205,26 +255,89 @@ function classifyCreateFailure(err: unknown, lockPath: string): Error & Classifi
   return stall('writer-lease-io', `创建锁文件失败：${sanitize(errorMessage(err), lockPath)}`)
 }
 
-/** 构造持有者冲突错误（detail 含持有者 pid/owner/at；message 首段 STALL/writer-lease-held） */
+/** 构造持有者冲突错误（detail 含持有者 pid/owner/at 及可选 token/expiresAt；message 首段 STALL/writer-lease-held） */
 function heldError(holder: LeaseFileContent): Error & ClassifiedError {
-  const detail = `台账写者租约已被 pid=${holder.pid} owner=${holder.owner} 持有（at=${holder.at}）；拒绝并发打开，未覆盖持锁文件`
+  const extra =
+    holder.fenceToken !== undefined || holder.expiresAt !== undefined
+      ? ` token=${holder.fenceToken ?? '?'} expiresAt=${holder.expiresAt ?? '?'}`
+      : ''
+  const detail = `台账写者租约已被 pid=${holder.pid} owner=${holder.owner} 持有（at=${holder.at}${extra}）；拒绝并发打开，未覆盖持锁文件`
   return stall('writer-lease-held', detail)
 }
 
-/** 把已写入的锁包装成句柄：release 按写入原文逐字校验（不误删他人锁） */
+/** 原子写入内容到指定临时文件并 fsync（0600）；失败清理临时文件 */
+function writeTempSync(tmpPath: string, content: string): void {
+  const fd = openSync(tmpPath, 'wx', 0o600)
+  try {
+    const written = writeSync(fd, content)
+    if (written !== Buffer.byteLength(content, 'utf8')) {
+      throw new Error(`写入字节数不符（${written}/${Buffer.byteLength(content, 'utf8')}）`)
+    }
+    fsyncSync(fd)
+  } catch (err) {
+    closeQuietly(fd)
+    try {
+      unlinkSync(tmpPath)
+    } catch {
+      // 忽略清理失败
+    }
+    throw err
+  }
+  closeSync(fd)
+}
+
+/** 把已写入的锁包装成句柄：release/refresh 均按上次写入原文逐字校验（不误伤他人锁） */
 function makeLease(
   dbPath: string,
   lockPath: string,
-  record: LeaseFileContent,
-  writtenRaw: string,
+  initialRecord: LeaseFileContent,
+  initialRaw: string,
 ): WriterLease {
   let released = false
-  return {
+  let currentRecord = initialRecord
+  let writtenRaw = initialRaw
+  const lease: WriterLease = {
     dbPath,
     lockPath,
-    pid: record.pid,
-    owner: record.owner,
-    acquiredAt: record.at,
+    pid: initialRecord.pid,
+    owner: initialRecord.owner,
+    acquiredAt: initialRecord.at,
+    ...(initialRecord.leaseId !== undefined ? { leaseId: initialRecord.leaseId } : {}),
+    ...(initialRecord.ttlMs !== undefined ? { ttlMs: initialRecord.ttlMs } : {}),
+    get expiresAt(): number | undefined {
+      return currentRecord.expiresAt
+    },
+    refresh(next: { readonly expiresAt: number; readonly fenceToken?: number }): boolean {
+      if (released) return false
+      const current = readLockRawQuietly(lockPath)
+      if (current === undefined || current !== writtenRaw) return false
+      const updatedRecord: LeaseFileContent = {
+        ...currentRecord,
+        expiresAt: next.expiresAt,
+        ...(next.fenceToken !== undefined ? { fenceToken: next.fenceToken } : {}),
+      }
+      const nextRaw = `${JSON.stringify(updatedRecord)}\n`
+      const tmpPath = `${lockPath}.refresh.${currentRecord.pid}.${randomUUID()}`
+      try {
+        writeTempSync(tmpPath, nextRaw)
+        const recheck = readLockRawQuietly(lockPath)
+        if (recheck !== writtenRaw) {
+          unlinkSync(tmpPath)
+          return false
+        }
+        renameSync(tmpPath, lockPath)
+        currentRecord = updatedRecord
+        writtenRaw = nextRaw
+        return true
+      } catch {
+        try {
+          unlinkSync(tmpPath)
+        } catch {
+          // 忽略临时文件清理失败
+        }
+        return false
+      }
+    },
     release(): boolean {
       // 防旧 handle 误删同毫秒重取的新锁（同 pid/owner/at 时内容会逐字相同）
       if (released) return false
@@ -235,34 +348,50 @@ function makeLease(
         unlinkSync(lockPath)
         return true
       } catch {
-        // 只删自己的锁：删除失败（IO/竞态）不抛、返回 false，残留由死 pid 清理兜底
+        // 只删自己的锁：删除失败（IO/竞态）不抛、返回 false，残留由死 pid/TTL 清理兜底
         return false
       }
     },
   }
+  return lease
 }
 
 /**
  * 取台账写者租约（排他创建 `<db>.writer.lock`）。
  *
- * @param dbPath 台账库路径（内部 `path.resolve`；锁文件与库文件同目录）
- * @param owner  持有者标识（非空串；写进锁文件，拒绝时出现在 detail 里）
- * @throws CONFIG_INVALID/writer-lease-path-invalid|owner-invalid（入参/父目录）
- * @throws STALL/writer-lease-held（持有者进程存活；不覆盖、不等待）
- * @throws STALL/writer-lease-unreadable（锁内容不可解析；fail-closed）
- * @throws STALL/writer-lease-io（创建/读写/清理 IO 失败）
- * @throws STALL/writer-lease-contended（清理死锁一次后仍抢不到）
+ * 接管判定（满足其一即可清理一次旧锁重试）：
+ *   1. 旧持锁进程已死（`!isPidAlive(holder.pid)`）；
+ *   2. 旧持锁带 `expiresAt` 且 TTL 已过期（`now > holder.expiresAt`，支持卡死/分区进程安全接管）。
+ * 否则（存活且未过期）一律 `STALL/writer-lease-held` 拒启（不覆盖）。
  */
-export function acquireWriterLease(dbPath: string, owner: string): WriterLease {
+export function acquireWriterLease(
+  dbPath: string,
+  owner: string,
+  opts?: AcquireWriterLeaseOptions,
+): WriterLease {
   if (typeof owner !== 'string' || owner.trim() === '') {
     configInvalid('writer-lease-owner-invalid', 'owner 必须是非空字符串')
   }
+  const ttlMs = opts?.ttlMs === undefined ? undefined : assertValidTtlMs(opts.ttlMs)
+  const clock = opts?.clock ?? ((): number => Date.now())
+  const aliveCheck = opts?.isPidAlive ?? isProcessAlive
+  const pid = opts?.pid ?? process.pid
+  if (!Number.isInteger(pid) || pid <= 0) {
+    configInvalid('writer-lease-pid-invalid', `pid 须为正整数，实得 ${String(pid)}`)
+  }
   const target = resolveLedgerPath(dbPath)
   const lockPath = `${target}.writer.lock`
-  const record: LeaseFileContent = { pid: process.pid, owner, at: Date.now() }
+  const at = clock()
+  const record: LeaseFileContent = {
+    pid,
+    owner,
+    at,
+    ...(opts?.leaseId !== undefined ? { leaseId: opts.leaseId } : {}),
+    ...(ttlMs !== undefined ? { ttlMs, expiresAt: at + ttlMs } : {}),
+  }
   const writtenRaw = `${JSON.stringify(record)}\n`
-  /** 死 pid 只清理一次：防止两个新写者在同一把死锁上互相删除 */
-  let cleanedDeadLock = false
+  /** 死 pid / 过期锁只清理一次：防止两个新写者在同一把旧锁上互相删除 */
+  let cleanedStaleLock = false
 
   for (let attempt = 0; attempt < MAX_ACQUIRE_ATTEMPTS; attempt += 1) {
     let fd: number
@@ -270,7 +399,7 @@ export function acquireWriterLease(dbPath: string, owner: string): WriterLease {
       fd = openSync(lockPath, 'wx', 0o600)
     } catch (err) {
       if (errnoOf(err) !== 'EEXIST') throw classifyCreateFailure(err, lockPath)
-      // —— 已有锁：判持有者生死 ——
+      // —— 已有锁：判持有者生死与 TTL 是否过期 ——
       const raw = readLockRaw(lockPath)
       if (raw === undefined) continue // 竞态：锁在 EEXIST 后消失，重试创建
       const holder = parseLeaseRecord(raw)
@@ -281,15 +410,17 @@ export function acquireWriterLease(dbPath: string, owner: string): WriterLease {
             '拒绝自动清理无法证明死亡的锁（fail-closed）',
         )
       }
-      if (isProcessAlive(holder.pid)) throw heldError(holder)
-      if (cleanedDeadLock) {
+      const now = clock()
+      const ttlExpired = holder.expiresAt !== undefined && now > holder.expiresAt
+      if (!ttlExpired && aliveCheck(holder.pid)) throw heldError(holder)
+      if (cleanedStaleLock) {
         throw stall(
           'writer-lease-contended',
-          `已清理一次死 pid 锁（pid=${holder.pid} owner=${holder.owner}）后仍被占用；` +
+          `已清理一次旧锁（pid=${holder.pid} owner=${holder.owner}）后仍被占用；` +
             '不再二次清理（避免与新写者互删）',
         )
       }
-      cleanedDeadLock = true
+      cleanedStaleLock = true
       // 清理前复核内容未被换手：内容变了就回循环重新判（不删别人的新锁）
       const again = readLockRaw(lockPath)
       if (again === undefined) continue
@@ -300,14 +431,14 @@ export function acquireWriterLease(dbPath: string, owner: string): WriterLease {
         if (errnoOf(unlinkErr) !== 'ENOENT') {
           throw stall(
             'writer-lease-io',
-            `清理死 pid 锁失败：${sanitize(errorMessage(unlinkErr), lockPath)}`,
+            `清理旧锁失败：${sanitize(errorMessage(unlinkErr), lockPath)}`,
           )
         }
       }
       continue
     }
 
-    // —— 赢家：写内容（pid/owner/at）→ fsync → 关闭 ——
+    // —— 赢家：写内容 → fsync → 关闭 ——
     try {
       const written = writeSync(fd, writtenRaw)
       if (written !== Buffer.byteLength(writtenRaw, 'utf8')) {
@@ -340,24 +471,24 @@ export function acquireWriterLease(dbPath: string, owner: string): WriterLease {
 }
 
 /**
- * 打开**受围栏约束**的台账写者：先取 lease → `openLedger`。
- *
- * 失败分类：
- *   - 取租约失败 → 原样上抛（CONFIG_INVALID/STALL 见 `acquireWriterLease`）；
- *   - `openLedger`（建库/migrate）失败 → **先释放本次 lease** 再上抛：已分类错误
- *     （CONFIG_INVALID/EVOLVE_REJECT 等）原样保留；未分类引擎错误包装为
- *     `STALL/db-open-failed`（detail 脱敏），不把租约留给下一个写者。
- *
- * `close()` 顺序：先 `db.close()`（原句柄），成功后释放 lease。关库失败时**不释放**租约
- * ——库句柄可能仍持有，放进第二个写者就是双写；残留锁由下次启动按死 pid 清理。
- * close 幂等（重复调用不再关库/释放）。**必须经 `close()`**：直接 `ledger.db.close()`
- * 会绕过租约释放（锁残留到下次启动的死 pid 清理）。
- *
- * @param dbPath 台账库路径
- * @param owner  持有者标识（缺省 `writer:<pid>`；写入锁文件）
+ * 打开**受跨进程围栏约束**的台账写者：
+ *   1. 取 OS 锁文件租约（含 TTL/leaseId；活且未过期写者直接 `STALL/writer-lease-held` 拒）；
+ *   2. 打开 SQLite 并迁移；
+ *   3. 在 `BEGIN IMMEDIATE` 事务内认领严格单调递增 `FenceToken`（持久化到 `daemon_kv`）并刷新锁文件；
+ *   4. 返回 `FencedLedger`（extends `Ledger`）：全部 SQLite 写口自动在事务内校验当前代次，
+ *      旧代次/过期/已释放写一律 fail-closed 回滚；`close()` 先在库内标记释放（不降代次）→ 关库 → 删锁。
  */
-export function openLedgerWriter(dbPath: string, owner: string = `writer:${process.pid}`): Ledger {
-  const lease = acquireWriterLease(dbPath, owner)
+export function openLedgerWriter(
+  dbPath: string,
+  owner: string = `writer:${process.pid}`,
+  opts?: OpenLedgerWriterOptions,
+): FencedLedger {
+  const ttlMs = assertValidTtlMs(opts?.ttlMs ?? DEFAULT_WRITER_LEASE_TTL_MS)
+  const clock = opts?.clock ?? ((): number => Date.now())
+  const aliveCheck = opts?.isPidAlive ?? isProcessAlive
+  const pid = opts?.pid ?? process.pid
+  const leaseId = randomUUID()
+  const lease = acquireWriterLease(dbPath, owner, { ttlMs, leaseId, clock, isPidAlive: aliveCheck, pid })
   let ledger: Ledger
   try {
     ledger = openLedger(lease.dbPath)
@@ -370,14 +501,37 @@ export function openLedgerWriter(dbPath: string, owner: string = `writer:${proce
     )
   }
 
-  let closed = false
-  return {
-    ...ledger,
-    close(): void {
-      if (closed) return
+  let grant
+  try {
+    const claimed = claimWriterFence(ledger.db, {
+      owner,
+      pid,
+      leaseId,
+      ttlMs,
+      clock,
+      isPidAlive: aliveCheck,
+    })
+    grant = claimed.grant
+    lease.refresh?.({ expiresAt: grant.expiresAt, fenceToken: grant.token })
+  } catch (err) {
+    try {
       ledger.close()
-      closed = true
+    } catch {
+      // 不覆盖原始围栏错误
+    }
+    lease.release()
+    throw err
+  }
+
+  return wrapFencedLedger({
+    ledger,
+    initialGrant: grant,
+    clock,
+    onRenewCommitted: (renewed) => {
+      lease.refresh?.({ expiresAt: renewed.expiresAt, fenceToken: renewed.token })
+    },
+    onCloseReleaseLock: () => {
       lease.release()
     },
-  }
+  })
 }

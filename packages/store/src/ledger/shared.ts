@@ -5,7 +5,48 @@
  * parseJsonValue（JSON 列解析闸）、errorMessage（消息文本化）。不持连接/状态——db 由
  * openLedger 唯一持有，face 工厂按需接收同一句柄（避免双源）。
  */
+import type { DatabaseSync } from 'node:sqlite'
 import { configInvalid } from '@studio-next/contract'
+
+let atomicSpSeq = 0
+
+/**
+ * 原子块包装（支持嵌套在 `runFencedTransaction` 内）：
+ *   - 连接尚未开启事务 → `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK`；
+ *   - 连接已在外部事务中 → `SAVEPOINT` / `RELEASE` / `ROLLBACK TO`。
+ */
+export function runAtomic<T>(db: DatabaseSync, label: string, fn: () => T): T {
+  if (!db.isTransaction) {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const out = fn()
+      db.exec('COMMIT')
+      return out
+    } catch (err) {
+      try {
+        if (db.isTransaction) db.exec('ROLLBACK')
+      } catch {
+        // 不覆盖原始错误
+      }
+      throw err
+    }
+  }
+  const sp = `sp_${label}_${++atomicSpSeq}`
+  db.exec(`SAVEPOINT ${sp}`)
+  try {
+    const out = fn()
+    db.exec(`RELEASE ${sp}`)
+    return out
+  } catch (err) {
+    try {
+      db.exec(`ROLLBACK TO ${sp}`)
+      db.exec(`RELEASE ${sp}`)
+    } catch {
+      // 不覆盖原始错误
+    }
+    throw err
+  }
+}
 
 /** appendEvent 结果：appended=false 表示命中幂等规则（同 id 全列一致的重复入账被跳过） */
 export interface AppendResult {

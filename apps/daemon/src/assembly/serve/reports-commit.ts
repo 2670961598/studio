@@ -16,12 +16,16 @@
 import {
   assertCompanyWorkTreeRoot,
   createCommit,
+  headCommit,
   isWorktreeNoise,
+  readLog,
   stagePaths,
   stagedPaths,
   statusEntries,
   unstagePaths,
 } from '../../engine/company-commit/git.ts'
+import { maxCommittedFenceToken, ORDER_TRAILERS } from '../../engine/company-commit/index.ts'
+import type { CommitFenceGrant, CommitFenceGuard } from '../../engine/company-commit/types.ts'
 
 /** 报表产出目录前缀（docs/04-§三 落点约定） */
 const REPORTS_PREFIX = 'reports/'
@@ -32,11 +36,13 @@ export interface ReportsCommitDeps {
   readonly log: (line: string) => void
   /** 时钟（commit message 时间锚；缺省 Date.now） */
   readonly now?: () => number
+  /** 跨进程写者围栏（ARCH-01 / P0-07）：暂存前与提交前双校验 + 历史高水位检查 */
+  readonly fence?: CommitFenceGuard
 }
 
 export interface ReportsCommitResult {
   readonly status: 'committed' | 'clean' | 'disabled' | 'blocked' | 'error'
-  /** 本次 commit hash（status=committed） */
+  /** 本次 commit hash（status=committed；回执未知且 HEAD 已推进时亦如实返回探测到的 hash） */
   readonly commit?: string
   /** 本次纳入的 reports 脏路径数 */
   readonly staged: number
@@ -56,8 +62,30 @@ export function createReportsCommitFace(deps: ReportsCommitDeps): { commitPendin
       inFlight = true
       const dir = deps.companyDir
       let reportPaths: string[] = []
+      let headBefore: string | null = null
+      let fenceGrant: CommitFenceGrant | undefined
       try {
+        // ① 围栏前置校验（旧代次/过期写者在触碰 git 索引前即被阻断）
+        if (deps.fence !== undefined) {
+          try {
+            fenceGrant = deps.fence.assertCurrent('reports-commit:pre-stage')
+          } catch (err) {
+            const reason = err instanceof Error ? err.message : String(err)
+            return { status: 'blocked', staged: 0, otherDirty: 0, reason: `writer-fence-rejected(${reason})` }
+          }
+        }
         await assertCompanyWorkTreeRoot(dir)
+        if (fenceGrant !== undefined) {
+          const highWater = maxCommittedFenceToken(await readLog(dir))
+          if (fenceGrant.token < highWater) {
+            return {
+              status: 'blocked',
+              staged: 0,
+              otherDirty: 0,
+              reason: `writer-fence-stale(token=${fenceGrant.token}<highWater=${highWater})`,
+            }
+          }
+        }
         // 索引既有暂存必须为空（daemon 唯一写者；有暂存=别的流程半途，交由人工/对应流程处置）
         const preStaged = await stagedPaths(dir)
         if (preStaged.length > 0) {
@@ -69,19 +97,55 @@ export function createReportsCommitFace(deps: ReportsCommitDeps): { commitPendin
         if (reportPaths.length === 0) return { status: 'clean', staged: 0, otherDirty }
         await stagePaths(dir, reportPaths)
         const staged = await stagedPaths(dir)
-        const outside = staged.filter((path) => !path.startsWith(REPORTS_PREFIX))
+        const outside = staged.filter((p) => !p.startsWith(REPORTS_PREFIX))
         if (outside.length > 0) {
           await unstagePaths(dir, reportPaths)
           return { status: 'blocked', staged: 0, otherDirty, reason: `staged-outside-reports(${String(outside.length)})` }
         }
-        const commit = await createCommit(
-          dir,
-          `reports: 收敛报表产出（${String(reportPaths.length)} 件；${new Date(now()).toISOString()}）`,
-        )
+        // ② 提交前二次围栏校验（防暂存后代次失权；失权即撤销暂存，不产 commit）
+        if (deps.fence !== undefined && fenceGrant !== undefined) {
+          try {
+            const preCommitGrant = deps.fence.assertCurrent('reports-commit:pre-commit')
+            if (preCommitGrant.token !== fenceGrant.token || preCommitGrant.leaseId !== fenceGrant.leaseId) {
+              await unstagePaths(dir, reportPaths)
+              return {
+                status: 'blocked',
+                staged: 0,
+                otherDirty,
+                reason: `writer-fence-stale(pre=${fenceGrant.token},now=${preCommitGrant.token})`,
+              }
+            }
+          } catch (err) {
+            await unstagePaths(dir, reportPaths)
+            const reason = err instanceof Error ? err.message : String(err)
+            return { status: 'blocked', staged: 0, otherDirty, reason: `writer-fence-rejected(${reason})` }
+          }
+        }
+        headBefore = await headCommit(dir)
+        const baseMsg = `reports: 收敛报表产出（${String(reportPaths.length)} 件；${new Date(now()).toISOString()}）`
+        const commitMsg =
+          fenceGrant === undefined ? baseMsg : `${baseMsg}\n\n${ORDER_TRAILERS.fenceToken}: ${String(fenceGrant.token)}`
+        const commit = await createCommit(dir, commitMsg)
+        deps.fence?.afterCommitHook?.(commit)
         deps.log(`[serve] 公司目录报表挂单 commit：${commit.slice(0, 12)}（${String(reportPaths.length)} 件；其它脏路径 ${String(otherDirty)} 未纳入）`)
         return { status: 'committed', commit, staged: reportPaths.length, otherDirty }
       } catch (err) {
-        // commit 前置/提交失败：尽力回滚本次暂存（不把半成品索引留给后续流程）
+        const reason = err instanceof Error ? err.message : String(err)
+        // 回执未知检测：若 HEAD 已推进，绝不 unstage/改写历史，留明确 RECEIPT_UNKNOWN 审计
+        const headAfter = await headCommit(dir).catch(() => null)
+        if (headBefore !== null && headAfter !== null && headAfter !== headBefore) {
+          deps.log(
+            `[serve] 公司目录报表挂单 commit 回执未知（RECEIPT_UNKNOWN；HEAD=${headAfter.slice(0, 12)}；fence=${fenceGrant?.token ?? 'none'}；不回滚历史）：${reason}`,
+          )
+          return {
+            status: 'error',
+            commit: headAfter,
+            staged: 0,
+            otherDirty: 0,
+            reason: `receipt-unknown:commit=${headAfter};${reason}`,
+          }
+        }
+        // commit 前置/提交失败且 HEAD 未变：尽力回滚本次暂存（不把半成品索引留给后续流程）
         if (reportPaths.length > 0) {
           try {
             await unstagePaths(dir, reportPaths)
@@ -89,7 +153,6 @@ export function createReportsCommitFace(deps: ReportsCommitDeps): { commitPendin
             /* 回滚失败由 blocked/error 如实上报，不掩盖原错误 */
           }
         }
-        const reason = err instanceof Error ? err.message : String(err)
         deps.log(`[serve] 公司目录报表挂单 commit 失败（不重试、不回滚已成立历史）：${reason}`)
         return { status: 'error', staged: 0, otherDirty: 0, reason }
       } finally {

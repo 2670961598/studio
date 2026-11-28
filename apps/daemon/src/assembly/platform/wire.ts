@@ -17,8 +17,10 @@ import { resolve as resolvePath } from 'node:path'
 import type { FieldProvisionMap, FlowPlatform } from '@studio-next/contract'
 import { createGateway, CONTROL_TICKET, type Gateway, type RootDelegationOptions } from '@studio-next/gateway'
 import { createLocalPlatform } from '@studio-next/localplatform'
+import { writerFenceOf, type Ledger } from '@studio-next/store'
 import { createTaigaPlatform, type TaigaAuth, type TaigaEntity } from '@studio-next/taiga'
 import { createFakePlatform } from '../../engine/fakes.ts'
+import { createPlatformWriteFence } from '../../engine/fencing/platform-fence.ts'
 import { createAuthorityGate, type AuthorityGate } from '../../engine/tools/authority-gate.ts'
 import {
   AUTHORITY_EVIDENCE_EVENT,
@@ -30,7 +32,7 @@ import {
   assertAuthorityModeNotOverdue,
   parseAuthorityEnforceByMs,
 } from '../../engine/tools/authority-policy.ts'
-import { createGatedPlatform } from '../../engine/tools/gated-platform.ts'
+import { createGatedPlatform, type PlatformWriteFence } from '../../engine/tools/gated-platform.ts'
 // 类型环破口（IMPL-06-05）：ServeConfig 归位 assembly/serve/config.ts（本件只做平台接线，
 // 不经 serve.ts 门面取型——门面只保留公共导出/转发）
 import { GATEWAY_SECRET_ENV, type DaemonIdentity, type ServeConfig } from '../serve/config.ts'
@@ -88,6 +90,8 @@ export interface WireGatedPlatformDeps {
   requireClaim?: boolean
   /** shadow 失效日（daemon.yaml `authorityEnforceBy`；ISO YYYY-MM-DD，过期待 shadow 启动即拒） */
   enforceBy?: string
+  /** 跨进程写者围栏（ARCH-01 / P0-07）：生产装配由 buildServeRuntime 注入，缺省仅测试对照面 */
+  fence?: PlatformWriteFence
 }
 
 export function wireGatedPlatform(
@@ -170,7 +174,42 @@ export function wireGatedPlatform(
             }
           : createAuthorityLedgerSink({ ...deps.authorityEvidence, log, clock }),
     })
-  return createGatedPlatform(raw, gateway, { ctx, author, authority })
+  // 跨进程写者围栏（ARCH-01 / P0-07）：显式注入优先；生产装配（authorityEvidence.ledger 来自 openLedgerWriter）
+  // 自动派生 SQLite 围栏 + LocalFile 平台根高水位 + 回执未知审计落账，零改 runtime.ts 行数。
+  const autoVerifier = writerFenceOf(deps?.authorityEvidence?.ledger as Ledger | undefined)
+  const resolvedFence: PlatformWriteFence | undefined =
+    deps?.fence ??
+    (autoVerifier === undefined
+      ? undefined
+      : createPlatformWriteFence({
+          verifier: autoVerifier,
+          ...(config.platform === 'localfile'
+            ? { platformRoot: resolvePath(config.platformDir ?? `${config.rootDir}/platform`) }
+            : {}),
+          ...(deps?.authorityEvidence !== undefined
+            ? {
+                ledger: deps.authorityEvidence.ledger as Ledger,
+                company: deps.authorityEvidence.company,
+                dept: deps.authorityEvidence.dept,
+                actor: deps.authorityEvidence.actor,
+              }
+            : {}),
+          clock,
+          log,
+        }))
+  if (resolvedFence !== undefined) {
+    const grant = autoVerifier?.currentGrant()
+    log(
+      `[serve] 平台写围栏已接：FenceToken=${grant === undefined ? 'injected' : String(grant.token)}` +
+        `${config.platform === 'localfile' ? '（含 LocalFile 平台根高水位防线）' : ''}（旧代次写拒、回执未知留痕）`,
+    )
+  }
+  return createGatedPlatform(raw, gateway, {
+    ctx,
+    author,
+    authority,
+    ...(resolvedFence !== undefined ? { fence: resolvedFence } : {}),
+  })
 }
 
 /**

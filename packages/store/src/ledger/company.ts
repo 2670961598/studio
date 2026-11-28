@@ -24,7 +24,7 @@ import {
   type WorkRecord,
 } from '../records.ts'
 import { assertRecord, optNum, optStr, str, type SqlRow } from '../row-helpers.ts'
-import { canonicalJson, parseJsonArray, type AppendResult } from './shared.ts'
+import { canonicalJson, parseJsonArray, runAtomic, type AppendResult } from './shared.ts'
 import { rowToSession, rowToWorkRecord } from './work-records.ts'
 
 /** syncCompany 结果：本次镜像落库的 people / departments 行数（入参快照的行数，非库内总行数） */
@@ -205,8 +205,7 @@ export function createCompanyFace(db: DatabaseSync): CompanyFace {
       seenDepts.add(row.path)
       deptRows.push(row)
     }
-    db.exec('BEGIN')
-    try {
+    runAtomic(db, 'sync_company', () => {
       const upsertPerson = db.prepare(
         `INSERT INTO people (person_id, name, login, level, dept) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(person_id) DO UPDATE SET
@@ -222,11 +221,7 @@ export function createCompanyFace(db: DatabaseSync): CompanyFace {
       for (const r of deptRows) {
         upsertDept.run(r.path, r.company, r.leader, JSON.stringify(r.functions), JSON.stringify(r.lanes), r.parent_path ?? null)
       }
-      db.exec('COMMIT')
-    } catch (err) {
-      db.exec('ROLLBACK')
-      throw err
-    }
+    })
     return { people: peopleRows.length, departments: deptRows.length }
   }
 
@@ -288,8 +283,7 @@ export function createCompanyFace(db: DatabaseSync): CompanyFace {
       }
       return r
     })
-    db.exec('BEGIN')
-    try {
+    runAtomic(db, 'replace_todo_queue', () => {
       db.prepare('DELETE FROM todo_queue WHERE company = ?').run(company)
       for (const r of parsed) {
         insertTodoQueue.run(
@@ -306,11 +300,7 @@ export function createCompanyFace(db: DatabaseSync): CompanyFace {
           r.updated_at,
         )
       }
-      db.exec('COMMIT')
-    } catch (err) {
-      db.exec('ROLLBACK')
-      throw err
-    }
+    })
     return parsed.length
   }
 
