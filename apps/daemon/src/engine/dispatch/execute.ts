@@ -64,7 +64,7 @@ import { releaseWithEpoch } from '../lanes/release.ts'
 import { yieldAttemptCloseout } from '../recovery/closeout.ts'
 import { evaluateDispatchAcceptance } from '../acceptance/index.ts'
 import { selectModelSource, classifyFailure, isFailoverClass, type SelectOutcome } from '../routing/router.ts'
-import { quotaProbeNote, recordRoutedFailure } from '../routing/quota-gate.ts'
+import { effectiveJobAnchor, guardTierSupplyQuota, isDshDispatchAdapter, quotaProbeNote, recordRoutedFailure, recordSupplyQuotaFailure } from '../routing/quota-gate.ts'
 import { provisionSourceOverlay } from '../routing/overlay.ts'
 import { adapterForSource, reconcileSourceResume, sameExecutorFamily, sourceExecutorFamilies, sourceRef } from '../routing/source-executor.ts'
 import { budgetView, createModelCatalog, foldBudgets, type ModelsConfig, type ModelSourceSpec } from '@studio-next/core'
@@ -168,7 +168,7 @@ export async function executeDispatch(
         ticket,
         assignee: fresh.assignee,
         people,
-        jobAnchor: index.jobAnchorOf(ticket),
+        jobAnchor: effectiveJobAnchor(index, ticket, tickEvents),
         jobTierOf: (id) => ledger.getJob(id)?.model_tier,
       },
       config,
@@ -394,6 +394,12 @@ export async function executeDispatch(
         const note = `MODEL_ROUTING_FAIL;tier=${tierResolve?.tier};reason=${routingOutcome.outcome.reason};${routingOutcome.outcome.detail}（task-56 fail-closed 不降档）`
         return fail(note)
       }
+      const tierProvider = tierResolve !== undefined ? rt.catalog?.tiers().find((t) => t.tier === tierResolve.tier)?.provider : undefined
+      if (routedSource === undefined && tierResolve !== undefined) {
+        const tierQuota = guardTierSupplyQuota(rt, { provider: tierProvider, tier: tierResolve.tier, adapterName: bound.adapter.name, ticket, at })
+        if (!tierQuota.ok) return fail(tierQuota.detail)
+        routingNote += tierQuota.probeNote
+      }
       const personDay = personDayGateInput(costGuard, person, ledger, at) // 闸四·人日 hard 线（R6）：段声明且有 gate 档才带
       const gateDeps = routedCatalog !== undefined ? { ...budgetDeps, catalog: routedCatalog } : budgetDeps
       const gate = await gateDispatch(gateDeps, {
@@ -430,18 +436,8 @@ export async function executeDispatch(
               ...(workerKeys.makeNonce !== undefined ? { makeNonce: workerKeys.makeNonce } : {}),
             })
           : undefined
-      // Kimi via DSH（docs/quality/kimi-on-dsh.md §4）：实际生效 provider=kimi-coding 且执行器为
-      // dsh 家族时，launch 前现读（按需刷新）token 文件注入 KIMI_API_KEY（同 v1.4 env 通道；
-      // 凭据值红名单，任何 note/日志/台账永不含）。fail-safe：文件缺失/刷新败=不注入不阻派发
-      //（worker AUTH 失败收场→路由按 auth 类冷却换源，glm-main 兜底）。failover 换源后重建 brief。
-      // 注入 provider=「实际生效源」：路由面选中源优先（routedSource，failover 换源随重建刷新）；
-      // 无路由面但 tier overlay 生效时取 tier 解析 provider（models.yaml hot-swap 写
-      // var/tmp/dsh-tier-<tier>.yml 仍生效）——事故 2026-11-23：tier 执行器名（dsh-high/dsh-mid/
-      // dsh-low）下 routingActive 不成立、routedSource 恒 undefined，注入只认 routedSource 致
-      // worker 拿不到 KIMI_API_KEY 必败（GATE_FAIL 连击→熔断）。两者皆无=undefined 不注入。
-      const tierProvider = tierResolve !== undefined
-        ? rt.catalog?.tiers().find((t) => t.tier === tierResolve.tier)?.provider
-        : undefined
+      // Kimi via DSH（kimi-on-dsh §4）：dsh 家族×实际生效 provider=kimi-coding（routedSource 优先，无路由面取
+      // tierProvider，2026-11-23 事故修）注入 KIMI_API_KEY（v1.4 env 通道，值红名单）；缺失/刷新败 fail-safe 不阻派发。
       const buildLaunchBrief = async (): Promise<TaskBrief> => {
         const kimiCreds = await kimiTokenCredentials(rt.deps.kimiToken, { executorName: bound.adapter.name, provider: routedSource?.provider ?? tierProvider })
         return {
@@ -498,6 +494,9 @@ export async function executeDispatch(
         const step = await routeFailoverOn(launchErr, firstMsg)
         if (step.kind === 'failed') return step.result
         if (step.kind === 'not') {
+          if (routedSource === undefined && tierResolve !== undefined && tierProvider !== undefined && isDshDispatchAdapter(bound.adapter.name)) {
+            recordSupplyQuotaFailure(rt, { provider: tierProvider, sourceId: `tier:${tierResolve.tier}`, err: launchErr, at, ticket })
+          }
           if (failoverNote !== '') throw new Error(`${firstMsg}；${failoverNote}`)
           throw launchErr
         }
@@ -538,6 +537,7 @@ export async function executeDispatch(
         laneEpoch: liveLaneEpoch,
         personId: person.id,
         ...(routedSource !== undefined && tierResolve !== undefined ? { routedSourceId: routedSource.id, routedTier: tierResolve.tier } : {}),
+        ...(routedSource === undefined && tierResolve !== undefined && tierProvider !== undefined && isDshDispatchAdapter(bound.adapter.name) ? { supplyProvider: tierProvider, supplyTier: tierResolve.tier } : {}),
         startedAt: at,
         dispatchedAtSeq: seq,
         ...(bound.instructionsPath !== undefined ? { instructionsPath: bound.instructionsPath } : {}),

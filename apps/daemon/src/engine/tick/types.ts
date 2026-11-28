@@ -361,6 +361,9 @@ export interface Inflight {
   /** task-56 多源路由：本次 launch 选中的源（在途不换；收割回填用） */
   routedSourceId?: string
   routedTier?: import('@studio-next/core').TierId
+  /** task-168：非路由面（dsh-mid/dsh-high/dsh-low 或单源档）实际生效供给 provider/tier（收割配额回填与 GATE_FAIL provider= 锚用） */
+  supplyProvider?: string
+  supplyTier?: import('@studio-next/core').TierId
   /** 派发拍序：本拍派发的下一拍才可收割（同拍单至多一动作的收割侧落点） */
   dispatchedAtSeq: number
   /** task-125：本次 attempt 开始墙钟（stall 静默锚下界；新 attempt 重置） */

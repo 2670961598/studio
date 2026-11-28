@@ -272,13 +272,15 @@ export function createEngine(deps: EngineDeps): Engine {
       return rt.config
     },
     modelRoutingHealth: () => {
-      if (rt.modelRouting === undefined) return undefined
+      if (rt.modelRouting === undefined && rt.supplyQuota === undefined) return undefined
       const now = Date.now()
       return {
-        sources: Object.entries(rt.modelRouting.sources).flatMap(([tier, sources]) =>
-          (sources ?? []).map((source) => routingHealthRow(tier, source, rt.modelRouting?.state[source.id], now)),
-        ),
-        // task-157：供给级配额池行（引擎钟——阻塞/恢复/探针态与决策级门控同帧）
+        sources: rt.modelRouting === undefined
+          ? []
+          : Object.entries(rt.modelRouting.sources).flatMap(([tier, sources]) =>
+              (sources ?? []).map((source) => routingHealthRow(tier, source, rt.modelRouting?.state[source.id], now)),
+            ),
+        // task-157/168：供给级配额池行（引擎钟——阻塞/恢复/探针态与决策级门控同帧，含单源档）
         quota: quotaHealthRows(rt, rt.now()),
       }
     },

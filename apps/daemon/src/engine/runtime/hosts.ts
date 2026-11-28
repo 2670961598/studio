@@ -11,6 +11,7 @@ import type { HarvestAttemptHost } from '../harvest/batch.ts'
 import { effectiveStallAfterMs, probeInflightActivity } from '../watchdog/liveness.ts'
 import type { StallResponseHost } from '../watchdog/stall-response.ts'
 import { failHarvest, finalizeHarvest } from '../harvest/finalize.ts'
+import { recordHarvestFaultQuota } from '../routing/quota-gate.ts'
 import { recoverStaleTicket } from '../recovery/orphan-recovery.ts'
 import { closeoutAttemptOf } from '../recovery/closeout.ts'
 import type { EngineRuntime } from './types.ts'
@@ -108,6 +109,7 @@ export function harvestHostOf(rt: EngineRuntime, tickEvents: EventRecord[], erro
     fault: (entry, detail, requirements) => {
       const stale = staleLeaseOf(rt, entry)
       if (stale !== undefined) return rejectStaleCompletion(rt, entry, stale, tickEvents, errors)
+      recordHarvestFaultQuota(rt, entry, detail, rt.now())
       return failHarvest(rt, entry, tickEvents, detail, requirements, errors)
     },
   }

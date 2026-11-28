@@ -124,6 +124,8 @@ export interface EngineRuntime {
      * 唯一写口=routing/quota-gate.ts；跨单共享） */
     quota: import('@studio-next/core').SupplyQuotaState
   }
+  /** 供给级配额池（task-168：catalog 或 modelRouting 在场即开——单源档与多源档共享同池，kv `model-routing.quota`） */
+  supplyQuota?: import('@studio-next/core').SupplyQuotaState
   /** task-34 模型热切：拍边界替换价目表/角色路由（实现 clamp 在 createRuntime 闭包内） */
   applyModelsUpdate(update: import('./contract.ts').ModelRuntimeUpdate): void
   readonly records: RecordWirePort | undefined

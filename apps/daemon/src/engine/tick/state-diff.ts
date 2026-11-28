@@ -292,7 +292,7 @@ export async function stateDiffPhase(
       // 同池窗口未到=hold（daemon 本地码，不占泳道/不计动作/不烧 attempt；阻塞期 ESCALATE 逐池一条）；
       // 恢复期首单认领探针放行（claimed 计一次变体）；路由面未开/拿不准=不拦，交 execute 级兜底。
       if (action.type === 'dispatch') {
-        const quotaGate = quotaGateVerdict(rt, ticket, issue, personId, relayResume.planOf(ticket), index, startedAt)
+        const quotaGate = quotaGateVerdict(rt, ticket, issue, personId, relayResume.planOf(ticket), index, startedAt, tickEvents)
         if (quotaGate?.hold !== undefined) {
           decisions.push({ ticket, intentKey, code: 'HOLD_QUOTA_WAIT', actionType: 'hold', state: issue.state, quota: quotaGate.hold })
           ctx.mutations += noteQuotaHold(rt, issue, quotaGate.hold, index.attemptOf(ticket), tickEvents)

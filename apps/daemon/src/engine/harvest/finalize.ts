@@ -39,7 +39,7 @@ import type { EngineRuntime } from '../runtime/types.ts'
 import type { Inflight } from '../tick/types.ts'
 import { applyWorkTransition } from '../work/transition.ts'
 import { recordSourceSuccess, serializeRoutingState } from '../routing/router.ts'
-import { recordRoutedFailure, resolveRoutedPool, routedProviderOf } from '../routing/quota-gate.ts'
+import { recordRoutedFailure, recordSupplyQuotaFailure, resolveRoutedPool, resolveSupplyPool, routedProviderOf } from '../routing/quota-gate.ts'
 import { TERMINAL_BACKFILL_GAP, reverifyTerminalByEvidence, terminalBackfillIneligibility, type TerminalBackfill } from './reverify.ts'
 import { claimAttemptCloseout, closeoutAnchored, closeoutSkipNote, releaseAttemptCloseout, settleAttemptCloseout } from '../recovery/closeout.ts'
 
@@ -124,6 +124,14 @@ export async function finalizeHarvest(
         const rec = recordRoutedFailure(rt, source, err, now(), ticket)
         makeEvent('ESCALATE', fresh, entry.attempt, tickEvents, { note: `MODEL_ROUTING_FAILOVER;tier=${entry.routedTier};source=${source.id};class=${rec.class};cooldownMs=${String(rec.cooldownMs)}（task-56）${rec.note}` })
       }
+    }
+  } else if (entry.supplyProvider !== undefined && entry.supplyTier !== undefined) {
+    // task-168：非路由面（dsh-mid/dsh-high/dsh-low 或单源档）收割配额回填——quota 失败即入同池阻塞并落 kv；探针成功开池
+    if (requirements.fourOk) {
+      resolveSupplyPool(rt, entry.supplyProvider, now())
+    } else {
+      const err = entry.foldTerminalError !== undefined ? { message: entry.foldTerminalError } : { status: 0, message: 'harvest-not-four' }
+      recordSupplyQuotaFailure(rt, { provider: entry.supplyProvider, sourceId: `tier:${entry.supplyTier}`, err, at: now(), ticket })
     }
   }
   // 收割批次登记（IMPL-06-03 / REC-EVD-01 观察面）：区间幂等键/证据项草案/gaps/结构位——

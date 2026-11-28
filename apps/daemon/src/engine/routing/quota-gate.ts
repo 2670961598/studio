@@ -11,9 +11,11 @@
  *   §3 观测：`noteQuotaHold`（ESCALATE 每阻塞期一条，routingWarnings 去重）、`quotaHealthRows`。
  * 纪律：只认正向证据——无 reset 不延长阻塞（回退=源冷却，到期单探针收敛）；拿不准不 hold。
  */
+import { tierOfExecutorName } from '@studio-next/adapters'
 import type { EventRecord, IssueRecord, TicketId } from '@studio-next/contract'
 import {
   claimQuotaProbe,
+  classifySupplyError,
   errorKindNote,
   pruneSupplyQuota,
   quotaBlockOf,
@@ -33,7 +35,8 @@ import type { EventIndex } from '../sentinel/events-index.ts'
 import type { EngineRuntime } from '../runtime/types.ts'
 import { modelTierDispatchFace, resolveModelTier } from '../tier/model-tier.ts'
 import { applyDispatchSelection } from '../work/dispatch-selection.ts'
-import { emptyRoutingState, recordSourceFailure, serializeRoutingState, type FailureClass } from './router.ts'
+import { COOLDOWN_DEFAULTS, emptyRoutingState, recordSourceFailure, serializeRoutingState, type FailureClass } from './router.ts'
+import { adapterForSource, sameExecutorFamily, sourceExecutorFamilies } from './source-executor.ts'
 
 /** daemon_kv 键（与 model-routing.state 并存、各自序列化；坏值保守重置为空=全开） */
 export const SUPPLY_QUOTA_KV_KEY = 'model-routing.quota'
@@ -85,16 +88,40 @@ export interface QuotaHealthRow {
 
 const iso = (ms: number): string => new Date(ms).toISOString()
 
-/** 池状态替换＋持久化（无变更=同一引用不落 kv） */
+/** 池状态读取：supplyQuota（含单源档）优先，兼容只装 modelRouting 的旧单测桩 */
+function quotaStateOf(rt: EngineRuntime): SupplyQuotaState | undefined {
+  return rt.supplyQuota ?? rt.modelRouting?.quota
+}
+
+/** 池状态替换＋持久化（无变更=同一引用不落 kv；supplyQuota 与 modelRouting.quota 同步保单一事实源） */
 function withQuota(rt: EngineRuntime, next: SupplyQuotaState): void {
-  const routing = rt.modelRouting
-  if (routing === undefined || next === routing.quota) return
-  routing.quota = next
+  const current = quotaStateOf(rt)
+  if (current === undefined || next === current) return
+  if (rt.supplyQuota !== undefined) rt.supplyQuota = next
+  if (rt.modelRouting !== undefined) rt.modelRouting.quota = next
   rt.ledger.kvSet(SUPPLY_QUOTA_KV_KEY, serializeSupplyQuotaState(next))
 }
 
 const hasProbeOf = (quota: SupplyQuotaState, ticket: TicketId): boolean =>
   Object.values(quota.pools).some((record) => record.probe?.ticket === ticket)
+
+/** task-168：dsh 派工执行位判定（裸 dsh 或 dsh-high/dsh-mid/dsh-low 档位；排除 dsh-judge/kimi/agy/fake） */
+export function isDshDispatchAdapter(name: string): boolean {
+  return name === 'dsh' || tierOfExecutorName(name)?.family === 'dsh'
+}
+
+/** task-168：有效岗锚（事件索引优先；同拍定时岗物化写入 tickEvents 的 PATROL 在索引之后，补扫 tickEvents） */
+export function effectiveJobAnchor(index: EventIndex, ticket: TicketId, tickEvents?: readonly EventRecord[]): string | undefined {
+  const indexed = index.jobAnchorOf(ticket)
+  if (indexed !== undefined || tickEvents === undefined) return indexed
+  for (let i = tickEvents.length - 1; i >= 0; i -= 1) {
+    const ev = tickEvents[i]
+    if (ev === undefined || ev.event !== 'PATROL' || ev.issue !== ticket) continue
+    const job = ev.note?.split(';').find((s) => s.startsWith('job='))?.slice('job='.length)
+    if (job !== undefined && job !== '') return job
+  }
+  return undefined
+}
 
 /**
  * 路由源失败登记（§2.2；launch 换源面与 harvest 回填面唯一入口）：源级冷却照旧＋持久化；
@@ -113,7 +140,9 @@ export function recordRoutedFailure(
   if (rt.modelRouting !== undefined) {
     rt.modelRouting.state = rec.state
     rt.ledger.kvSet('model-routing.state', serializeRoutingState(rec.state))
-    const quota = rt.modelRouting.quota
+  }
+  const quota = quotaStateOf(rt)
+  if (quota !== undefined) {
     if (rec.cls.kind === 'quota') {
       withQuota(rt, recordQuotaBlock(quota, {
         pool: quotaPoolKeyOf(source.provider),
@@ -132,30 +161,77 @@ export function recordRoutedFailure(
 }
 
 /**
- * 路由源成功回填后的池放开（§2.4：探针成功=删池记录=全开）。池仍在阻塞期（阻塞登记早于本单
- * 派发）→ 在途旧单成功不是恢复证据，不动。
+ * 非路由面（dsh-mid/dsh-high/dsh-low 或单源档）供给失败登记（task-168）：分类为 quota → 登记池阻塞
+ * 并持久化 `model-routing.quota`（无 reset 回退 quota 缺省冷却 15m）；非 quota 且本单持探针 → 释放认领。
  */
-export function resolveRoutedPool(rt: EngineRuntime, source: ModelSourceSpec, at: number): void {
-  const quota = rt.modelRouting?.quota
-  if (quota === undefined || quota.pools[quotaPoolKeyOf(source.provider)] === undefined) return
-  const pool = quotaPoolKeyOf(source.provider)
+export function recordSupplyQuotaFailure(
+  rt: EngineRuntime,
+  input: { readonly provider: string; readonly sourceId: string; readonly err: unknown; readonly at: number; readonly ticket?: TicketId },
+): ErrorClassification {
+  const cls = classifySupplyError(input.err, input.at)
+  const quota = quotaStateOf(rt)
+  if (quota === undefined) return cls
+  if (cls.kind === 'quota') {
+    withQuota(rt, recordQuotaBlock(quota, {
+      pool: quotaPoolKeyOf(input.provider),
+      window: cls.quotaWindow ?? 'unknown',
+      resetAt: cls.resetAt,
+      now: input.at,
+      fallbackMs: COOLDOWN_DEFAULTS.quota.baseMs,
+      sourceId: input.sourceId,
+      providerCode: cls.providerCode,
+    }))
+  } else if (input.ticket !== undefined && hasProbeOf(quota, input.ticket)) {
+    withQuota(rt, releaseQuotaProbesOf(quota, input.ticket))
+  }
+  return cls
+}
+
+/** 流异常直落 fault 面（绕过 finalizeHarvest）的配额/探针收口（task-168） */
+export function recordHarvestFaultQuota(
+  rt: EngineRuntime,
+  entry: { ticket: TicketId; routedSourceId?: string; routedTier?: TierId; supplyProvider?: string; supplyTier?: TierId; foldTerminalError?: string },
+  detail: string,
+  at: number,
+): void {
+  const err = { message: entry.foldTerminalError ?? detail }
+  if (rt.modelRouting !== undefined && entry.routedSourceId !== undefined && entry.routedTier !== undefined) {
+    const source = rt.modelRouting.sources[entry.routedTier]?.find((s) => s.id === entry.routedSourceId)
+    if (source !== undefined) {
+      recordRoutedFailure(rt, source, err, at, entry.ticket)
+      return
+    }
+  }
+  if (entry.supplyProvider !== undefined && entry.supplyTier !== undefined) {
+    recordSupplyQuotaFailure(rt, { provider: entry.supplyProvider, sourceId: `tier:${entry.supplyTier}`, err, at, ticket: entry.ticket })
+    return
+  }
+  const quota = quotaStateOf(rt)
+  if (quota !== undefined && hasProbeOf(quota, entry.ticket)) withQuota(rt, releaseQuotaProbesOf(quota, entry.ticket))
+}
+
+/** 供给池成功回填放开（§2.4：探针成功=删池记录=全开；池仍在阻塞期不动） */
+export function resolveSupplyPool(rt: EngineRuntime, provider: string, at: number): void {
+  const quota = quotaStateOf(rt)
+  const pool = quotaPoolKeyOf(provider)
+  if (quota === undefined || quota.pools[pool] === undefined) return
   if (quotaPoolVerdict(quota, pool, '', at) === 'blocked') return
   withQuota(rt, resolveQuotaOpen(quota, pool))
 }
 
 /**
- * 探针派发 DISPATCH 尾段（§2.5；选中路由源后、launch 前调用）：
- * - 本单持该池认领 → `;routing-quota-probe=1;routing-quota-pool=<p>`；
- * - 选中源不在认领池 → 释放他池认领（探针未发生，不得占位）；
- * - **派发即认领**：选中源所在池在恢复期且本单未持认领（决策级门控未开：人位未定/选择链拒派/
- *   认领了他池）→ 经同一 core 转移 `claimQuotaProbe` 认领（非 probe-claimable=不变）——单探针
- *   不变量不依赖决策级镜像面；他单在途（probe-other）时 select 层已跳过，本函数不冒认。
- * 非探针=''。
+ * 路由源成功回填后的池放开（§2.4：探针成功=删池记录=全开）。池仍在阻塞期（阻塞登记晚于本单
+ * 派发）→ 在途旧单成功不是恢复证据，不动。
  */
-export function quotaProbeNote(rt: EngineRuntime, source: ModelSourceSpec, ticket: TicketId, at: number): string {
-  const quota = rt.modelRouting?.quota
+export function resolveRoutedPool(rt: EngineRuntime, source: ModelSourceSpec, at: number): void {
+  resolveSupplyPool(rt, source.provider, at)
+}
+
+/** 池级探针 DISPATCH 尾段＋派发即认领（§2.5；多源路由面与单源/tier 档位面共用） */
+export function quotaProbeNoteForPool(rt: EngineRuntime, provider: string, ticket: TicketId, at: number): string {
+  const quota = quotaStateOf(rt)
   if (quota === undefined) return ''
-  const pool = quotaPoolKeyOf(source.provider)
+  const pool = quotaPoolKeyOf(provider)
   let next = quota
   for (const key of Object.keys(quota.pools)) {
     if (key !== pool && quota.pools[key]?.probe?.ticket === ticket) next = releaseQuotaProbe(next, key, ticket)
@@ -165,18 +241,62 @@ export function quotaProbeNote(rt: EngineRuntime, source: ModelSourceSpec, ticke
   return next.pools[pool]?.probe?.ticket === ticket ? `;routing-quota-probe=1;routing-quota-pool=${pool}` : ''
 }
 
+/**
+ * 探针派发 DISPATCH 尾段（§2.5；选中路由源后、launch 前调用）：
+ * 委托 `quotaProbeNoteForPool` 完成「持票尾段 / 释放他池 / 派发即认领」。非探针=''。
+ */
+export function quotaProbeNote(rt: EngineRuntime, source: ModelSourceSpec, ticket: TicketId, at: number): string {
+  return quotaProbeNoteForPool(rt, source.provider, ticket, at)
+}
+
+/**
+ * 非路由面（dsh-mid/dsh-high/dsh-low 或单源档）execute 级兜底门控＋派发即认领（task-168）：
+ * 直调 executeDispatch 或决策级门控未开时在此 fail-closed（零 budget reserve / 零 launch）；
+ * 恢复期放行即经同一 core 转移 `claimQuotaProbe` 认领单探针并返回 DISPATCH 尾段。
+ */
+export function guardTierSupplyQuota(
+  rt: EngineRuntime,
+  input: { readonly provider: string | undefined; readonly tier: TierId; readonly adapterName: string; readonly ticket: TicketId; readonly at: number },
+): { readonly ok: true; readonly probeNote: string } | { readonly ok: false; readonly detail: string } {
+  if (input.provider === undefined || !isDshDispatchAdapter(input.adapterName)) return { ok: true, probeNote: '' }
+  const quota = quotaStateOf(rt)
+  if (quota === undefined) return { ok: true, probeNote: '' }
+  const pool = quotaPoolKeyOf(input.provider)
+  const verdict = quotaPoolVerdict(quota, pool, input.ticket, input.at)
+  if (verdict === 'blocked') {
+    const block = quotaBlockOf(quota, pool, input.at)
+    const resetAt = block?.resetAt !== undefined ? `;resetAt=${iso(block.resetAt)}` : ''
+    const until = iso(block?.blockedUntil ?? input.at)
+    return {
+      ok: false,
+      detail: `MODEL_ROUTING_FAIL;tier=${input.tier};reason=ALL_SOURCES_UNAVAILABLE;tier=${input.tier} 全部源不可用（冷却/禁用/额度耗尽）：tier:${input.tier}:quota-window(window=${block?.window ?? 'unknown'}${resetAt};until=${until})（task-168 fail-closed 不降档）`,
+    }
+  }
+  if (verdict === 'probe-other') {
+    const holder = quota.pools[pool]?.probe?.ticket ?? 'n/a'
+    return {
+      ok: false,
+      detail: `MODEL_ROUTING_FAIL;tier=${input.tier};reason=ALL_SOURCES_UNAVAILABLE;tier=${input.tier} 全部源不可用（冷却/禁用/额度耗尽）：tier:${input.tier}:quota-probe-pending(ticket=${holder})（task-168 fail-closed 不降档）`,
+    }
+  }
+  return { ok: true, probeNote: quotaProbeNoteForPool(rt, input.provider, input.ticket, input.at) }
+}
+
 /** 派发未成（executeDispatch !ok）→ 释放本单全部探针认领（§2.4） */
 export function settleQuotaProbe(rt: EngineRuntime, ticket: TicketId, ok: boolean): void {
-  const quota = rt.modelRouting?.quota
+  const quota = quotaStateOf(rt)
   if (ok || quota === undefined || !hasProbeOf(quota, ticket)) return
   withQuota(rt, releaseQuotaProbesOf(quota, ticket))
 }
 
 /**
- * 决策级门控（§2.3）：与 execute `routingActive` 同源判路由面开——modelRouting+catalog 在场、本档
- * sources 非空、绑定适配器名==='dsh' 或本档 sources[].executor 在场；档位候选/续跑面/选择链改派
- * 均按 execute 同函数纯解析镜像（人位未定、选择链拒派=不拦，交 execute 级兜底 §2.5）。
- * 面开 → 逐源判定（`quotaHoldOf`）：有可放行源→放行；恢复期可认领→本单认领后放行；否则 hold。
+ * 决策级门控（§2.3 + task-168 全入口统一）：覆盖多源路由面（dsh/executorArmed）与单源/tier 执行器面
+ * （dsh-high/dsh-mid/dsh-low 及单源 dsh）——所有进入 state-diff dispatch 的入口（activity/mirror/
+ * relay/resume/schedule/circuit half-open）均经此处先查供给池：
+ *   - 任一可用源 open/probe-mine → 放行；
+ *   - 恢复期可认领 → 本单认领探针后放行；
+ *   - 否则 → HOLD_QUOTA_WAIT（不占泳道/不烧 attempt/不落 GATE_FAIL/不计断路连击）。
+ * 链锁定到非源家族外置执行器（task-141 F3）或选择链拒派/人位未定 → 不拦（交 execute 级兜底）。
  */
 export function quotaGateVerdict(
   rt: EngineRuntime,
@@ -186,33 +306,60 @@ export function quotaGateVerdict(
   resumePlan: ResumeDispatchPlan | undefined,
   index: EventIndex,
   at: number,
+  tickEvents?: readonly EventRecord[],
 ): QuotaGateOutcome | undefined {
-  const routing = rt.modelRouting
-  if (routing === undefined || rt.catalog === undefined || personId === undefined) return undefined
-  if (Object.keys(routing.quota.pools).length === 0) return undefined
-  withQuota(rt, pruneSupplyQuota(routing.quota, at)) // TTL 修剪（§2.1）：到期池记录保留 24h 后忘记
-  if (Object.keys(routing.quota.pools).length === 0) return undefined
+  let quota = quotaStateOf(rt)
+  if (quota === undefined || rt.catalog === undefined || personId === undefined) return undefined
+  if (Object.keys(quota.pools).length === 0) return undefined
+  withQuota(rt, pruneSupplyQuota(quota, at)) // TTL 修剪（§2.1）：到期池记录保留 24h 后忘记
+  quota = quotaStateOf(rt)
+  if (quota === undefined || Object.keys(quota.pools).length === 0) return undefined
   const tierResolve = resolveModelTier({
     ticket,
     assignee: issue.assignee,
     people: rt.people,
-    jobAnchor: index.jobAnchorOf(ticket),
+    jobAnchor: effectiveJobAnchor(index, ticket, tickEvents),
     jobTierOf: (id) => rt.ledger.getJob(id)?.model_tier,
   }, rt.config)
-  const sources = tierResolve === undefined ? undefined : routing.sources[tierResolve.tier]
-  if (tierResolve === undefined || sources === undefined || sources.length === 0) return undefined
+  if (tierResolve === undefined) return undefined
   const tierFallback = rt.registry.pick()
   if (tierFallback === undefined) return undefined
   const tierFace = modelTierDispatchFace(rt.registry, tierResolve.tier, tierFallback, rt.config.tierExecutors?.[tierResolve.tier])
   const resumeFace = resumePlan !== undefined ? resumeDispatchFace(rt.registry, resumePlan, tierFace?.adapter ?? tierFallback) : undefined
-  let adapter = resumeFace?.adapter ?? tierFace?.adapter ?? tierFallback
+  const tierCandidate = resumeFace?.adapter ?? tierFace?.adapter ?? tierFallback
+  const explicitSources = rt.modelRouting?.sources[tierResolve.tier]
+  const executorArmed = (explicitSources ?? []).some((source) => source.executor !== undefined)
+  let adapter = tierCandidate
+  let chainLocked = false
   if (rt.deps.dispatchSelection !== undefined) {
-    const selection = applyDispatchSelection({ registry: rt.registry, deps: rt.deps.dispatchSelection, ticket, personId, candidate: adapter, resumeActive: resumeFace?.active === true })
+    const sourceFamilies = sourceExecutorFamilies(explicitSources)
+    const selectionDeps = sourceFamilies.size > 0 ? { ...rt.deps.dispatchSelection, sourceExecutors: sourceFamilies } : rt.deps.dispatchSelection
+    const selection = applyDispatchSelection({ registry: rt.registry, deps: selectionDeps, ticket, personId, candidate: tierCandidate, resumeActive: resumeFace?.active === true })
     if (selection.kind === 'err') return undefined
     adapter = selection.adapter
+    chainLocked = adapter !== tierCandidate
   }
-  if (adapter.name !== 'dsh' && !sources.some((source) => source.executor !== undefined)) return undefined
-  return quotaHoldOf(sources, tierResolve.tier, ticket, at, routing.quota)
+  if (rt.modelRouting !== undefined && explicitSources !== undefined && explicitSources.length > 0 && (adapter.name === 'dsh' || executorArmed)) {
+    if (chainLocked && executorArmed) {
+      const sameFamily = explicitSources.some((source) => {
+        const picked = adapterForSource(source, rt.registry, tierCandidate)
+        return picked.kind === 'ok' && sameExecutorFamily(picked.value, adapter)
+      })
+      if (!sameFamily) return undefined // task-141 F3：选择链锁定外置执行器（非源家族），不按源池门控
+    }
+    return quotaHoldOf(explicitSources, tierResolve.tier, ticket, at, quota)
+  }
+  if (!isDshDispatchAdapter(adapter.name)) return undefined
+  const tierSpec = rt.catalog.tiers().find((t) => t.tier === tierResolve.tier)
+  if (tierSpec === undefined) return undefined
+  const tierSource: ModelSourceSpec = {
+    id: explicitSources?.[0]?.id ?? `tier:${tierSpec.tier}`,
+    provider: tierSpec.provider,
+    model: tierSpec.model,
+    priority: 0,
+    price: tierSpec.price,
+  }
+  return quotaHoldOf([tierSource], tierResolve.tier, ticket, at, quota)
 }
 
 /**
@@ -277,7 +424,7 @@ export function quotaHoldOf(
 
 /** 恢复期认领（§2.4；仅 `claimed` 结论后调用、池=本档源所在池；持久化） */
 export function claimProbeFor(rt: EngineRuntime, ticket: TicketId, at: number, pool: string | undefined): boolean {
-  const quota = rt.modelRouting?.quota
+  const quota = quotaStateOf(rt)
   if (quota === undefined || pool === undefined) return false
   if (quotaPoolVerdict(quota, pool, ticket, at) !== 'probe-claimable') return false
   withQuota(rt, claimQuotaProbe(quota, pool, ticket, at))
@@ -308,10 +455,10 @@ export function noteQuotaHold(rt: EngineRuntime, issue: IssueRecord, hold: Quota
 
 /** healthz `routing.quota[]`（§3；只列有记录的池，provider 升序；now=引擎钟） */
 export function quotaHealthRows(rt: EngineRuntime, now: number): QuotaHealthRow[] {
-  const routing = rt.modelRouting
-  if (routing === undefined) return []
+  const quota = quotaStateOf(rt)
+  if (quota === undefined) return []
   const members = new Map<string, string[]>()
-  for (const sources of Object.values(routing.sources)) {
+  for (const sources of Object.values(rt.modelRouting?.sources ?? {})) {
     for (const source of sources ?? []) {
       const ids = members.get(quotaPoolKeyOf(source.provider)) ?? []
       if (!ids.includes(source.id)) ids.push(source.id)
@@ -319,11 +466,15 @@ export function quotaHealthRows(rt: EngineRuntime, now: number): QuotaHealthRow[
     }
   }
   const rows: QuotaHealthRow[] = []
-  for (const provider of Object.keys(routing.quota.pools)) {
-    const quota = routing.quota
+  for (const provider of Object.keys(quota.pools)) {
     const block = quotaBlockOf(quota, provider, now) ?? quotaRecoveringBlockOf(quota, provider)
     const probe = quota.pools[provider]?.probe
     const leased = probe !== undefined && probe.leaseUntil > now
+    let sources = members.get(provider)
+    if (sources === undefined || sources.length === 0) {
+      const tierIds = (rt.catalog?.tiers() ?? []).filter((t) => quotaPoolKeyOf(t.provider) === provider).map((t) => `tier:${t.tier}`)
+      sources = tierIds.length > 0 ? tierIds : block !== undefined ? [block.sourceId] : []
+    }
     rows.push({
       provider,
       state: block !== undefined && block.blockedUntil > now ? 'blocked' : leased ? 'probe' : 'recovering',
@@ -331,15 +482,18 @@ export function quotaHealthRows(rt: EngineRuntime, now: number): QuotaHealthRow[
       blockedUntil: block?.blockedUntil ?? 0,
       ...(block?.resetAt !== undefined ? { resetAt: block.resetAt } : {}),
       ...(leased ? { probeTicket: probe.ticket } : {}),
-      sources: members.get(provider) ?? [],
+      sources,
     })
   }
   return rows.sort((a, b) => a.provider.localeCompare(b.provider))
 }
 
-/** 在途单实际路由源的 provider（GATE_FAIL 尾段 `provider=`；无路由源=undefined→note 作 `-`） */
-export function routedProviderOf(rt: EngineRuntime, entry: { routedSourceId?: string; routedTier?: TierId }): string | undefined {
+/** 在途单实际路由源或单源/tier 档的 provider（GATE_FAIL 尾段 `provider=`；无=undefined→note 作 `-`） */
+export function routedProviderOf(rt: EngineRuntime, entry: { routedSourceId?: string; routedTier?: TierId; supplyProvider?: string }): string | undefined {
   const id = entry.routedSourceId
-  if (id === undefined || entry.routedTier === undefined) return undefined
-  return rt.modelRouting?.sources[entry.routedTier]?.find((source) => source.id === id)?.provider
+  if (id !== undefined && entry.routedTier !== undefined) {
+    const found = rt.modelRouting?.sources[entry.routedTier]?.find((source) => source.id === id)?.provider
+    if (found !== undefined) return found
+  }
+  return entry.supplyProvider
 }

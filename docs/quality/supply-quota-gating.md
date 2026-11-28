@@ -77,35 +77,63 @@ five_hour；`每周|weekly|7-day|1310`→week；`每月|monthly`→month；同�
 - 状态 `SupplyQuotaState = { pools: { [pool]: { windows: { [window]: { blockedUntil, resetAt?, sourceId,
   recordedAt, providerCode? } }, probe?: { ticket, claimedAt, leaseUntil } } } }`。
 - 持久化：`daemon_kv` 键 `model-routing.quota`（`{version:1, pools}`；坏值保守重置为空=全开），
-  与 `model-routing.state`（源级冷却）并存、各自序列化。
+  与 `model-routing.state`（源级冷却）并存、各自序列化；`catalog` 或 `modelRouting` 任一在场即启用
+  （task-168：纯单源 `models.yaml` 与部分档 `sources[]` 共享同一池态；`applyModelsUpdate` 热补 `catalog`
+  时若尚未启用亦同步从 `daemon_kv` 初始化，无需重启）。
 
 ### 2.2 阻塞登记（`recordQuotaBlock`）
 
-- 触发：任一**路由源**（DISPATCH 尾 `routing=<id>` 的在途单/launch）失败且分类为 quota。
-  源级冷却照旧登记（`recordSourceFailure`；有 resetAt 时 `cooldownMs=min(maxMs, resetAt−now)`，
-  与 Retry-After 同式），**另**登记池阻塞：`blockedUntil = resetAt ?? now + 源冷却Ms`（回退=现行为）。
+- 触发：
+  1. **多源路由面**（`DISPATCH` 尾 `routing=<id>` 的在途单/launch）：经 `recordRoutedFailure` 登记
+     源级冷却（有 resetAt 时 `cooldownMs=min(maxMs, resetAt−now)`）＋池阻塞
+     `blockedUntil = resetAt ?? now + 源冷却Ms`；
+  2. **非路由面（task-168 修补 11-28 581 缺口）**：`dsh-high/dsh-mid/dsh-low` 档位执行器或单源档
+     （`models.yaml` 未写 `sources[]`）在 launch 抛错（`execute.ts`）、收割判定失败（`finalize.ts`）或
+     流异常直落 fault（`runtime/hosts.ts`）时，按 `Inflight.supplyProvider/supplyTier` 经
+     `recordSupplyQuotaFailure` / `recordHarvestFaultQuota` 登记同池阻塞（`sourceId=tier:<t>`；无 reset
+     回退 `COOLDOWN_DEFAULTS.quota.baseMs=15m`），写盘时点严格**先于** `failHarvest` 回滚与 `onWorkComplete`
+     relay 入队。
 - 观测位：launch 换源面=拍错误行 `派发失败 <t>：DISPATCH_FAIL：<首错>；换源不可用（ALL_SOURCES_UNAVAILABLE;
   tier=… 全部源不可用（冷却/禁用/额度耗尽）：<id>:cooldown(until=…)、<id>:quota-window(…)）`
-  （现行为形状）＋`MODEL_ROUTING_FAILOVER`；收割面=GATE_FAIL＋`MODEL_ROUTING_FAILOVER`（§3）。
+  （现行为形状）＋`MODEL_ROUTING_FAILOVER`；收割面=GATE_FAIL（`provider=` 含单源/档位 `supplyProvider`）
+  ＋多源面 `MODEL_ROUTING_FAILOVER`（§3）。
 - 新阻塞清除该池探针认领；同池其他**未到期**窗口保留（多窗叠加时以最晚者为约束窗）。
 - `quotaPoolVerdict(state, pool, ticket, now)` → `open | blocked | probe-other | probe-mine |
   probe-claimable`（有记录、全部窗口已到期=恢复期）。
 
-### 2.3 决策级门控（state-diff；`quotaGateVerdict`）
+### 2.3 决策级门控与全入口覆盖（state-diff；`quotaGateVerdict`；task-168 修订）
 
-- 位置：`decideWorkCandidate` 出 dispatch 后、**占泳道/入队前**。与 execute 的路由激活条件同源
-  （`modelRouting`+`catalog` 在场、本档 sources 非空、`executorArmed || 绑定适配器名==='dsh'`；
-  续跑计划按 `resumeDispatchFace` 取名；人位未定（无 assignee 且 autoAssign 无解）=不拦）；
-  任一条不满足=不拦（交 execute 级兜底 §2.5）。
+- 位置：`state-diff.ts` `decideWorkCandidate` 出 `action.type === 'dispatch'` 后、**占泳道/入队前**。
+- 覆盖面（两分支并集，闭合 11-28 生产 `dsh-mid`/`mid` 单源绕过缺口）：
+  1. **多源路由面**：`modelRouting`+`catalog` 在场、本档 `sources` 非空、`adapter.name === 'dsh'` 或
+     `executorArmed`（`sources[].executor` 在场；链锁定外置非源家族执行器=task-141 F3 不拦）；按本档
+     `sources` 全量逐源判；
+  2. **档位/单源面（task-168）**：`catalog` 在场且有效执行器属 `dsh` 派工位（`isDshDispatchAdapter`：
+     `dsh`/`dsh-high`/`dsh-mid`/`dsh-low`，不含 `dsh-judge`/外置 CLI）——按 `catalog.tiers()[tier]` 的
+     生效 `provider` 查同池（跨档共享：`mid` 遇 1308 阻塞 `glm` 池后，`high`/`mid`/`low` 均被拦）。
+  - 同拍定时岗锚（`effectiveJobAnchor`）：`drainIntents` 在相位 2 写入 `PATROL(job=...)` 晚于相位 1 索引
+    构建，故 `resolveModelTier` 补扫本拍 `tickEvents` 的 `PATROL`，防止定时岗物化首拍误回落 `roles.main_worker`。
+  - 人位未定或选择链拒派仍不拦（交 execute 级兜底 §2.5；选择链镜像同步注入 `sourceExecutors`）。
+- 全入口调用链（所有「立即重派该单/新派该档」入口统一收敛到 `state-diff.ts` `quotaGateVerdict`）：
+
+| 入口 | 调用链 | 门控点 |
+| --- | --- | --- |
+| activity intent（含回滚新单重派） | `collect.ts` `affected` → `work/intent.ts` `collectWorkIntents` → `state-diff.ts` `decideWorkCandidate` | `state-diff.ts` `quotaGateVerdict` |
+| harvest fail → relay/activity 重派 | `finalize.ts`（先写池）→ `failHarvest` 回滚 / `phases.ts` `onWorkComplete` → `relay` 意图 → 下拍 `state-diff.ts` | `finalize.ts` / `hosts.ts` 写池 + `state-diff.ts` `quotaGateVerdict` |
+| mirror rescan / resume 重试 | `work/intent.ts` rescan / `intents/drain.ts` `consumeResume` → `state-diff.ts` | `state-diff.ts` `quotaGateVerdict` |
+| circuit half-open（`breakerProbe`） | `core/decide.ts` `passGates`（冷却过放 `dispatch{breakerProbe:true}`）→ `state-diff.ts` | `state-diff.ts` `quotaGateVerdict`（reset 前不烧半开试探） |
+| scheduled dispatch（定时岗物化） | `intents/drain.ts` `consumeSchedule`（写 `PATROL` + 推 `candidates`）→ 同拍 `state-diff.ts` | `state-diff.ts` `quotaGateVerdict`（`effectiveJobAnchor` 同拍定档） |
+| execute 级兜底（直调/漂移面） | `phases.ts` → `execute.ts` `routeAndBind`（多源）/ `guardTierSupplyQuota`（单源/档位） | `selectModelSource` + `guardTierSupplyQuota`（预算预留与 launch 之前 fail-closed） |
+
 - 次序：门控在 `decideWorkCandidate` 出 dispatch 之后——泳道/人位 hold（`HOLD_LANE_BUSY`/
   `HOLD_PERSON_BUSY`）更前置；并发余量用尽时他单先撞这两码，配额 hold 仅在可派发时可见。
-- 判定（本档 enabled 源）：任一源 `open`/`probe-mine` → 放行；否则全部 `blocked`/`probe-other` →
-  **hold**：不占泳道、不跑绑定段、不入 dispatchQ、不烧 attempt、不 reserve 预算、不计断路连击；
-  `probe-claimable` → 本单**认领探针**后放行（§2.4）。
+- 判定（本档有效源）：任一源 `open`/`probe-mine` → 放行；否则全部 `blocked`/`probe-other` →
+  **hold**：不占泳道、不跑绑定段、不入 dispatchQ、不烧 attempt、不 reserve 预算、不落 `GATE_FAIL`、
+  不计断路连击、不触发自动 bug 单；`probe-claimable` → 本单**认领探针**后放行（§2.4）。
 - 观测：`decisions.push({ code:'HOLD_QUOTA_WAIT', actionType:'hold', quota:{…} })`——daemon 本地
   观测码（`TickDecisionEntry.code` 加宽为 `DecisionCode | 'HOLD_QUOTA_WAIT'`；core `DecisionCode`
   不动，台账无新事件词）。每阻塞期落一条 ESCALATE（§3），日志行按签名去重（§3）。
-- 候选再评估：hold 不写 `seenKeys` → 每轮镜像 rescan（`mirrorRescanEveryTicks`）重新候选；
+- 候选再评估：hold 不写 `seenKeys` → 每轮镜像 rescan（`mirrorRescanEveryTicks`）或新活动重新候选；
   窗口到期后 ≤ 一轮 rescan 内恢复。
 
 ### 2.4 恢复期单探针
@@ -114,26 +142,23 @@ five_hour；`每周|weekly|7-day|1310`→week；`每月|monthly`→month；同�
   （`probe={ticket, claimedAt, leaseUntil=now+60min}`，持久化）后放行；同拍/后续候选见
   `probe-other` → hold（可换他池的源不受影响）。
 - 认领池=本档 enabled 源里首个可认领池（`claimPool`；非全池扫描）。
-- 放开：探针单收割成功（四要件齐）且**池不在阻塞期** → `resolveQuotaOpen` 删池记录=全开；池仍在
-  阻塞期（阻塞登记晚于本单派发）则不动——在途旧单成功≠恢复证据。探针失败且 quota → 重新阻塞
-  （新 resetAt/回退；`MODEL_ROUTING_FAILOVER` 去重键含 resetAt，探针再败另留一条）；探针失败非 quota
-  → 释放认领，池停留恢复期（下一位候选再认领）。
+- 放开：探针单收割成功（四要件齐）且**池不在阻塞期** → `resolveSupplyPool` / `resolveRoutedPool`
+  删池记录=全开；池仍在阻塞期（阻塞登记晚于本单派发）则不动——在途旧单成功≠恢复证据。探针失败且
+  quota → 重新阻塞（新 resetAt/回退；`MODEL_ROUTING_FAILOVER` 去重键含 resetAt，探针再败另留一条）；
+  探针失败非 quota → 释放认领，池停留恢复期（下一位候选再认领）。
 - 认领释放：派发未成（`executeDispatch` !ok）→ 释放；派发成功但选中源不在被认领池 → 释放；探针单被
-  看门狗咬合（kill 面/消亡面 GATE_FAIL）→ 释放（续租面不动）；
+  看门狗咬合（kill 面/消亡面 GATE_FAIL）→ 释放（续租面不动）；流异常 fault → 释放（非 quota）；
   租约到期自动可认领（worker 长跑/回收面/崩溃重启的兜底——弱保证至多「每租约窗一探针」）。
 
-### 2.5 execute 级兜底（`selectModelSource`）
+### 2.5 execute 级兜底（`selectModelSource` + `guardTierSupplyQuota`）
 
-`SelectInput` 新增 `quota?`/`probeTicket?`：`blocked` 源跳过并记因
-`<id>:quota-window(window=…;resetAt=…;until=…)`，`probe-other` 跳过记因
-`<id>:quota-probe-pending(ticket=…)`；`probe-mine`/`probe-claimable` 放行。决策级未拦到的面
-（直调 executeDispatch、门控镜像条件不成立）在此 fail-closed 为 `ALL_SOURCES_UNAVAILABLE`
-可读原因（现行为形状，note 尾追加 §3 段）。探针派发 DISPATCH note 尾携
-`;routing-quota-probe=1;routing-quota-pool=<provider>`。
-- **派发即认领**（`quotaProbeNote`，选中路由源后 launch 前）：选中源所在池在恢复期且本单未持认领
-  （决策级门控未开、或决策级认领了他池而 execute 按选择序落到此池）→ 经同一 core 转移
-  `claimQuotaProbe` 认领（非 `probe-claimable`=不变，不冒认他单在途）；选中源不在认领池 →
-  释放他池认领。**单探针不变量不依赖决策级镜像面**；认领点唯一在 core 状态转移。
+- 多源路由面：`SelectInput` `quota?`/`probeTicket?` 跳过 `blocked`（记 `<id>:quota-window(...)`）与
+  `probe-other`（记 `<id>:quota-probe-pending(ticket=…)`）；`probe-mine`/`probe-claimable` 放行；
+  `quotaProbeNote` 派发即认领并写 DISPATCH 尾段 `;routing-quota-probe=1;routing-quota-pool=<provider>`。
+- 单源/档位执行器面（task-168）：`execute.ts` 在 `routeAndBind` 后、预算闸与 `launch` 前调
+  `guardTierSupplyQuota`——`blocked`/`probe-other` 即 fail-closed（`MODEL_ROUTING_FAIL;reason=ALL_SOURCES_UNAVAILABLE`、
+  零预算预留、零 launch）；恢复期经同一 `quotaProbeNoteForPool` 派发即认领并写同一 DISPATCH 尾段。
+  **单探针不变量不依赖决策级镜像面**；认领点唯一在 core 状态转移 `claimQuotaProbe`。
 
 ### 2.6 兼容与退化（§4）
 
@@ -147,12 +172,12 @@ five_hour；`每周|weekly|7-day|1310`→week；`每月|monthly`→month；同�
 
 | 面 | 形状（追加段均在末尾） |
 | --- | --- |
-| ESCALATE（每池每窗口每 resetAt 每 tier 一条） | `MODEL_ROUTING_QUOTA_HOLD;tier=<t>;provider=<p>;account=-;quotaWindow=<w>[;resetAt=<iso>];blockedUntil=<iso>[;probeTicket=<t>];sources=<id,…>;ticket=<首见单>（同池窗口未到：决策级 hold 不占泳道不烧 attempt；恢复期单探针——task-157）`；去重键 `quota-hold|<pool>|<w>|<resetAt>|<tier>` |
-| ESCALATE `MODEL_ROUTING_FAILOVER`（launch 换源/harvest 回填） | 尾追加 `;errorKind=<k>;retryable=<b>[;quotaWindow=<w>;resetAt=<iso>][;providerCode=<c>];provider=<p>;account=-` |
-| GATE_FAIL（收割面） | 尾追加 `;errorKind=<k>;retryable=<b>[;quotaWindow;resetAt][;provider][;account=-]`（§1.2；看门狗消亡面同款 `errorKind=worker_dead`） |
-| DISPATCH（探针派发） | 尾追加 `;routing-quota-probe=1;routing-quota-pool=<p>` |
-| hold 日志行（serve 每拍；每单按签名 `provider|window|resetAt|blockedUntil|probeTicket` 去重） | `[serve] tick#N hold：<ticket> code=HOLD_QUOTA_WAIT tier=<t> provider=<p> quotaWindow=<w> resetAt=<iso|-> blockedUntil=<iso>[ probe=<t>] sources=<id,…>（hold 无台账事件；此行=唯一逐拍观测面，签名去重）` |
-| healthz `routing.quota[]`（加法列；引擎钟） | `{ provider, state: blocked|recovering|probe, window, blockedUntil, resetAt?, probeTicket?, sources[] }`——blocked=约束窗未到期；probe=恢复期且有活租约认领；recovering=恢复期无认领。只列有记录的池，provider 升序 |
+| ESCALATE（每池每窗口每 resetAt 每 tier 一条） | `MODEL_ROUTING_QUOTA_HOLD;tier=<t>;provider=<p>;account=-;quotaWindow=<w>[;resetAt=<iso>];blockedUntil=<iso>[;probeTicket=<t>];sources=<id,…\|tier:<t>>;ticket=<首见单>（同池窗口未到：决策级 hold 不占泳道不烧 attempt；恢复期单探针——task-157）`；去重键 `quota-hold|<pool>|<w>|<resetAt>|<tier>` |
+| ESCALATE `MODEL_ROUTING_FAILOVER`（多源面 launch 换源/harvest 回填） | 尾追加 `;errorKind=<k>;retryable=<b>[;quotaWindow=<w>;resetAt=<iso>][;providerCode=<c>];provider=<p>;account=-` |
+| GATE_FAIL（收割面，含单源/档位执行器） | 尾追加 `;errorKind=<k>;retryable=<b>[;quotaWindow;resetAt][;providerCode][;provider=<p>;account=-]`（§1.2；`provider=` 优先路由源、回退 `Inflight.supplyProvider`；看门狗消亡面同款 `errorKind=worker_dead`） |
+| DISPATCH（探针派发，多源＋单源/档位同形） | 尾追加 `;routing-quota-probe=1;routing-quota-pool=<p>` |
+| hold 日志行（serve 每拍；每单按签名 `provider|window|resetAt|blockedUntil|probeTicket` 去重） | `[serve] tick#N hold：<ticket> code=HOLD_QUOTA_WAIT tier=<t> provider=<p> quotaWindow=<w> resetAt=<iso|-> blockedUntil=<iso>[ probe=<t>] sources=<id,…\|tier:<t>>（hold 无台账事件；此行=唯一逐拍观测面，签名去重）` |
+| healthz `routing.quota[]`（加法列；引擎钟；纯单源 catalog 亦露出） | `{ provider, state: blocked|recovering|probe, window, blockedUntil, resetAt?, probeTicket?, sources[] }`——blocked=约束窗未到期；probe=恢复期且有活租约认领；recovering=恢复期无认领。只列有记录的池，provider 升序；`sources[]` 优先多源 id，纯单源池列 `tier:<t>` |
 
 ## 4. 与既有机制的边界
 
@@ -179,13 +204,29 @@ five_hour；`每周|weekly|7-day|1310`→week；`每月|monthly`→month；同�
   ⑥ 收割面 429（GATE_FAIL/FAILOVER 尾段）；⑦ 1302/overloaded 不入池；⑧ 派发即认领单元；
   ⑨ 重启续接（同台账新引擎照 hold、零新 launch；坏 kv 保守重置=全开照常派发）；
   ⑩ 看门狗消亡面咬合探针单（GATE_FAIL 尾段 `errorKind=worker_dead`；咬合即释放认领、下拍再认领→
-  成功→池开））；既有 `model-routing.test.ts`/
-  `execute-failover.test.ts`/`breaker-half-open.test.ts` 等回归不变。
+  成功→池开））；`test/v2/routing/quota-gate-paths.test.ts`（task-168：① 581 全程重放 `dsh-mid` 单源
+  `mid` 遇 1308→写池→activity/relay 立即重派被 HOLD、0 连击熔断/0 bug、跨档共享、过 reset 单探针开池；
+  ② 池空预阻塞下 scheduled dispatch 含同拍 `PATROL job=` 档锚＋activity 入口：HOLD 1/0 GATE_FAIL/0 bug/
+  attempt 不增/不占泳道；③ circuit half-open `breakerProbe=true` reset 前被 HOLD、过 reset 合一复位；
+  ④ 纯单源 catalog 无 `modelRouting`、流异常 fault 面、非路由 launch 429 与 `guardTierSupplyQuota` 兜底；
+  ⑤ 直调 `executeDispatch` 在 tier 池已阻塞时 fail-closed（零 launch、零预算预留）；
+  ⑥ `quotaGateVerdict` 对非 `dsh` 适配器（`kimi`）且 `glm` 池已阻塞时返回 `undefined`（不被 `tiers[t].provider` 误拦）；
+  ⑦ 启动无 `catalog`/`modelRouting`、经 `applyModelsUpdate` 热补 `catalog` 后立即启用供给池门控）；
+  既有 `model-routing.test.ts`/`execute-failover.test.ts`/`execute-source-executor*.test.ts`/
+  `breaker-half-open.test.ts` 等回归不变。
 - 禁 skip/only/todo/retry；固定时钟。
 
 ## 6. 风险与未做（如实）
 
 - 绝对时间按 UTC+8 解析（GLM 文案北京时间帧）；他 provider 若用 UTC 文案需注入 `tzOffsetMs`。
+- **运维纪律（内部 GLM 重活避开生产窗口，2026-11-28 18:00/19:00 两次事件定调）**：内部部署旁证、
+  独立 verifier、回归复验等 GLM 重活与生产共用同一账号的 **5 小时窗口（1308）与速率窗（1302）**；
+  18:00 批 LOCAL-579 瞬时 1302 与 19:00 批 LOCAL-581 触发 5h 池耗尽均受内部 GLM verifier 并发消耗加速。
+  因此：① 内部 GLM 重活须避开生产整点定时岗派发与高峰窗口；② 内部施工与 verifier 默认优先使用
+  Gemini / Kimi，将 GLM 5h 池留给生产主跑。
+- 非 `dsh` 家族且未配置 `sources[].executor` 的外置执行器（如 `tierExecutors` 直指 `kimi`/`agy` CLI）
+  的真实上游 provider 不一定等于 `models.yaml tiers[t].provider`，故不按 `tiers[t]` 强行门控（避免跨池误杀）；
+  合并跑（Phase 5 `merge-run.ts`）失败即终局让位手工链（不循环重派），不走 `HOLD_QUOTA_WAIT`。
 - 决策级门控若与 execute 路由激活条件出现漂移（人位未定/选择链拒派/直调 executeDispatch）→ 退化为
   execute 级 fail-closed（现行为形状：每轮 rescan 一次 `ALL_SOURCES_UNAVAILABLE` 拍错误行，不占泳道）；
   单探针不变量由「派发即认领」（§2.5）兜住，不随漂移失效。
