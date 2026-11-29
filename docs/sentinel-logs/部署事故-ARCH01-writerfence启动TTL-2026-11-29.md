@@ -46,3 +46,12 @@ ARCH-01 新增 writer-fence：daemon 启动时先取得租约（token=1，TTL 30
 - 变异验证：去掉启动期心跳/保护时慢启动用例必须转红（`STALL/writer-fence-expired`）；
 - 部署前慢启动脚本：`node scripts/ops/verify-writer-fence-slow-boot.mjs --json` 返回 `ok=true`、exit 0；
 - 部署窗口实测：新 daemon 同一 pid 连续存活 ≥90s 且 `/healthz` `ok=true`、`chain.ok=true`、`tick` 前进，独立 verifier 留证后方可宣告成功。
+
+## 补充：2026-11-30 02:30 第二次重部署尝试（失败，已回滚；根因不同）
+- **门禁全过**：checkpoint seq=1,174,089=events、mode=delta；`verify-writer-fence-slow-boot.mjs` exit 0；在途 0。
+- 部署树 `db42eef1`→`ada0f69e`（含 ARCH-01+R3+S6+TTL 修复）后重启：新 daemon 启动数分钟内未开始在 8788 服务（日志停在 boot/资产/插件/anchor 段，**无 STALL/writer-fence 行**）；guardian 在 startupGrace 60s + 5 次探活失败（≈100s）后判定 health-fail 并杀死，连续重试仍失败。
+- **根因**：新/旧构建**冷启动约 81–160s**（实测：手动旧构建 health 81s；guardian 拉起旧构建约 160s 后健康），超过 guardian 启动宽限；非 TTL 修复失效（本次无 STALL 行）。
+- 处置：02:35 回滚部署树到 `db42eef1`；02:39 停 guardian 手动诊断（旧构建 81s 起服务）；02:41 将 `guardian.json health.startupGraceMs` 60s→**240s** 并重启 guardian；02:44 新 guardian 拉起 daemon pid **63057**，health ok、tick 前进、chain events 1,174,101；生产恢复。
+- 停机窗口：02:30:31–02:44:01（~13.5 分钟；02:00 批已完成、03:00 批在恢复后正常）。
+- 跟进：**task-177**（冷启动耗时归因/优化、guardian 宽限策略、部署 runbook 等待 health ≥240s、慢启动门禁覆盖 guardian 场景）；重部署需按新门禁再执行，并通过 ≥90s soak 后再宣告。
+- 注意：guardian 配置为外部文件（`~/.config/studio-next/guardian.json`，600），本次变更已留档；launchd 守护核仍未恢复（P2）。
