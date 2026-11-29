@@ -5,7 +5,8 @@
  *   daemon 行（DISP-02：薄壳只留转发）；docs/17-§2（主循环七相位）；docs/16-§四 v0.5
  *   「主循环 + demo 端到端」；docs/38-§2（L1 热重载拍边界/优雅停）与 §4 R-B（在途接管）；
  *   docs/41-§2（控制面停机通道，DEV-9/DEV-41 去重语义）；docs/quality/writer-fencing.md §7
- *   （task-178：写者围栏 TTL 120s 与 env 覆盖 / 续期瞬时失败重试 / 停机总超时强退）。
+ *   （task-178：写者围栏 TTL 120s 与 env 覆盖 / 续期瞬时失败重试 / 停机总超时强退）与 §8
+ *   （task-175：liveness 链全量校验移出事件循环——后台单飞分批、总预算、健康语义）。
  *
  * 职责：runServe —— 配置装载＋台账打开＋在途接管＋公司目录装载＋Taiga 启动探针 →
  * buildServeRuntime 装配 → 信号可打断的 tick 循环（拍边界：L1 热重载/控制面停机/notify
@@ -45,7 +46,14 @@ import { resolveRootGrantAbsenceState } from './root-grant-absence-state.ts'
 import { anchorGrantForInjection, loadRootGrantFromAnchors } from '../records/anchor-grant.ts'
 import { CHAIN_MAX_AGE_MS, createChainSnapshotReader } from './liveness/chain-snapshot.ts'
 import { createFenceRetryAudit } from './lifecycle/fence-retry-audit.ts'
-import { resolveShutdownTimeout, resolveWriterLeaseTtl, SHUTDOWN_TIMEOUT_ENV, WRITER_LEASE_TTL_ENV } from './lifecycle/limits.ts'
+import {
+  CHAIN_VERIFY_TIMEOUT_ENV,
+  resolveChainVerifyTimeout,
+  resolveShutdownTimeout,
+  resolveWriterLeaseTtl,
+  SHUTDOWN_TIMEOUT_ENV,
+  WRITER_LEASE_TTL_ENV,
+} from './lifecycle/limits.ts'
 import { withShutdownDeadline } from './lifecycle/shutdown-deadline.ts'
 
 /** runServe 启动日志的闸门形态（buildServeRuntime 同判据：acceptance 配置给定=真单模式） */
@@ -95,6 +103,9 @@ export interface RunServeOpts {
   writerLeaseTtlMs?: number
   /** 停机总超时覆盖（可选；须正整数毫秒；次为 env STUDIO_SHUTDOWN_TIMEOUT_MS，缺省 15s——§7.3；测试注入用） */
   shutdownTimeoutMs?: number
+  /** liveness 链全量校验总预算覆盖（可选；须正整数毫秒；次为 env STUDIO_CHAIN_VERIFY_TIMEOUT_MS，缺省 120s——
+   * writer-fencing.md §8，task-175；测试注入用） */
+  chainVerifyTimeoutMs?: number
   /** 停机超时强退实现注入（可选；缺省 process.exit(3)；测试注入记录器——注入实现**返回**时 runServe
    * 以 ShutdownTimeoutError 拒绝，不走「已优雅关闭」/停机回执路径） */
   forceExit?: (exitCode: number) => void
@@ -113,10 +124,11 @@ export async function runServe(
 ): Promise<ServeResult> {
   const config = parseDaemonConfig(readFileSync(path.resolve(configPath), 'utf8'))
   const rootDirAbs = path.resolve(config.rootDir)
-  // —— 生命周期限值（task-178；docs/quality/writer-fencing.md §7.1/§7.3）：写者围栏 TTL 与停机总超时在
-  //    取围栏**之前**解析——env 非法/越界即 CONFIG_INVALID 拒启，零持锁、零慢初始化。
+  // —— 生命周期限值（task-178；docs/quality/writer-fencing.md §7.1/§7.3/§8）：写者围栏 TTL、停机总超时与
+  //    链全量校验预算在取围栏**之前**解析——env 非法/越界即 CONFIG_INVALID 拒启，零持锁、零慢初始化。
   const writerLeaseTtl = resolveWriterLeaseTtl({ optsValue: opts?.writerLeaseTtlMs, envValue: process.env[WRITER_LEASE_TTL_ENV] })
   const shutdownTimeout = resolveShutdownTimeout({ optsValue: opts?.shutdownTimeoutMs, envValue: process.env[SHUTDOWN_TIMEOUT_ENV] })
+  const chainVerifyTimeout = resolveChainVerifyTimeout({ optsValue: opts?.chainVerifyTimeoutMs, envValue: process.env[CHAIN_VERIFY_TIMEOUT_ENV] })
   // —— 受权重启启动面（studio-dev-504 S3/S5；编排体=assembly/serve/restart/orchestrator.ts）：
   //    上一命 last-exit/checkpoint 读回（仅开面时）+ 部署面预登记授权装载——须在
   //    openLedgerWriter **之前**（坏授权文件在拿写者围栏前拒启，与原内联实现同序）。
@@ -175,6 +187,9 @@ export async function runServe(
   }
   let fenceFailure: Error | undefined
   // 续期瞬时类失败的重试观测/审计（task-178，§7.2）；裁决类与重试仍失败走 onError 终态 fail-closed。
+  // 如实边界（task-175 登记，代码不改）：onError 置 stopped 是**协作式**——不打断 api.start → post-fence →
+  // sources.startAll → boot 孤儿扫描这段启动推进，到主循环 `while (!stopped)` 才生效（走 error 停机）；
+  // 期间台账写入由写口围栏逐笔拒（fencing/ledger-guard），不会带失权代次落盘。
   const fenceHeartbeat = startWriterFenceHeartbeat(ledger.writerFence, {
     onError: (err) => {
       const e = err instanceof Error ? err : new Error(String(err))
@@ -237,10 +252,17 @@ export async function runServe(
     throw err
   }
   const { engine, sources, stop: stopRuntime, hotReload, modelsHotSwap, notifyRelay, conversationRelay, api, ops, restartProbe, writeMode } = runtime
+  // —— liveness 链摘要读取器（studio-dev-697／785；task-175）：检查点+delta 同步毫秒级；检查点缺失/失效的
+  //    全量校验后台单飞分批（store verifyEventsChainAsync，批间让出），不压 /healthz 处理链与围栏心跳。
+  //    boot 主动 kick：无检查点的全量在 guardian 启动宽限内起跑，不等首个被计失败的探测。kick 的同步部分
+  //    只有检查点 kvGet 与一行日志（校验首批推迟一个微任务；让出与心跳定时器同等等事件循环轮转——§8.5-4）。
+  const readChainSnapshot = createChainSnapshotReader(ledger, { verifyTimeoutMs: chainVerifyTimeout.valueMs })
+  readChainSnapshot()
   // 停机总超时强退（task-178，docs/quality/writer-fencing.md §7.3）：stop 整体包裹预算——期限内返回=原路径
   // 逐字不变；超时=打日志+强退（exit 3），不走「已优雅关闭」/回执。编排器经 bindRuntime 拿到同一包裹。
   const stop = withShutdownDeadline(async () => {
     fenceHeartbeat.stop()
+    readChainSnapshot.dispose() // 中止在飞全量校验（先于台账关闭；晚到结果不写检查点）
     await stopRuntime()
   }, shutdownTimeout.valueMs, opts?.forceExit !== undefined ? { exit: opts.forceExit } : {})
   // PORT-OPS 装配面（OPS 补形 A）：runServe 只持有装配面、不自动触发 emergencyStop。
@@ -283,17 +305,17 @@ export async function runServe(
   console.log(
     `[serve] 验收闸门超时=${config.acceptanceTimeoutMs ?? ACCEPTANCE_GATE_TIMEOUT_MS}ms（来源=${config.acceptanceTimeoutMs !== undefined ? 'daemon.yaml' : '缺省'}）`,
   )
-  // 生命周期限值（task-178）：生效值与来源一行可核对（TTL：opts>env STUDIO_WRITER_LEASE_TTL_MS>缺省；
-  // 停机总超时：opts>env STUDIO_SHUTDOWN_TIMEOUT_MS>缺省 15s；docs/quality/writer-fencing.md §7）
+  // 生命周期限值（task-178／175）：生效值与来源一行可核对（TTL：opts>env STUDIO_WRITER_LEASE_TTL_MS>缺省；
+  // 停机总超时：opts>env STUDIO_SHUTDOWN_TIMEOUT_MS>缺省 15s；链全量校验预算：opts>env
+  // STUDIO_CHAIN_VERIFY_TIMEOUT_MS>缺省 120s；docs/quality/writer-fencing.md §7/§8）
   console.log(
-    `[serve] 生命周期限值：写者围栏 TTL=${String(writerLeaseTtl.valueMs)}ms（来源=${writerLeaseTtl.source}；续期周期=${String(fenceHeartbeat.intervalMs)}ms）｜停机总超时=${String(shutdownTimeout.valueMs)}ms（来源=${shutdownTimeout.source}；超时强退 exit=3）`,
+    `[serve] 生命周期限值：写者围栏 TTL=${String(writerLeaseTtl.valueMs)}ms（来源=${writerLeaseTtl.source}；续期周期=${String(fenceHeartbeat.intervalMs)}ms）｜停机总超时=${String(shutdownTimeout.valueMs)}ms（来源=${shutdownTimeout.source}；超时强退 exit=3）｜链全量校验预算=${String(chainVerifyTimeout.valueMs)}ms（来源=${chainVerifyTimeout.source}；后台分批，超时不判链坏）`,
   )
   let ticks = 0
   let lastReport: TickReport | undefined
   let lastTickAt: number | null = null
   // —— liveness 探针状态（studio-dev-697／785 增量）：tick 前进＋events 哈希链摘要 ——
-  //    链摘要读取器（TTL 节流复算、检查点+delta、失效回退全量）内聚于 serve/liveness/chain-snapshot.ts。
-  const readChainSnapshot = createChainSnapshotReader(ledger)
+  //    链摘要读取器已在停机收口之前创建并 kick（见上）。
   // —— 事件循环延迟观测（studio-dev-785）：50ms 采样窗内最大漂移（60s 滑窗）；
   //    作为 healthz 加法字段 loop.lagMs 暴露（不新增事件名/不改契约）。
   let loopLagMaxMs = 0
@@ -508,6 +530,7 @@ export async function runServe(
     const restartOutcome = await restart.step({ ticks, lastReport })
     if (restartOutcome.kind === 'exit') {
       clearInterval(loopTimer)
+      readChainSnapshot.dispose()
       fenceHeartbeat.stop()
       return restartOutcome.exit.kind === 'restart'
         ? { ticks, stopReason: 'restart', restart: restartOutcome.exit.restart }

@@ -1,13 +1,15 @@
 /**
- * serve/lifecycle/limits —— runServe 生命周期外部限值单点（task-178）：写者围栏 TTL 与停机总超时的
- * 生效值解析——opts 注入 > 环境变量 > 缺省；env 非法/越界 fail-closed 拒启（不静默回落）。
+ * serve/lifecycle/limits —— runServe 生命周期外部限值单点（task-178）：写者围栏 TTL、停机总超时与
+ * 链全量校验总预算（task-175）的生效值解析——opts 注入 > 环境变量 > 缺省；env 非法/越界
+ * fail-closed 拒启（不静默回落）。
  *
- * 依据：docs/quality/writer-fencing.md §7.1（默认 TTL 120s 与 env 覆盖）、§7.3（停机总超时强退）。
+ * 依据：docs/quality/writer-fencing.md §7.1（默认 TTL 120s 与 env 覆盖）、§7.3（停机总超时强退）、
+ * §8（链全量校验后台预算：缺省 120s 与 env 覆盖）。
  * 边界：
  *   - 不读 daemon.yaml（schema 不变——不新增配置键）；
  *   - env 只在本模块解析：runServe 入口调用一次，位于取围栏**之前**（拒启零持锁）；
  *   - opts 值供测试/验证脚本注入：TTL 沿用 store 的「正整数毫秒」校验（小 TTL 慢启动验证需要），
- *     不套 env 范围；停机超时须正整数。
+ *     不套 env 范围；停机超时与链校验预算须正整数。
  */
 import { configInvalid } from '@studio-next/contract'
 import { DEFAULT_WRITER_LEASE_TTL_MS } from '@studio-next/store'
@@ -22,6 +24,12 @@ export const SHUTDOWN_TIMEOUT_ENV = 'STUDIO_SHUTDOWN_TIMEOUT_MS'
 export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 15_000
 export const SHUTDOWN_TIMEOUT_ENV_MIN_MS = 5_000
 export const SHUTDOWN_TIMEOUT_ENV_MAX_MS = 120_000
+
+/** 链全量校验总预算环境变量（整数毫秒，10_000..600_000；未设=120_000；task-175） */
+export const CHAIN_VERIFY_TIMEOUT_ENV = 'STUDIO_CHAIN_VERIFY_TIMEOUT_MS'
+export const DEFAULT_CHAIN_VERIFY_TIMEOUT_MS = 120_000
+export const CHAIN_VERIFY_TIMEOUT_ENV_MIN_MS = 10_000
+export const CHAIN_VERIFY_TIMEOUT_ENV_MAX_MS = 600_000
 
 export type LifecycleLimitSource = 'opts' | 'env' | 'default'
 
@@ -81,6 +89,27 @@ export function resolveShutdownTimeout(input: LifecycleLimitInput): LifecycleLim
       SHUTDOWN_TIMEOUT_ENV_MIN_MS,
       SHUTDOWN_TIMEOUT_ENV_MAX_MS,
       'shutdown-timeout-env-invalid',
+    ),
+    source: 'env',
+  }
+}
+
+/** 链全量校验总预算生效值：opts（须正整数毫秒）> env `STUDIO_CHAIN_VERIFY_TIMEOUT_MS` > 缺省 120_000（task-175） */
+export function resolveChainVerifyTimeout(input: LifecycleLimitInput): LifecycleLimit {
+  if (input.optsValue !== undefined) {
+    if (!Number.isInteger(input.optsValue) || input.optsValue <= 0) {
+      configInvalid('chain-verify-timeout-invalid', `chainVerifyTimeoutMs 须为正整数毫秒，实得 ${String(input.optsValue)}`)
+    }
+    return { valueMs: input.optsValue, source: 'opts' }
+  }
+  if (input.envValue === undefined) return { valueMs: DEFAULT_CHAIN_VERIFY_TIMEOUT_MS, source: 'default' }
+  return {
+    valueMs: parseEnvMs(
+      CHAIN_VERIFY_TIMEOUT_ENV,
+      input.envValue,
+      CHAIN_VERIFY_TIMEOUT_ENV_MIN_MS,
+      CHAIN_VERIFY_TIMEOUT_ENV_MAX_MS,
+      'chain-verify-timeout-env-invalid',
     ),
     source: 'env',
   }

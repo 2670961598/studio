@@ -48,6 +48,9 @@
      `stopReason='error'` fail-closed 停机退出；**瞬时类**失败（未分类异常：SQLite BUSY/IO 等）先短退避重试 1 次，仍失败才
      fail-closed（§7.2）；绝不无 fence 写入。启动期竞态由上述时序修复根治（task-174，非调大 TTL 掩盖）；
      运行期事件循环停顿的容忍度另见 §7.1。
+      **如实登记（task-175）**：`onError` 置 `stopped` 是**协作式**——不打断 `api.start → post-fence →
+      `sources.startAll` → boot 孤儿扫描这段启动推进，到主循环 `while (!stopped)` 才生效（走 error 停机）；期间台账
+      写入由写口围栏逐笔拒（`STALL/writer-fence-*`），不会带失权代次落盘，故不另加代码打断（停机时延 ≤ 该段启动耗时）。
 2. **正常启动 / 拒绝第二写者**：
    - 调用 `openLedgerWriter(dbPath, owner?, opts?)` → 排他创建 `<db>.writer.lock`。
    - 若锁已存在且持有者 `isPidAlive(pid) && (expiresAt === undefined || now <= expiresAt)` → 立即抛
@@ -211,7 +214,91 @@ token 20/21/22…各命自杀一次后被 guardian 拉起），同期 loop-lag �
   （裁决类也重试）→ 「裁决类不重试」红；去掉停机超时 → 「模拟 stop 不返回」挂起超时红；去掉 env 范围校验 →
   「越界拒启」等 4 例红。
 - 实现落位（run.ts 守 600 行尺寸阈：594 → 562 行）：liveness 探针链摘要读取器逐字外移至
-  `apps/daemon/src/assembly/serve/liveness/chain-snapshot.ts`（零行为漂移）；`serve/` 平面已满 25 件，新件归子目录
+  `apps/daemon/src/assembly/serve/liveness/chain-snapshot.ts`（外移时零行为漂移；task-175 起该读取器承担后台
+  全量校验状态机，见 §8）；`serve/` 平面已满 25 件，新件归子目录
   `serve/lifecycle/`（`limits.ts` / `shutdown-deadline.ts` / `fence-retry-audit.ts`）。
 
 - **跟进（不阻断）**：上述 7 处直开面围栏化、`assertCurrent` 崩溃式接管测试加固、`writer-lease.ts` 陈旧头注更正、`reports-commit` 回执未知 ESCALATE 落盘——见任务板 task-170。
+
+## 8. 健康检查全量链校验移出事件循环（task-175）
+
+现场证据：117 万行台账 `verifyEventsChain` 同步全量实测 **40.7s**。旧实现把它压在 `/healthz` 处理链上（检查点
+缺失/失效即触发），而围栏心跳（周期 TTL/3=40s）同在事件循环、无法续期——**探测本身即可触发 daemon 失权自杀**
+（§7.1 把 TTL 调到 120s 后不再自杀，但 guardian 5s 探活超时必判失败 → 连续 3 次重启）。依据：docs/17-§2、docs/90-§三。
+
+### 8.1 方案：后台单飞分批 ＋ 预算 ＋ 退避
+
+- **分批让出**（store `verifyEventsChainAsync`，`packages/store/src/events-chain.ts`）：判据单源——前向链校验
+  `verifyChainRows` / 覆盖反向核对 `assertEventsCovered` 与同步版同函数，async ≡ sync；每批 `CHAIN_VERIFY_BATCH_ROWS=1000`
+  行，批间 `await` 让出事件循环（`setImmediate`），每批一次 `.all()`、不跨 await 持游标；开始时同步锁定行数与链尾
+  seq（校验期间新追加的链行归下一次 delta）。单批停顿 ≈25–100ms（随盘速）；本机 6000 行实测：同步 749ms →
+  异步最大停顿 < 同步的 1/3，心跳续期照常。覆盖反向核对步长=批×4；**诚实边界**：`UNIQUE(event_id)` 完好时逐区间
+  反向核对不可达（计数相等 ∧ 前向链通过 ⟹ 一一对应），它只是 schema 被篡改时的兜底，不伪造命中。
+- **读取器**（`apps/daemon/src/assembly/serve/liveness/chain-snapshot.ts`；run.ts 装配处 boot 主动 kick——
+  无检查点的全量在 guardian 启动宽限内起跑，不等首个被计失败的探测）：
+  - 检查点在库 → delta（同步、毫秒级：6000 行 ≈3ms），成功即写回检查点；TTL 120s 内直接复用摘要。
+  - 检查点缺失/失效（`checkpoint-missing` / `checkpoint-invalid`）→ **后台单飞全量**。探针处理链零校验开销
+    （进校验器推迟一个微任务）；在飞期间立即返回「上次完成态摘要 ＋ `verifying=true`」；同刻至多一个在飞。
+  - 完成态：成功 → 主线程串行写检查点（fenced `kvSet`；写失败只记日志，下轮 delta 自洽重写）并更新摘要；
+    失败（非中止类）→ 立即判负并**锁存**（append-only 下不可自愈，只有重启可解；锁存后不再 delta/全量、不翻绿）。
+    delta 抛非检查点类错误同样立即判负并锁存。
+  - **总预算** 120s：超时 → `abort()`、记 `timedOutAt`、**不判链坏、不杀进程、保留旧摘要**；退避（缺省=预算）后
+    重试复核。晚到结果不采纳（非中止类晚到失败只留一行日志，不产生未处理拒绝）。校验器不响应中止信号时也由
+    预算 race 判超时。`verify-aborted` 是「未完成」，永不锁存。
+  - 停机：`stop()` / 受权重启 exit 路径先 `dispose()`（中止在飞）再关台账；停机后晚到结果不写检查点。
+- **检查点 seq 修法**（本单顺带）：报告带真实链尾 `seq`（`MAX(seq)`，空链 0），delta 计数不变量
+  `checkpoint.events + 新增行数 === events 行数`。旧写法 `seq=行数` 在 AUTOINCREMENT 空洞库上每个 TTL 都判
+  `checkpoint-invalid` → 回退全量（等价于每次探测都全量）。
+
+### 8.2 运维旋钮
+
+- 生效值优先级 `RunServeOpts.chainVerifyTimeoutMs` ＞ env `STUDIO_CHAIN_VERIFY_TIMEOUT_MS` ＞ 缺省 120_000。
+  env 须为纯数字整数毫秒且在 10_000..600_000 内：空串/小数/越界 → `CONFIG_INVALID/chain-verify-timeout-env-invalid`
+  **拒启**；opts 非法 → `CONFIG_INVALID/chain-verify-timeout-invalid`。解析单点 `serve/lifecycle/limits.ts`，取围栏
+  **之前**解析（零持锁）；启动日志行追加 `｜链全量校验预算=…ms（来源=…；后台分批，超时不判链坏）`。
+- `daemon.yaml` schema 不变（不新增配置键）。**env 覆盖为本单自加运维旋钮**，不属契约/配置冻结面。
+  120s ≈ 生产实测 40.7s 的 3× 余量。
+
+### 8.3 健康语义（三态，都不宣 ok）
+
+| 探针所见 | status | `reasons` | 说明 |
+|---|---|---|---|
+| 摘要 ok 且新鲜（≤10min） | 200 | — | 即便后台仍在飞 / 曾超时（不因探测自身误报不健康） |
+| 完成态判负（`chain.error` 有值） | 503 | `chain-invalid` | 锁存；优先级最高（在飞/超时标记不改判） |
+| 无新鲜 ok 摘要、后台在飞 | 503 | `chain-verifying` | `chain.verifying=true`；boot 首次全量落在这里 |
+| 无新鲜 ok 摘要、预算超时 | 503 | `chain-verify-timeout` | `chain.timedOutAt` 有值；退避后重试 |
+| 无结论（从未完成、无在飞/超时；如停机后） | 503 | `chain-unverified` | 如实上报「尚无结论」 |
+| ok 摘要过期（>10min） | 503 | `chain-stale` | 既有语义不变 |
+
+- **与 guardian**：guardian 以 `200 ∧ body.ok===true` 才判健康；无检查点的全量若在启动宽限（`startupGraceMs`
+  缺省 60s、生产 240s）内完成则不计失败。**边界（如实）**：全量耗时超过「宽限末 ＋ 2 次探测（≈30s）」的库在
+  缺省宽限下仍会被 guardian 判失败并重启——这类库须调大 `startupGraceMs` 或接受重启；预算 120s 不改变 guardian
+  行为。进程存活期间心跳与主循环不受在飞校验影响（批间让出），即「探测不再触发失权自杀」。
+- **一次性成本（如实）**：boot 时 `openLedger` 仍**同步**全量校验一次（拒开坏链的 fail-closed 面保留；task-174
+  启动时序不变，此时 API 尚未监听），无检查点时后台再全量一次——只在检查点缺失时发生；空链零让出。
+
+### 8.4 变异与测试口径（均已转红后复原）
+
+- store `packages/store/test/v2/chain/events-chain-async.test.ts`（`store/test/v2/` 平面已满，归 `chain/` 子目录）：
+  async≡sync、空链零让出、让出次数与次序、中止、`batchRows` 钳位、覆盖缺口同文案、并发追加归下次 delta、
+  seq 空洞（检查点 seq 修法）。变异：批间不让出 / 批间不查中止 / 反向步长不随批缩放 / 报告 seq 取行数 → 各转红。
+- daemon `apps/daemon/test/v2/serve/liveness/chain-snapshot.test.ts`（`serve/` 平面已满，归 `serve/liveness/`）：
+  首读 verifying → 完成 ok、超时/退避/重启、晚到成功与失败都不采纳、delta 与全量判负锁存、停机中止、
+  `/healthz` 在飞 <2s 且 503 `chain-verifying`、心跳续期、setInterval 漂移。变异：改回同步（10/10 红）/
+  去预算 race / 不更新快照（全量、delta）/ 不写检查点 / 判负不锁存（delta、全量）/ 停机不中止 / 停机后采纳晚到
+  成功 / 采纳晚到失败 → 各转红。
+- `apps/daemon/test/v2/api/healthz-175.test.ts`：三态分类与优先级、加法字段、旧字段零回归；
+  `serve/lifecycle-limits.test.ts` 增预算 opts/env 用例，与 runServe 接线两例（§8.1 boot kick）：无检查点库
+  启动即「转入后台」恰好一次（全程无探针）且行内预算=解析值；有检查点库只走同步 delta、不起后台全量。
+  变异：去掉 boot kick / kick 不传预算 / 读取器无视检查点 → 各转红。
+
+### 8.5 已登记限制
+
+1. 不加 delta 同步阈值：停机期间外部大量写入（或检查点极旧）时首读 delta 可能达秒级、一次性——由 `chain-stale`
+   与 `loop.lagMs` 观测，不另造阈值。
+2. `ledger.verifyEventsChain()` 面方法与 `engine/fencing/write-mode.ts` 的同步调用保持同步（非探测路径）。
+3. 覆盖反向核对的不可达边界（8.1）——仅在 schema 被篡改（UNIQUE 被摘）时兜底。
+4. boot kick 位于取围栏后的启动推进段内（post-fence 之前）：其同步部分只有一次检查点 kvGet 与一行日志，校验
+   首批推迟一个微任务、其后每批让出。让出（`setImmediate`）与围栏心跳定时器同样要等事件循环轮转——纯微任务
+   绑定的连续段里二者同等排队，不改变心跳的相对处境；启动即停这类场景里后台校验尚未推进即被 `dispose` 中止
+   （无结论、不锁存、不写检查点，下次启动照常重来）。同批负载下「取围栏→post-fence」段时长与接线前无差别。

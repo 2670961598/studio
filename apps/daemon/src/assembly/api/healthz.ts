@@ -7,6 +7,10 @@
  * 语义（fail-closed，不谎报）：
  *   - 200 = 进程存活 ∧ tick 前进（最近一拍时戳 ≤ maxTickAgeMs）∧ events 哈希链摘要正常（ok 且未过期）；
  *   - 503 = 任一不满足（body 带 reason[] 与各面明细，便于守护核/运维定位）。
+ *   - task-175（docs/quality/writer-fencing.md §8）：链全量校验在后台分批跑，探针永不等待——
+ *     摘要 ok=false 且无 error 时按「在飞 chain-verifying」／「超时 chain-verify-timeout」／「尚无结论
+ *     chain-unverified」区分（都不宣 ok；有 error 的完成态判负是 chain-invalid）。
+ *     ok 且新鲜=200，即便后台仍在飞/曾超时。
  *
  * 边界：本件纯函数（零 IO/零时钟读取，时间由调用方注入）——供 run.ts 组合与测试复用；
  * **不是 readiness**（不承载业务读数），不触碰契约包/PORT-。
@@ -28,6 +32,10 @@ export interface HealthzChainSnapshot {
   readonly mode?: 'full' | 'delta'
   /** delta 模式的检查点 seq（旧前缀锚；full=0） */
   readonly sinceSeq?: number
+  /** task-175 加法：后台全量校验在飞（本快照=上次完成态摘要，不是校验结论） */
+  readonly verifying?: boolean
+  /** task-175 加法：最近一次全量校验超时时刻（ms；null/缺省=无） */
+  readonly timedOutAt?: number | null
 }
 
 /** 输入（全部由调用方注入，便于测试确定性） */
@@ -85,6 +93,10 @@ export interface HealthzChainDetail {
   /** 校验模式（785 加法；旧探针忽略未知字段） */
   readonly mode: 'full' | 'delta'
   readonly sinceSeq: number
+  /** task-175 加法：后台全量校验在飞 */
+  readonly verifying: boolean
+  /** task-175 加法：最近一次全量校验超时时刻（ms；null=无） */
+  readonly timedOutAt: number | null
 }
 
 export interface HealthzLoopDetail {
@@ -136,7 +148,15 @@ export function buildHealthz(input: HealthzInput): HealthzReport {
 
   const reasons: string[] = []
   if (!advancing) reasons.push(input.tick.lastAt === null ? 'tick-never-ran' : 'tick-stalled')
-  if (!input.chain.ok) reasons.push('chain-invalid')
+  // task-175：链不 ok 的分类——完成态判负（有 error）> 后台校验在飞 > 校验超时（未得结论）> 尚无结论；都不宣 ok
+  const chainReason = input.chain.error !== undefined
+    ? 'chain-invalid'
+    : input.chain.verifying === true
+      ? 'chain-verifying'
+      : input.chain.timedOutAt !== undefined && input.chain.timedOutAt !== null
+        ? 'chain-verify-timeout'
+        : 'chain-unverified'
+  if (!input.chain.ok) reasons.push(chainReason)
   else if (!chainFresh) reasons.push('chain-stale')
 
   const ok = advancing && chainOk
@@ -164,6 +184,8 @@ export function buildHealthz(input: HealthzInput): HealthzReport {
         error: input.chain.error ?? null,
         mode: input.chain.mode ?? 'full',
         sinceSeq: input.chain.sinceSeq ?? 0,
+        verifying: input.chain.verifying === true,
+        timedOutAt: input.chain.timedOutAt ?? null,
       },
       ...(input.loop !== undefined ? { loop: { lagMs: Math.max(0, input.loop.lagMs), windowMs: Math.max(0, input.loop.windowMs) } } : {}),
       ...(input.routing !== undefined ? { routing: input.routing } : {}),

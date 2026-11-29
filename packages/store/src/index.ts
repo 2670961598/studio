@@ -469,15 +469,19 @@ export { renderDrillReport, runLedgerDrill } from './drill.ts'
 export type { DrillCheck, DrillReport } from './drill.ts'
 
 // v16 events 哈希链（I-17／SEC-FC-04 哈希链腿；GAP-V2-05 残余收口）：
-// 写面 appendEvent 链式摘要＋打开即校验（openLedger）；审计/只读面可显式全量复算。
+// 写面 appendEvent 链式摘要＋打开即校验（openLedger→anchorEventsChain）；审计/只读面可显式全量复算；
+// 运行期（liveness 探针回退）全量走 verifyEventsChainAsync 分批让出（task-175，不压事件循环）。
 export {
   anchorEventsChain,
   backfillEventsChain,
   computeEventHash,
   eventsChainMigration,
+  CHAIN_VERIFY_BATCH_ROWS,
   GENESIS_HASH,
   verifyEventsChain,
+  verifyEventsChainAsync,
   verifyEventsChainDelta,
   type EventsChainCheckpoint,
   type EventsChainReport,
+  type VerifyEventsChainAsyncOptions,
 } from './events-chain.ts'

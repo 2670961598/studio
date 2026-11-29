@@ -491,9 +491,11 @@ export function openLedgerWriter(
   const aliveCheck = opts?.isPidAlive ?? isProcessAlive
   const pid = opts?.pid ?? process.pid
   const leaseId = randomUUID()
-  // task-174：openLedger（含大库 migrate + events 哈希链全量校验）期间不预先写入可过期 TTL——
+  // task-174：openLedger（含大库 migrate + events 哈希链启动期同步全量校验）期间不预先写入可过期 TTL——
   // 期间由存活 pid 保护互斥（崩溃仍可按死 pid 接管），待开库完成并认领 FenceToken 后再原子写入 ttlMs/expiresAt，
   // 消除「大库打开 > TTL」导致锁文件在认领前提前过期的启动竞态。
+  // task-175 注：这条启动期**同步**全量校验保留（拒开坏链的 fail-closed 面；此时 API 尚未监听，不在探测路径上）；
+  // 运行期 liveness 探针的全量回退另走 verifyEventsChainAsync 后台分批——两条路径，勿混为一谈。
   const lease = acquireWriterLease(dbPath, owner, { leaseId, clock, isPidAlive: aliveCheck, pid })
   let ledger: Ledger
   try {

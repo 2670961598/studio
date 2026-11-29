@@ -171,7 +171,11 @@ export type {
 }
 export { renderDumpReport } from './backup.ts'
 
-/** 打开（或创建）台账库：建库 → PRAGMA 对齐 → migrate()（幂等）→ 锚定/校验事件链 → 返回句柄 */
+/**
+ * 打开（或创建）台账库：建库 → PRAGMA 对齐 → migrate()（幂等）→ 锚定/校验事件链 → 返回句柄。
+ * 事件链校验=启动期**同步**全量（fail-closed：坏链拒开，调用方拿不到句柄）；运行期 liveness 探针的
+ * 全量回退不走本面（`verifyEventsChainAsync` 后台分批让出——task-175）。
+ */
 export function openLedger(path: string): Ledger {
   const db = openSqlite(path)
   try {
