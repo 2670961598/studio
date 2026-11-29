@@ -30,8 +30,8 @@ import { fileURLToPath } from 'node:url'
 
 /**
  * 生产部署持续存活观察窗口（task-174 P0；2026-11-29 writer-fence 启动 TTL 竞态事故门禁）：
- * 新 pid 必须连续 health ok 满 ≥90s（≥3×默认 30s TTL / ≥2 个完整续期周期），防止「首探 200 后
- * 在首轮/二轮续期自杀退出」的假成功窗口。
+ * 新 pid 必须连续 health ok 满 ≥90s（task-178 起默认 TTL 120s→续期周期 40s：≈2 个续期周期，覆盖第 1/2 次续期），
+ * 防止「首探 200 后在首轮/二轮续期自杀退出」的假成功窗口。覆盖完整 TTL 窗需 ≥240s（默认值不动，归 task-177）。
  */
 export const DEFAULT_HEALTH_SOAK_MS = 90_000
 

@@ -24,9 +24,10 @@
   在 SQLite `BEGIN IMMEDIATE` 事务内严格按 `token = prev.token + 1` 递增；优雅关闭仅置 `released = true`，
   **永不回退或归零 `token`**。
 - **TTL 续期与墙钟防回拨（docs/80 §8.6）**：
-  - 默认 `ttlMs = 30_000`（可由 `OpenLedgerWriterOptions.ttlMs` 配置）；`daemon serve` 在取得围栏后
+  - 默认 `ttlMs = 120_000`（task-178 由 30_000 上调，依据 §7.1；`OpenLedgerWriterOptions.ttlMs` 可覆盖，
+    `daemon serve` 另支持 env `STUDIO_WRITER_LEASE_TTL_MS`）；`daemon serve` 在取得围栏后
     立即启动后台续期心跳 `startWriterFenceHeartbeat`（`packages/store/src/fencing/heartbeat.ts`，周期
-    `max(25, floor(ttlMs / 3))`，默认 30s TTL 下每 10s 续期一次），并在拍前与拍间兜底复核。
+    `max(25, floor(ttlMs / 3))`，默认 120s TTL 下每 40s 续期一次），并在拍前与拍间兜底复核。
   - 续期在 `BEGIN IMMEDIATE` 内校验 `token`/`leaseId`/`!released`/`now <= expiresAt`；成功后更新
     `expiresAt = Math.max(current.expiresAt, now + ttlMs)`（墙钟回拨不使到期时间倒退）与 `renewSeq + 1`，
     并原子刷新 `<db>.writer.lock`（临时文件 fsync + 复核原文未变 + `rename`）。
@@ -43,8 +44,10 @@
      排他持锁（不提前写入可过期 `expiresAt`），待开库完成并在 `BEGIN IMMEDIATE` 内认领 `FenceToken` 后再以完成时刻起算
      `expiresAt` 并原子刷新锁文件（刷新失败即回滚释放并 `STALL/writer-lease-contended` 拒启）。
    - **立即启动续期心跳**：`openLedgerWriter` 返回后立即启动 `startWriterFenceHeartbeat`，在 `api.start`、源启动及后续
-     每个异步 `await`（含长拍）期间按 `TTL/3` 持续续期；任何续期失败立即停表并置 `stopReason='error'` fail-closed 停机退出，
-     绝不无 fence 写入、不靠调大 TTL 掩盖竞态。
+     每个异步 `await`（含长拍）期间按 `TTL/3` 持续续期；续期**裁决类**失败（`STALL/writer-fence-*` 等分类错）立即停表并置
+     `stopReason='error'` fail-closed 停机退出；**瞬时类**失败（未分类异常：SQLite BUSY/IO 等）先短退避重试 1 次，仍失败才
+     fail-closed（§7.2）；绝不无 fence 写入。启动期竞态由上述时序修复根治（task-174，非调大 TTL 掩盖）；
+     运行期事件循环停顿的容忍度另见 §7.1。
 2. **正常启动 / 拒绝第二写者**：
    - 调用 `openLedgerWriter(dbPath, owner?, opts?)` → 排他创建 `<db>.writer.lock`。
    - 若锁已存在且持有者 `isPidAlive(pid) && (expiresAt === undefined || now <= expiresAt)` → 立即抛
@@ -80,6 +83,7 @@
 | 租约 TTL 过期后写入或续期 | `STALL/writer-fence-expired` | 事务回滚 / 底层零调用；等待新写者接管或重取租约 |
 | 已关闭/释放句柄再写 | `STALL/writer-fence-released` | 零写入；fail-closed |
 | 锁文件或 `daemon_kv` 围栏记录损坏 | `STALL/writer-lease-unreadable` / `STALL/writer-fence-corrupt` | 不自动删改，fail-closed 人工处置 |
+| **续期遇瞬时类异常**（未分类：`BEGIN IMMEDIATE` BUSY、外部盘 IO 抖动、未知异常） | 原异常透传（无 `category`） | 记录日志并 `onRetry(scheduled)`，退避 500ms 后重试 **1 次**（退避窗内写口仍由事务内围栏校验保护）；成功 → 恢复续期 + `onRetry(recovered)` + `ESCALATE` 审计；再失败 → `onError` fail-closed 停机（task-178，§7.2） |
 | 外部直写保留键 `__writer_fence__` | `CONFIG_INVALID/writer-fence-reserved-key` | 零写入 |
 | 目标端高水位拒绝旧代次（平台根 / 公司仓） | `EXTERNAL_REJECT/gw-fence-stale` / `EXTERNAL_REJECT/company-commit/fence-stale` | 零写入，工作树回滚零残留 |
 | **公司 git commit 回执未知**（HEAD 已推进但响应/回读丢失） | `EXTERNAL_REJECT/company-commit/receipt-unknown` | **严禁回滚或重写已成立历史**；落 `ESCALATE` 事件（`COMPANY_COMMIT;RECEIPT_UNKNOWN;...`），新写者同单重放命中 `orderId+digest` 返回 `replayed`（零重复 commit） |
@@ -97,6 +101,8 @@
 6. **部署前慢启动模拟与部署后存活门禁（task-174 P0）**：
    - 部署前执行 `node scripts/ops/verify-writer-fence-slow-boot.mjs --json`（`ok=true` 且 exit 0）；
    - 部署后经 `deploy.mjs`（默认 `--health-soak-ms 90000`）或 `deploy-health.mjs --wait --soak-ms 90000` 核验同一新 pid 连续 health ok ≥90s（≥2 个完整续期周期）方可宣告成功。
+     task-178 注：默认 TTL 120s 下续期周期 40s，第 1/2 次续期落点 40s/80s 均在 90s 窗内；若要覆盖**完整** TTL 窗口须
+     `--health-soak-ms ≥240000`——缺省值上调与 runbook 归 task-177，本单不改部署门禁缺省。
 
 > **主表纪律**：`docs/v2/12 §5.3` PRB-14 唯一主表行与 `docs/quality/governance/implementation-registry.json` 的状态升级，
 > 须在代码合入并取得当前 commit 原始日志后由探针收口方同步登记，本设计文档不代行主表改判。
@@ -111,5 +117,101 @@
   2. **远程平台（Taiga / YouTrack）**：外部服务本身不原生校验 `FenceToken`，依赖 daemon 侧写前 `assertCurrent`（查权威 SQLite 代次）与回执未知审计；仅 LocalFile 平台额外具备 `.meta/writer-fence.json` 目标端高水位校验。
   3. **未纳入 `openLedgerWriter` 的直开点**：只读 CLI 命令（`jobs list`、`gray` 缺省查窗、`candidates`、`acceptance`、`ledger dump`）与只读面板/门户视图（`packages/panel`、`assembly/portal`）继续走读路径；经 `ledger.db` 直开的子面（`hist.ts`、`derivation-ledger.ts` 及 `assembly/records/assemble.ts`、`harvest/records.ts`、`ops/assemble.ts`、`serve/capability-face.ts`、`serve/derivation.ts`、`serve/root-grant-absence-state.ts`、`engine/derivation/persistent-gateway.ts` 等 7 处）**尚未内嵌围栏校验**：活 pid 期间由外层 `openLedgerWriter` 生命周期保护；但本切片引入 TTL 过期接管后，旧 daemon 停顿 ≥ TTL 且新写者接管时，这些直开面可能仍落盘（只追加表；旧 daemon 在下拍续期失败时 fail-closed 停机封口，窗口≤一拍）。**已登记为跟进修复**（改走 `ledger.runFencedTransaction`），不阻断本切片。
   4. **单线程异步交错窗口**：`company-commit` 虽在写前与 `git commit` 前做二次校验，若 OS 在 `git commit` 子进程 `execFile` 发起后、写 `.git/HEAD` 前恰好挂起超过 TTL，极端时序下仍依赖 `company-commit/receipt-unknown` + `orderId` 幂等对账兜底。
+  5. **停机超时只覆盖 drain 阶段**（task-178，§7.3）：`STUDIO_SHUTDOWN_TIMEOUT_MS` 包裹的是 `stop()`（停心跳→停唤起源→
+     在途 drain→关台账）；若 `engine.tick()` 自身或拍内 `await` 挂死，信号只置 `stopped=true`、主循环不会进入停机收口——
+     该形态仍靠 guardian `stopGraceMs` SIGKILL 与事件循环延迟观测（`loop.lagMs`）兜底，不在本单范围。
+
+## 7. 运行期稳定性（task-178：TTL 120s / 续期重试 / 停机超时）
+
+现场证据（workbench 常驻 daemon，task-178 任务书）：同一代次内日志 19 次 `STALL/writer-fence-expired`（`op=renew`，
+token 20/21/22…各命自杀一次后被 guardian 拉起），同期 loop-lag 尖峰 59.7s / 20.4s / 14.2s；另有停机 drain 挂起
+（无超时，只能靠外部 SIGKILL）。根因：事件循环被**同步**阻塞（外部盘 I/O、阻塞作业）→ 心跳 `setInterval` 回调无法运行
+→ 恢复时 `now > expiresAt` → 续期命中 expired 裁决 fail-closed 自杀。TTL 30s（周期 10s）只能容忍约 20s 停顿；
+这与 task-174 的**启动期**竞态不同类（后者已由时序修复根治，本节不替代、不回退该修复）。
+
+### 7.1 默认 TTL 120s 与 env 覆盖
+
+- `DEFAULT_WRITER_LEASE_TTL_MS = 120_000`（`packages/store/src/fencing/types.ts`）；心跳周期 `floor(TTL/3) = 40s`；
+  最坏情况下可容忍的事件循环停顿 ≈ `TTL − 周期` = **80s**（停顿恰在续期到期前开始；现场最大尖峰 59.7s 在其内）。
+  过期仍 fail-closed，裁决语义不变。
+- 生效值优先级：`RunServeOpts.writerLeaseTtlMs`（测试/慢启动验证注入，沿用「正整数毫秒」校验）＞ env
+  `STUDIO_WRITER_LEASE_TTL_MS` ＞ 缺省 120_000。env 须为**纯数字整数毫秒且在 30_000..600_000 内**（空串、小数、
+  带空白、越界一律 `CONFIG_INVALID/writer-lease-ttl-env-invalid` **拒启**，fail-closed 不静默回落）；env 未设 = 120s。
+- `daemon.yaml` schema 不变（不新增配置键）；解析单点 `apps/daemon/src/assembly/serve/lifecycle/limits.ts`，
+  在取围栏**之前**解析（拒启时零持锁）；启动日志一行
+  `[serve] 生命周期限值：写者围栏 TTL=…ms（来源=…；续期周期=…ms）｜停机总超时=…ms（来源=…；超时强退 exit=3）`。
+  `RunServeOpts.shutdownTimeoutMs` 须为正整数毫秒，否则 `CONFIG_INVALID/shutdown-timeout-invalid`。
+- 调大 TTL 的代价：写者进程**卡死但未退出**（GC 停顿/分区）时，新写者最长需等 TTL 才能按过期接管（进程已死的崩溃接管
+  不受影响，`!isPidAlive` 即接管）。120s 是「容忍现场级停顿」与「卡死接管时延」的折中；上限 600s 防止无限放大。
+- 并发安全不依赖 TTL 大小：任何写入都在事务内校验 token/leaseId/expiresAt，旧代次即使未过期也会被拒（`writer-fence-stale`）。
+
+### 7.2 续期重试（仅瞬时类；裁决类不重试）
+
+`startWriterFenceHeartbeat`（`packages/store/src/fencing/heartbeat.ts`）对一次续期失败分类：
+
+| 失败类 | 判据 | 处置 |
+|---|---|---|
+| **裁决类** | 带 `category` 的分类错：`STALL/writer-fence-{stale,expired,released,missing,corrupt}`、`CONFIG_INVALID/*` | 对持久围栏状态的**确定性判定**，重试不可能改变结果 → 立即停表 + `onError`（与 task-174 行为一致：不多等 500ms、不带死 fence 跑拍） |
+| **瞬时类** | 未分类异常：`BEGIN IMMEDIATE` BUSY（`busy_timeout=5000` 后仍锁冲突）、`SQLITE_IOERR`、外部盘瞬时不可用、未知异常 | `onRetry({kind:'scheduled', err, retryInMs})` → `setTimeout(retryDelayMs=500, unref)` 到点重试 **1 次**（不阻塞事件循环） |
+
+- 重试成功 → 恢复正常周期 + `onRetry({kind:'recovered', grant})`：后台 `setInterval` 相位不变（下一次后台续期
+  **不晚于原定时刻**），主循环兜底 `renewIfDue` 的间隔以重试成功时刻起算——正常周期不被退避拖慢；
+  再失败 → 停表 + `onError`（终态 fail-closed，`stopReason='error'`）。`onError` 在整个失败事件中**至多触发一次**。
+- `onRetry` 是观测回调：先排定重试再回调，回调抛错只留一行日志（`[fence-heartbeat] 续期重试观测回调异常…`），
+  不影响已排定的重试、不改续期结果；`stop()` 同时清理未决重试定时器。
+- 退避窗内的显式 `renewNow()` / `renewIfDue()`（主循环拍前/拍间兜底）**不抢先**重试：返回 `false`、不置终态失败，
+  由定时器到点执行唯一重试——保证「先短退避」语义确定（否则 50ms 拍间轮询会在退避前耗掉重试）。
+- 安全性：退避窗内写口仍由 `runFencedTransaction` 事务内 `assertFenceInTransaction` 保护；租约若恰在窗内过期，
+  写入被拒 `STALL/writer-fence-expired`，**绝不无 fence 写入**。500ms ≪ 80s 剩余租约，不改变接管时延。
+- 留痕（`apps/daemon/src/assembly/serve/lifecycle/fence-retry-audit.ts`）：`scheduled` 时打
+  `[serve] 写者围栏续期失败（瞬时类；500ms 后重试一次…）`；`recovered` 时打 `[serve] 写者围栏续期重试成功…` 并落一条
+  既有事件词的 `ESCALATE` 审计（`WRITER_FENCE;RENEW_RETRY;recovered;token=…;renewSeq=…;cause=…`，落账失败只留日志
+  不二次抛错）；终态失败沿用既有 `onError` 停机路径（`[serve] 停机（error：…）`）。
+
+### 7.3 停机总超时强退
+
+- `runServe` 的 `stop()`（停心跳 → `api.close` → `sources.stopAll` → `modelsHotSwap.close` → `engine.dispose`（在途 drain：
+  逐个 `adapter.kill`）→ `ledger.close`）整体包裹一个总超时，缺省 **15s**；生效值优先级 `RunServeOpts.shutdownTimeoutMs`
+  ＞ env `STUDIO_SHUTDOWN_TIMEOUT_MS`（整数毫秒 5_000..120_000，非法/越界 `CONFIG_INVALID/shutdown-timeout-env-invalid` 拒启）。
+  实现：`apps/daemon/src/assembly/serve/lifecycle/shutdown-deadline.ts`（`withShutdownDeadline`，强退实现可注入）。
+- 超时：打 `[serve] 停机超时（预算=…ms，实耗=…ms）…强制退出` 后 `process.exit(3)`（`SHUTDOWN_TIMEOUT_EXIT_CODE`）；
+  **不走**「已优雅关闭」/ 控制面停机回执 `ok=true` 路径（不得伪造优雅收口）。覆盖信号 / 控制面 stop-request / tick 出错 /
+  `api.start` 失败 / post-fence 失败 / 受权重启编排器的全部 `stop()` 调用点（编排器经 `bindRuntime` 拿到同一包裹）。
+- 强退后的状态等价于 guardian `stop-grace-timeout` SIGKILL：台账未显式关闭（WAL 崩溃安全）、锁文件与 `daemon_kv` 围栏残留
+  （新写者按 `!isPidAlive(pid)` 崩溃接管，token+1）、在途 `work_records` 留 `running`（重启 `takeOverRunningWorkRecords` 收口，R-B）。
+- 正常路径不变：`stop()` 在期限内返回 → 既有「停机 → 已优雅关闭 → 回执」逐字不变；超时定时器随即清除。
+- **与 guardian 的关系**：guardian `restart.stopGraceMs` 缺省同为 15s，但自 **TERM 发出**起算；本超时自 **drain 开始**起算
+  （晚于 TERM 一段「当前拍收口」时间）——guardian 托管下通常 guardian 先 SIGKILL。要让进程内超时先生效（留下
+  `[serve] 停机超时` 日志与确定性退出码），须把外部 `guardian.json` 的 `restart.stopGraceMs` 调到 > 15s（如 30s）；
+  guardian.json 为外部运维文件，不在本单改动范围（见 task-177）。
+
+### 7.4 外部盘 I/O 与阻塞作业注意事项
+
+- 心跳/续期/台账写入都在**同一个事件循环**上同步执行：任何同步阻塞（大文件 `readFileSync`、`execSync`、同步 git、
+  外部盘休眠唤醒/USB 抖动导致的慢系统调用、大 JSON/链全量校验）都会同时冻结心跳与主循环。TTL 120s 是**容忍**不是**许可**——
+  `loop.lagMs`（healthz）与 `[loop-lag] lagMs=…` 行（>1000ms 每分钟一行）仍是需要归因的告警面。
+- 新增阻塞作业应移入子进程 / worker，或拆成拍间可让出的异步片段；单次同步工作预算应远小于 `TTL − 周期`（80s），
+  并以 loop-lag 观测验证。
+- 台账在外部盘上时：`busy_timeout=5000` 意味着写锁争用会让续期**同步阻塞最多 5s**（计入 loop-lag）；续期遇 BUSY/IO 现走
+  §7.2 重试，而非直接 fail-closed。
+- 排障口径：`STALL/writer-fence-expired`（`op=renew`）出现 ⇒ 先看同期 `[loop-lag]` 尖峰归因同步阻塞，再看盘；
+  不要继续调大 TTL 掩盖。
+
+### 7.5 变异与测试口径（task-178）
+
+- store：`packages/store/test/v2/fencing/writer-fence-heartbeat-retry.test.ts`（`test/v2/` 平面已满 25 件，归 `fencing/` 子域）（一次失败后成功 / 连续失败 fail-closed / 裁决类立即
+  fail-closed / 退避窗不抢先 / 健康周期零额外定时器且不多延迟 / stop 清理 / `onRetry` 抛错隔离 / 非法 retryDelayMs；
+  真实 SQLite：另一连接持 `BEGIN IMMEDIATE` 写锁 → BUSY 排定重试、锁释放后 `renewSeq+1`，锁不释放则终态 fail-closed；
+  缺省 `openLedgerWriter` 无参 `ttlMs=120_000`、周期 40_000）。
+- daemon：`apps/daemon/test/v2/serve/lifecycle-limits.test.ts`（TTL 默认/opts/env/越界/非法/空串、停机超时 env 范围与
+  opts 正整数、`runServe` 越界 env 拒启且零持锁不建库、env 合法值进启动日志与持久围栏、正常停机不触发强退）、
+  `apps/daemon/test/v2/serve/shutdown-deadline.test.ts`（包装器单测：透传/超时/不重复强退/缺省 `process.exit(3)` +
+  `runServe` 模拟 `stop` 不返回 → 超时强退 exit=3、reject、不走优雅收口日志与回执）。
+- 变异必须转红（均已验证后复原）：去掉重试（任何失败直接 fail-closed）→ store 9 例红（含真实 BUSY 用例）；去掉分类判定
+  （裁决类也重试）→ 「裁决类不重试」红；去掉停机超时 → 「模拟 stop 不返回」挂起超时红；去掉 env 范围校验 →
+  「越界拒启」等 4 例红。
+- 实现落位（run.ts 守 600 行尺寸阈：594 → 562 行）：liveness 探针链摘要读取器逐字外移至
+  `apps/daemon/src/assembly/serve/liveness/chain-snapshot.ts`（零行为漂移）；`serve/` 平面已满 25 件，新件归子目录
+  `serve/lifecycle/`（`limits.ts` / `shutdown-deadline.ts` / `fence-retry-audit.ts`）。
 
 - **跟进（不阻断）**：上述 7 处直开面围栏化、`assertCurrent` 崩溃式接管测试加固、`writer-lease.ts` 陈旧头注更正、`reports-commit` 回执未知 ESCALATE 落盘——见任务板 task-170。

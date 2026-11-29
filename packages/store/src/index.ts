@@ -169,10 +169,13 @@ export {
 export { readPersistedFence, runFencedTransaction } from './fencing/fence.ts'
 export {
   DEFAULT_FENCE_RENEW_MIN_INTERVAL_MS,
+  DEFAULT_FENCE_RETRY_DELAY_MS,
   defaultFenceRenewIntervalMs,
+  isRetryableRenewError,
   startWriterFenceHeartbeat,
   type WriterFenceHeartbeat,
   type WriterFenceHeartbeatOptions,
+  type WriterFenceRetryEvent,
 } from './fencing/heartbeat.ts'
 export { DEFAULT_WRITER_LEASE_TTL_MS, WRITER_FENCE_KV_KEY } from './fencing/types.ts'
 export type {

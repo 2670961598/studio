@@ -55,3 +55,9 @@ ARCH-01 新增 writer-fence：daemon 启动时先取得租约（token=1，TTL 30
 - 停机窗口：02:30:31–02:44:01（~13.5 分钟；02:00 批已完成、03:00 批在恢复后正常）。
 - 跟进：**task-177**（冷启动耗时归因/优化、guardian 宽限策略、部署 runbook 等待 health ≥240s、慢启动门禁覆盖 guardian 场景）；重部署需按新门禁再执行，并通过 ≥90s soak 后再宣告。
 - 注意：guardian 配置为外部文件（`~/.config/studio-next/guardian.json`，600），本次变更已留档；launchd 守护核仍未恢复（P2）。
+
+## 补注：task-178 运行期处置（2026-11-30）——与上文「保持默认 30s」的关系
+- **证据**：workbench 常驻 daemon 同一代次内 19 次 `STALL/writer-fence-expired`（`op=renew`），同期 loop-lag 尖峰 59.7s/20.4s/14.2s；另有停机 drain 挂起（无超时）。根因是**运行期**事件循环被同步阻塞（外部盘 I/O/阻塞作业）→ 心跳停摆 → TTL 过期，与本文**启动期**竞态（task-174，已由时序修复根治）不同类。
+- **处置**（设计见 `docs/quality/writer-fencing.md` §7）：默认 TTL 30s→**120s**（周期 40s，容忍约 80s 停顿；env `STUDIO_WRITER_LEASE_TTL_MS` 30_000..600_000，非法/越界拒启）；续期**瞬时类**失败短退避重试 1 次（裁决类仍立即 fail-closed）；停机 `stop()` 加总超时 15s（env `STUDIO_SHUTDOWN_TIMEOUT_MS` 5_000..120_000）超时 `exit(3)` 强退。
+- **上文结论修正**：task-174 P0 修复说明第 1 条「保持默认 30s TTL」仅对**启动期**成立——时序修复不回退；运行期默认 TTL 由本单调为 120s，过期 fail-closed 语义不变。
+- **残余风险**：拍内（tick 自身）挂死不在停机超时范围；guardian `stopGraceMs` 15s 与停机超时竞速（托管下通常 SIGKILL 先到）；deploy soak 90s 在 120s TTL 下仅覆盖 2 个续期周期（完整窗需 ≥240s，归 task-177）。

@@ -15,8 +15,14 @@ import type { Ledger } from '../ledger.ts'
 /** daemon_kv 保留键：持久化当前权威写者代次（禁止外部经 kvSet 直接覆盖） */
 export const WRITER_FENCE_KV_KEY = '__writer_fence__'
 
-/** 默认写者租约 TTL（30s；调用方/测试可覆盖，必须为正整数） */
-export const DEFAULT_WRITER_LEASE_TTL_MS = 30_000
+/**
+ * 默认写者租约 TTL（120s；task-178 由 30s 上调；调用方/测试可覆盖，必须为正整数）。
+ *
+ * 依据 docs/quality/writer-fencing.md §7.1：心跳续期与主循环同在一个事件循环上，同步阻塞会同时冻结两者；
+ * 续期周期 TTL/3，最坏可容忍的事件循环停顿 ≈ TTL − 周期（30s→约 20s，现场 loop-lag 尖峰 59.7s 即自杀；
+ * 120s→约 80s）。过期/旧代次仍 fail-closed，并发安全不依赖 TTL 大小。
+ */
+export const DEFAULT_WRITER_LEASE_TTL_MS = 120_000
 
 /** 单调递增写者代次（每次新写者取锁/接管严格 +1，永不回退或归零） */
 export type FenceToken = number
@@ -63,7 +69,7 @@ export interface WriterFenceVerifier {
 
 /** 打开受围栏约束台账的可选参数（缺省向后兼容旧 `openLedgerWriter(dbPath, owner?)` 调用） */
 export interface OpenLedgerWriterOptions {
-  /** 租约 TTL（ms；缺省 30_000；必须为正整数） */
+  /** 租约 TTL（ms；缺省 `DEFAULT_WRITER_LEASE_TTL_MS`=120_000；必须为正整数） */
   readonly ttlMs?: number
   /** 时钟注入（缺省 Date.now；用于确定性 TTL/过期/接管测试） */
   readonly clock?: () => number

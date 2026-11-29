@@ -4,7 +4,8 @@
  * 依据（实现单引用）：plan/05 IMPL-06-05「serve 拆分·config/runtime/run」；docs/v2/16 §三
  *   daemon 行（DISP-02：薄壳只留转发）；docs/17-§2（主循环七相位）；docs/16-§四 v0.5
  *   「主循环 + demo 端到端」；docs/38-§2（L1 热重载拍边界/优雅停）与 §4 R-B（在途接管）；
- *   docs/41-§2（控制面停机通道，DEV-9/DEV-41 去重语义）。
+ *   docs/41-§2（控制面停机通道，DEV-9/DEV-41 去重语义）；docs/quality/writer-fencing.md §7
+ *   （task-178：写者围栏 TTL 120s 与 env 覆盖 / 续期瞬时失败重试 / 停机总超时强退）。
  *
  * 职责：runServe —— 配置装载＋台账打开＋在途接管＋公司目录装载＋Taiga 启动探针 →
  * buildServeRuntime 装配 → 信号可打断的 tick 循环（拍边界：L1 热重载/控制面停机/notify
@@ -17,7 +18,7 @@
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import type { InvokeSource } from '@studio-next/contract'
-import { openLedgerWriter, startWriterFenceHeartbeat, verifyEventsChain, verifyEventsChainDelta, type EventsChainCheckpoint, type FencedLedger } from '@studio-next/store'
+import { openLedgerWriter, startWriterFenceHeartbeat, type FencedLedger } from '@studio-next/store'
 import { createGitCommitFence } from '../../engine/fencing/git-fence.ts'
 import { answerReloadNoCompanyDir } from '../../control/hot-reload.ts'
 import { consumeStopRequest, readStopRequest, STOP_LAST_SEEN_KV_KEY, writeStopResult } from '../../control/stop-channel.ts'
@@ -42,6 +43,10 @@ import { buildHealthz } from '../api/healthz.ts'
 import { createReportsCommitFace } from './reports-commit.ts'
 import { resolveRootGrantAbsenceState } from './root-grant-absence-state.ts'
 import { anchorGrantForInjection, loadRootGrantFromAnchors } from '../records/anchor-grant.ts'
+import { CHAIN_MAX_AGE_MS, createChainSnapshotReader } from './liveness/chain-snapshot.ts'
+import { createFenceRetryAudit } from './lifecycle/fence-retry-audit.ts'
+import { resolveShutdownTimeout, resolveWriterLeaseTtl, SHUTDOWN_TIMEOUT_ENV, WRITER_LEASE_TTL_ENV } from './lifecycle/limits.ts'
+import { withShutdownDeadline } from './lifecycle/shutdown-deadline.ts'
 
 /** runServe 启动日志的闸门形态（buildServeRuntime 同判据：acceptance 配置给定=真单模式） */
 function realGateMode(config: ServeConfig): boolean {
@@ -85,8 +90,14 @@ export interface RunServeOpts {
   apiStart?: boolean
   /** PORT-TRUST 凭据目录声明（组合根注入；缺省=目录空置，伙伴档/供给 fail-closed） */
   secretDeclarations?: readonly SecretDeclarationInput[]
-  /** 写者围栏租约 TTL 覆盖（可选，缺省 30s；测试/慢启动验证用，生产不设） */
+  /** 写者围栏租约 TTL 覆盖（可选；最高优先级，次为 env STUDIO_WRITER_LEASE_TTL_MS，缺省 120s——
+   * docs/quality/writer-fencing.md §7.1；须正整数毫秒，测试/慢启动验证用，生产走 env 或缺省） */
   writerLeaseTtlMs?: number
+  /** 停机总超时覆盖（可选；须正整数毫秒；次为 env STUDIO_SHUTDOWN_TIMEOUT_MS，缺省 15s——§7.3；测试注入用） */
+  shutdownTimeoutMs?: number
+  /** 停机超时强退实现注入（可选；缺省 process.exit(3)；测试注入记录器——注入实现**返回**时 runServe
+   * 以 ShutdownTimeoutError 拒绝，不走「已优雅关闭」/停机回执路径） */
+  forceExit?: (exitCode: number) => void
   /** 启动阶段测试/验证钩子（可选；pre-fence 在取锁前、post-fence 在主循环前） */
   onBootPhase?: (phase: 'pre-fence' | 'post-fence') => Promise<void> | void
 }
@@ -102,6 +113,10 @@ export async function runServe(
 ): Promise<ServeResult> {
   const config = parseDaemonConfig(readFileSync(path.resolve(configPath), 'utf8'))
   const rootDirAbs = path.resolve(config.rootDir)
+  // —— 生命周期限值（task-178；docs/quality/writer-fencing.md §7.1/§7.3）：写者围栏 TTL 与停机总超时在
+  //    取围栏**之前**解析——env 非法/越界即 CONFIG_INVALID 拒启，零持锁、零慢初始化。
+  const writerLeaseTtl = resolveWriterLeaseTtl({ optsValue: opts?.writerLeaseTtlMs, envValue: process.env[WRITER_LEASE_TTL_ENV] })
+  const shutdownTimeout = resolveShutdownTimeout({ optsValue: opts?.shutdownTimeoutMs, envValue: process.env[SHUTDOWN_TIMEOUT_ENV] })
   // —— 受权重启启动面（studio-dev-504 S3/S5；编排体=assembly/serve/restart/orchestrator.ts）：
   //    上一命 last-exit/checkpoint 读回（仅开面时）+ 部署面预登记授权装载——须在
   //    openLedgerWriter **之前**（坏授权文件在拿写者围栏前拒启，与原内联实现同序）。
@@ -153,16 +168,13 @@ export async function runServe(
     }
     // 台账写者围栏（PB-5 / PRB-14 + ARCH-01 + task-174）：非台账慢初始化完成后再取
     // `<db>.writer.lock` 与单调递增 FenceToken，并立即启动后台续期心跳（每 TTL/3 续期）。
-    ledger = openLedgerWriter(
-      path.resolve(config.db),
-      undefined,
-      opts?.writerLeaseTtlMs !== undefined ? { ttlMs: opts.writerLeaseTtlMs } : undefined,
-    )
+    ledger = openLedgerWriter(path.resolve(config.db), undefined, { ttlMs: writerLeaseTtl.valueMs })
   } catch (err) {
     detachSignals()
     throw err
   }
   let fenceFailure: Error | undefined
+  // 续期瞬时类失败的重试观测/审计（task-178，§7.2）；裁决类与重试仍失败走 onError 终态 fail-closed。
   const fenceHeartbeat = startWriterFenceHeartbeat(ledger.writerFence, {
     onError: (err) => {
       const e = err instanceof Error ? err : new Error(String(err))
@@ -171,6 +183,13 @@ export async function runServe(
       stopReason = 'error'
       stopped = true
     },
+    onRetry: createFenceRetryAudit({
+      ledger,
+      company: config.company,
+      snapshot,
+      errorLine: (line) => console.error(line),
+      log: (line) => console.log(line),
+    }),
   })
 
   let takeover: ReturnType<typeof takeOverRunningWorkRecords>
@@ -218,10 +237,12 @@ export async function runServe(
     throw err
   }
   const { engine, sources, stop: stopRuntime, hotReload, modelsHotSwap, notifyRelay, conversationRelay, api, ops, restartProbe, writeMode } = runtime
-  const stop = async (): Promise<void> => {
+  // 停机总超时强退（task-178，docs/quality/writer-fencing.md §7.3）：stop 整体包裹预算——期限内返回=原路径
+  // 逐字不变；超时=打日志+强退（exit 3），不走「已优雅关闭」/回执。编排器经 bindRuntime 拿到同一包裹。
+  const stop = withShutdownDeadline(async () => {
     fenceHeartbeat.stop()
     await stopRuntime()
-  }
+  }, shutdownTimeout.valueMs, opts?.forceExit !== undefined ? { exit: opts.forceExit } : {})
   // PORT-OPS 装配面（OPS 补形 A）：runServe 只持有装配面、不自动触发 emergencyStop。
   void ops
   // 编排器注入运行栈面（engine 派发闸/在途结算、唤起源停、优雅停、退出前信号解绑）
@@ -262,70 +283,17 @@ export async function runServe(
   console.log(
     `[serve] 验收闸门超时=${config.acceptanceTimeoutMs ?? ACCEPTANCE_GATE_TIMEOUT_MS}ms（来源=${config.acceptanceTimeoutMs !== undefined ? 'daemon.yaml' : '缺省'}）`,
   )
-  // —— liveness 探针状态（studio-dev-697，docs/17-§2）：tick 前进＋events 哈希链摘要 ——
-  //    链摘要按 TTL 节流复算（16 万行全量校验不随每次探测跑；过期=不健康，防旧摘要冒充）。
+  // 生命周期限值（task-178）：生效值与来源一行可核对（TTL：opts>env STUDIO_WRITER_LEASE_TTL_MS>缺省；
+  // 停机总超时：opts>env STUDIO_SHUTDOWN_TIMEOUT_MS>缺省 15s；docs/quality/writer-fencing.md §7）
+  console.log(
+    `[serve] 生命周期限值：写者围栏 TTL=${String(writerLeaseTtl.valueMs)}ms（来源=${writerLeaseTtl.source}；续期周期=${String(fenceHeartbeat.intervalMs)}ms）｜停机总超时=${String(shutdownTimeout.valueMs)}ms（来源=${shutdownTimeout.source}；超时强退 exit=3）`,
+  )
   let ticks = 0
   let lastReport: TickReport | undefined
   let lastTickAt: number | null = null
   // —— liveness 探针状态（studio-dev-697／785 增量）：tick 前进＋events 哈希链摘要 ——
-  //    785：链摘要=checkpoint+delta——启动/检查点失效时全量 verify 一次，之后每次只验新增链行
-  //    （毫秒级）+ tip 新鲜度；旧前缀由 daemon_kv 检查点 tip 锚定（不宣称每次全量密码学验证，
-  //    docs/17-§2 诚实边界；全量 verify 保留给启动/回退/运维命令）。
-  const CHAIN_CHECKPOINT_KV_KEY = 'events.chain.checkpoint'
-  type ChainSnapshot = { ok: boolean; events?: number; tipPrefix?: string; checkedAt: number; error?: string; mode?: 'full' | 'delta'; sinceSeq?: number }
-  let chainSnapshot: ChainSnapshot | undefined
-  const chainCacheTtlMs = 120_000
-  const chainMaxAgeMs = 10 * 60_000
-  const readChainCheckpoint = (): EventsChainCheckpoint | undefined => {
-    const raw = ledger.kvGet(CHAIN_CHECKPOINT_KV_KEY)
-    if (raw === null || raw === '') return undefined
-    try {
-      const parsed = JSON.parse(raw) as { seq?: unknown; tip?: unknown; events?: unknown }
-      if (typeof parsed.seq !== 'number' || typeof parsed.tip !== 'string' || typeof parsed.events !== 'number') return undefined
-      return { seq: parsed.seq, tip: parsed.tip, events: parsed.events }
-    } catch {
-      return undefined
-    }
-  }
-  const writeChainCheckpoint = (checkpoint: EventsChainCheckpoint): void => {
-    try {
-      ledger.kvSet(CHAIN_CHECKPOINT_KV_KEY, JSON.stringify(checkpoint))
-    } catch (err) {
-      console.error(`[serve] 链检查点写入失败（不阻断探针）：${err instanceof Error ? err.message : String(err)}`)
-    }
-  }
-  const readChainSnapshot = (): ChainSnapshot => {
-    const now = Date.now()
-    if (chainSnapshot !== undefined && now - chainSnapshot.checkedAt < chainCacheTtlMs) return chainSnapshot
-    try {
-      const checkpoint = readChainCheckpoint()
-      let report
-      let mode: 'full' | 'delta' = 'delta'
-      let sinceSeq = 0
-      if (checkpoint !== undefined) {
-        try {
-          report = verifyEventsChainDelta(ledger.db, checkpoint)
-          sinceSeq = checkpoint.seq
-        } catch {
-          // 检查点失效（漂移/丢行/计数不符）→回退全量重算并重写检查点（fail-safe，不猜）
-          report = verifyEventsChain(ledger.db)
-          mode = 'full'
-        }
-      } else {
-        report = verifyEventsChain(ledger.db)
-        mode = 'full'
-      }
-      writeChainCheckpoint({ seq: report.events, tip: report.tip, events: report.events })
-      chainSnapshot = { ok: true, events: report.events, tipPrefix: report.tip.slice(0, 12), checkedAt: now, mode, sinceSeq }
-    } catch (err) {
-      chainSnapshot = {
-        ok: false,
-        checkedAt: now,
-        error: err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200),
-      }
-    }
-    return chainSnapshot
-  }
+  //    链摘要读取器（TTL 节流复算、检查点+delta、失效回退全量）内聚于 serve/liveness/chain-snapshot.ts。
+  const readChainSnapshot = createChainSnapshotReader(ledger)
   // —— 事件循环延迟观测（studio-dev-785）：50ms 采样窗内最大漂移（60s 滑窗）；
   //    作为 healthz 加法字段 loop.lagMs 暴露（不新增事件名/不改契约）。
   let loopLagMaxMs = 0
@@ -393,7 +361,7 @@ export async function runServe(
               tickMs: config.tickMs,
             },
             chain: readChainSnapshot(),
-            chainMaxAgeMs,
+            chainMaxAgeMs: CHAIN_MAX_AGE_MS,
             loop: { lagMs: loopLagMaxMs, windowMs: Math.max(1, Date.now() - loopLagWindowStart) },
             ...(engine.modelRoutingHealth?.() !== undefined ? { routing: engine.modelRoutingHealth() } : {}),
             mentionSource: config.mentionSource, // M4-1 task-136：加法观测（body 新字段，旧探针忽略）
