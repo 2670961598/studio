@@ -1,0 +1,33 @@
+# 部署事故：ARCH-01 writer-fence 启动 TTL 竞态导致部署失败并回滚（2026-11-29 23:45）
+
+## 结论
+**部署失败，已回滚，生产恢复。** 23:45 部署 `53db0e6c`（ARCH-01 写者 fencing + R3）后新 daemon 在启动阶段因 **writer-fence 租约 TTL 过期** 自杀退出；guardian 重试仍失败；23:48 回滚部署树到 `db42eef1`（上一构建），23:50:26 新 daemon（旧代码）健康，tick/chain 正常。**停机窗口约 23:45:0x–23:50:26（~5 分钟）**，期间无派发/收割（00:00 批未受影响）。
+
+## 时间线（本地）
+- 23:45:0x 预检通过（在途 0），部署树 `db42eef1`→`53db0e6c`（skip-restart），state 更新；
+- 23:45:36 发送 TERM 旧 pid 95390，guardian 观察到 child-exited；
+- 23:46:37 guardian 拉起新 pid 16446（attempt 6）；
+- 新进程启动日志：`[serve] 停机（error：STALL/writer-fence-expired：写者租约 TTL 已过期（token=1 expiresAt=… now=… op=renew），fail-closed 拒绝写入）` → 优雅退出；
+- 23:48:07 guardian 再次 restart-scheduled；23:48:11 人工回滚部署树到 `db42eef1`（`deploy.mjs deploy --ref db42eef1… --skip-restart`）；
+- 23:49:07 guardian daemon-start pid 16843（旧构建）；23:50:26 healthz ok、chain events 1,171,272、tick advancing；生产恢复。
+
+## 根因
+ARCH-01 新增 writer-fence：daemon 启动时先取得租约（token=1，TTL 30s），随后初始化（装载/热载/源启动等）耗时 > TTL 且续期循环尚未开始/未能及时跑 → 续期时发现已过期 → 按设计 fail-closed 退出。属**启动时序竞态**，非数据/契约问题；旧构建无此机制故回滚后正常。
+
+## 影响/无损失
+- 部署树/state 已回滚：target=`db42eef1`、prev=`53db0e6c`；
+- 生产数据无迁移（ARCH-01 未涉及 schema/数据），无数据丢失；00:00 批未受影响（恢复于 23:50）；
+- 当前 daemon pid 16843（旧构建），health ok。
+
+## 回滚命令（已执行）
+`node scripts/ops/deploy.mjs deploy --repo <主仓> --deploy <部署树> --ref db42eef15c782788acf959f4027196831510e4bf --node /opt/homebrew/bin/node --skip-restart` 后由 guardian 拉起。
+
+## 根因修复要求（P0，task-174）
+1) 启动期不得因初始化阻塞导致 fence 过期：初始化完成后再取租约/首写前取、或启动期优先启动续期、或启动期更长 TTL（不靠单纯调大掩盖）；
+2) 部署 runbook 加「慢启动 >TTL」模拟 + 新进程持续存活 ≥2 续期周期（≥90s）才宣告成功；
+3) 修复后独立 verifier + 观察窗口再部署 ARCH-01+R3。
+
+## 证据
+- guardian.jsonl：`daemon-start pid=16446 attempt=6` → `restart-scheduled attempt=7` → `daemon-start pid=16843`；
+- daemon.log：`STALL/writer-fence-expired` 停机行、恢复后 tick#1164749；
+- deploy-state：target 回滚 `db42eef1`。
