@@ -17,7 +17,7 @@
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import type { InvokeSource } from '@studio-next/contract'
-import { openLedgerWriter, verifyEventsChain, verifyEventsChainDelta, type EventsChainCheckpoint, type FencedLedger } from '@studio-next/store'
+import { openLedgerWriter, startWriterFenceHeartbeat, verifyEventsChain, verifyEventsChainDelta, type EventsChainCheckpoint, type FencedLedger } from '@studio-next/store'
 import { createGitCommitFence } from '../../engine/fencing/git-fence.ts'
 import { answerReloadNoCompanyDir } from '../../control/hot-reload.ts'
 import { consumeStopRequest, readStopRequest, STOP_LAST_SEEN_KV_KEY, writeStopResult } from '../../control/stop-channel.ts'
@@ -85,6 +85,10 @@ export interface RunServeOpts {
   apiStart?: boolean
   /** PORT-TRUST 凭据目录声明（组合根注入；缺省=目录空置，伙伴档/供给 fail-closed） */
   secretDeclarations?: readonly SecretDeclarationInput[]
+  /** 写者围栏租约 TTL 覆盖（可选，缺省 30s；测试/慢启动验证用，生产不设） */
+  writerLeaseTtlMs?: number
+  /** 启动阶段测试/验证钩子（可选；pre-fence 在取锁前、post-fence 在主循环前） */
+  onBootPhase?: (phase: 'pre-fence' | 'post-fence') => Promise<void> | void
 }
 
 /**
@@ -102,107 +106,130 @@ export async function runServe(
   //    上一命 last-exit/checkpoint 读回（仅开面时）+ 部署面预登记授权装载——须在
   //    openLedgerWriter **之前**（坏授权文件在拿写者围栏前拒启，与原内联实现同序）。
   const restartStartup = readRestartStartupFace(config, rootDirAbs)
-  // 台账写者围栏（PB-5 / PRB-14 + ARCH-01；store/src/writer-lease.ts + fencing/）：daemon 启动即取
-  // `<db>.writer.lock` 并在 SQLite 事务内认领单调递增 FenceToken（TTL 续期）；另一活写者持锁 ⇒
-  // STALL/writer-lease-held 拒启；前命崩溃或 TTL 过期可安全接管；停机先释围栏→关库→删锁。
-  const ledger: FencedLedger = openLedgerWriter(path.resolve(config.db))
-  let lastFenceRenewAt = Date.now()
-  const fenceRenewIntervalMs = Math.max(1_000, Math.floor(ledger.writerFence.currentGrant().ttlMs / 3))
-
-  // —— 在途接管（DEV-13 R-B，docs/38-§2）：serve 启动例行接管 work_records running ——
-  //    前命孤儿（硬杀/优雅停留 running 同款）收口 interrupted；接管≠收割（四要件无据不
-  //    判），重派新 attempt、预算沿用未结预留（adopt）；最早落位=纯台账面零平台 IO。
-  const takeover = takeOverRunningWorkRecords(ledger, Date.now())
-  console.log(
-    takeover.takenOver > 0
-      ? `[serve] 在途接管（R-B）：${takeover.takenOver} 条前命孤儿 running 工位收口 interrupted（${takeover.items.map((i) => `${i.issue}#att${i.attempt}`).join('、')}）——接管≠收割（四要件无据不判）；重派走新 attempt、预算沿用未结预留；会话归档同体收口 ${takeover.sessionsClosed} 条${takeover.sessionProblems.length > 0 ? `（问题 ${takeover.sessionProblems.length} 条：${takeover.sessionProblems[0]}）` : ''}`
-      : '[serve] 在途接管（R-B）：0 条前命孤儿 running 工位（无在途账待接管）',
-  )
 
   let stopped = false
   let stopReason: ServeResult['stopReason'] = 'signal'
   let lastError: string | undefined
+  let signalsAttached = true
   const onSignal = (): void => {
     stopped = true
+  }
+  const detachSignals = (): void => {
+    if (!signalsAttached) return
+    signalsAttached = false
+    for (const sig of ['SIGINT', 'SIGTERM'] as const) process.off(sig, onSignal)
   }
   process.once('SIGINT', onSignal)
   process.once('SIGTERM', onSignal)
 
+  // —— 非台账慢初始化先行（task-174 P0）：公司目录/资产插件、Taiga 启动探针、外部锚章程均在
+  //    openLedgerWriter 之前执行——慢初始化不消耗 writer-fence TTL，失败 fail-closed 且零持锁。
   let snapshot = DEMO_SNAPSHOT
-  if (config.companyDir !== undefined) {
-    // 公司目录装载（校验不过拒绝启动——04-§九；daemon 只读快照不写目录）
-    // 资产部生产接线（DOM-07；docs/17-§2 boot 装配相位；失败=拒启，v2/06 §3.4 fail-closed）
-    snapshot = await loadCompanyAtBoot({ companyDir: config.companyDir, rootDir: rootDirAbs, log: (line) => console.log(line), onRefuse: () => ledger.close(), ...(config.agentYaml !== undefined ? { agentYaml: config.agentYaml } : {}) })
-  }
-
-  // —— 受权重启编排器（studio-dev-504 S3/S5；studio-dev-555 把 run.ts 内联的 253 行重启块
-  //    析出为独立编排件，run.ts 只留 step() 调用与退出映射）：启动期读回面注入 + 检查点缺失
-  //    ALARM（restart 标记在但摘要读不回——如实上报，不静默跳自检）。
-  const restart = new RestartOrchestrator({
-    config,
-    ledger,
-    rootDir: rootDirAbs,
-    snapshot,
-    startup: restartStartup,
-    now: () => Date.now(),
-    log: (line) => console.log(line),
-    errorLine: (line) => console.error(line),
-  })
-  restart.alarmIfCheckpointMissing()
-
-  // —— Taiga 启动探针（fail-fast，platform: taiga 时）：一次只读 fields.schema() 拉通
-  //    网络→auth→项目解析→状态集四层任一不通=启动期明报 exit 1（不等首拍炸）；探针只读
-  //    即弃、置于装配前；engine 平台独立构造（网关收口不受影响）。
-  if (config.platform === 'taiga') {
-    try {
-      const schema = await wirePlatform(config).fields.schema()
-      console.log(`[serve] Taiga 启动探针通过：schema ${String(schema.length)} 字段（auth/项目/状态集连通）`)
-    } catch (err) {
-      ledger.close()
-      throw new Error(
-        `CONFIG_INVALID：Taiga 启动探针失败（检查 taigaUrl/taigaProject/taigaAuth 凭据 env/平台状态集）：` +
-        `${err instanceof Error ? err.message : String(err)}`,
-      )
+  let anchorGrant: ReturnType<typeof loadRootGrantFromAnchors>
+  let ledger: FencedLedger
+  try {
+    if (config.companyDir !== undefined) {
+      snapshot = await loadCompanyAtBoot({ companyDir: config.companyDir, rootDir: rootDirAbs, log: (line) => console.log(line), onRefuse: () => {}, ...(config.agentYaml !== undefined ? { agentYaml: config.agentYaml } : {}) })
     }
+    if (config.platform === 'taiga') {
+      try {
+        const schema = await wirePlatform(config).fields.schema()
+        console.log(`[serve] Taiga 启动探针通过：schema ${String(schema.length)} 字段（auth/项目/状态集连通）`)
+      } catch (err) {
+        throw new Error(
+          `CONFIG_INVALID：Taiga 启动探针失败（检查 taigaUrl/taigaProject/taigaAuth 凭据 env/平台状态集）：` +
+          `${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    }
+    anchorGrant = loadRootGrantFromAnchors({
+      ...(config.companyDir !== undefined ? { companyDir: config.companyDir } : {}),
+      log: (line) => console.log(line),
+    })
+    await opts?.onBootPhase?.('pre-fence')
+    if (stopped) {
+      detachSignals()
+      return { ticks: 0, stopReason: 'signal' }
+    }
+    // 台账写者围栏（PB-5 / PRB-14 + ARCH-01 + task-174）：非台账慢初始化完成后再取
+    // `<db>.writer.lock` 与单调递增 FenceToken，并立即启动后台续期心跳（每 TTL/3 续期）。
+    ledger = openLedgerWriter(
+      path.resolve(config.db),
+      undefined,
+      opts?.writerLeaseTtlMs !== undefined ? { ttlMs: opts.writerLeaseTtlMs } : undefined,
+    )
+  } catch (err) {
+    detachSignals()
+    throw err
   }
+  let fenceFailure: Error | undefined
+  const fenceHeartbeat = startWriterFenceHeartbeat(ledger.writerFence, {
+    onError: (err) => {
+      const e = err instanceof Error ? err : new Error(String(err))
+      if (fenceFailure === undefined) fenceFailure = e
+      lastError = e.message
+      stopReason = 'error'
+      stopped = true
+    },
+  })
 
-  // —— 外部锚章程 → RootGrantFact（studio-dev-773；docs/v2/11 §2.2 离线批准模式）——
-  //    公司目录 anchors 齐全且哈希/指纹核对通过才注入 records 装配（缺件/不符=fail-closed 不注入，
-  //    保持 707 declared/undeclared 态；不猜、不拿章程哈希冒充 key）。形态=offline-approval。
-  const anchorGrant = loadRootGrantFromAnchors({
-    ...(config.companyDir !== undefined ? { companyDir: config.companyDir } : {}),
-    log: (line) => console.log(line),
-  })
-  const injection = anchorGrantForInjection({
-    ...(anchorGrant.fact !== undefined ? { fact: anchorGrant.fact } : {}),
-    declarationPresent: config.recordRootGrantAbsence !== undefined,
-  })
-  if (injection.skippedReason !== undefined) console.log(`[records][anchor-grant] ${injection.skippedReason}`)
-  const { engine, sources, stop, hotReload, modelsHotSwap, notifyRelay, conversationRelay, api, ops, restartProbe, writeMode } = buildServeRuntime(config, ledger, snapshot, {
-    ...(opts?.matrixSource !== undefined ? { matrixSource: opts.matrixSource } : {}),
-    ...(opts?.chatdSource !== undefined ? { chatdSource: opts.chatdSource } : {}),
-    ...(opts?.matrixRoomFace !== undefined ? { matrixRoomFace: opts.matrixRoomFace } : {}),
-    ...(opts?.notifyBroadcast !== undefined ? { notifyBroadcast: opts.notifyBroadcast } : {}),
-    ...(opts?.hrMatrixFace !== undefined ? { hrMatrixFace: opts.hrMatrixFace } : {}),
-    ...(opts?.secretDeclarations !== undefined ? { secretDeclarations: opts.secretDeclarations } : {}),
-    ...(injection.fact !== undefined ? { recordsRootGrant: injection.fact } : {}),
-  })
-  // —— 根授予无锚启动判定（studio-dev-707 段1；docs/v2/03 §3.1.1）：必须在 records 相位 0
-  //    装载（buildServeRuntime 内 bootRecordRoster）之后读 REC-AUTH-01 计数——声明/冲突/过期
-  //    在此 CONFIG_INVALID 拒启；状态行写启动日志（kv/面板/ESCALATE 归段2）。
-  resolveRootGrantAbsenceState({ config, ledger, log: (line) => console.log(line) })
-  // PORT-OPS 装配面（OPS 补形 A）：runtime 已把 emergencyStop/circuitBreak 接到
-  // REC-WORK-18 → PORT-HIST（assembly/ops）。runServe **只持有装配面、不自动触发**
-  // emergencyStop——控制面停机仍走 stop-channel 文件协议（行为/顺序不变）。
+  let takeover: ReturnType<typeof takeOverRunningWorkRecords>
+  let restart: RestartOrchestrator
+  let runtime: ReturnType<typeof buildServeRuntime>
+  try {
+    // —— 在途接管（DEV-13 R-B，docs/38-§2）：serve 启动例行接管 work_records running ——
+    takeover = takeOverRunningWorkRecords(ledger, Date.now())
+    console.log(
+      takeover.takenOver > 0
+        ? `[serve] 在途接管（R-B）：${takeover.takenOver} 条前命孤儿 running 工位收口 interrupted（${takeover.items.map((i) => `${i.issue}#att${i.attempt}`).join('、')}）——接管≠收割（四要件无据不判）；重派走新 attempt、预算沿用未结预留；会话归档同体收口 ${takeover.sessionsClosed} 条${takeover.sessionProblems.length > 0 ? `（问题 ${takeover.sessionProblems.length} 条：${takeover.sessionProblems[0]}）` : ''}`
+        : '[serve] 在途接管（R-B）：0 条前命孤儿 running 工位（无在途账待接管）',
+    )
+    restart = new RestartOrchestrator({
+      config,
+      ledger,
+      rootDir: rootDirAbs,
+      snapshot,
+      startup: restartStartup,
+      now: () => Date.now(),
+      log: (line) => console.log(line),
+      errorLine: (line) => console.error(line),
+    })
+    restart.alarmIfCheckpointMissing()
+    const injection = anchorGrantForInjection({
+      ...(anchorGrant.fact !== undefined ? { fact: anchorGrant.fact } : {}),
+      declarationPresent: config.recordRootGrantAbsence !== undefined,
+    })
+    if (injection.skippedReason !== undefined) console.log(`[records][anchor-grant] ${injection.skippedReason}`)
+    runtime = buildServeRuntime(config, ledger, snapshot, {
+      ...(opts?.matrixSource !== undefined ? { matrixSource: opts.matrixSource } : {}),
+      ...(opts?.chatdSource !== undefined ? { chatdSource: opts.chatdSource } : {}),
+      ...(opts?.matrixRoomFace !== undefined ? { matrixRoomFace: opts.matrixRoomFace } : {}),
+      ...(opts?.notifyBroadcast !== undefined ? { notifyBroadcast: opts.notifyBroadcast } : {}),
+      ...(opts?.hrMatrixFace !== undefined ? { hrMatrixFace: opts.hrMatrixFace } : {}),
+      ...(opts?.secretDeclarations !== undefined ? { secretDeclarations: opts.secretDeclarations } : {}),
+      ...(injection.fact !== undefined ? { recordsRootGrant: injection.fact } : {}),
+    })
+    // —— 根授予无锚启动判定（studio-dev-707 段1；docs/v2/03 §3.1.1）：必须在 records 相位 0 装载后读 ——
+    resolveRootGrantAbsenceState({ config, ledger, log: (line) => console.log(line) })
+  } catch (err) {
+    fenceHeartbeat.stop()
+    ledger.close()
+    detachSignals()
+    throw err
+  }
+  const { engine, sources, stop: stopRuntime, hotReload, modelsHotSwap, notifyRelay, conversationRelay, api, ops, restartProbe, writeMode } = runtime
+  const stop = async (): Promise<void> => {
+    fenceHeartbeat.stop()
+    await stopRuntime()
+  }
+  // PORT-OPS 装配面（OPS 补形 A）：runServe 只持有装配面、不自动触发 emergencyStop。
   void ops
   // 编排器注入运行栈面（engine 派发闸/在途结算、唤起源停、优雅停、退出前信号解绑）
   restart.bindRuntime({
     engine,
     sources,
     stop,
-    detachSignals: () => {
-      for (const sig of ['SIGINT', 'SIGTERM'] as const) process.off(sig, onSignal)
-    },
+    detachSignals,
   })
 
   // 未挂公司目录的 daemon：L1 热重载不适用——reload 请求仍回执拒绝（不悬空 CLI 轮询）
@@ -375,10 +402,20 @@ export async function runServe(
       })
     }
   } catch (err) {
+    clearInterval(loopTimer)
     await stop()
+    detachSignals()
     throw new Error(
       `CONFIG_INVALID：对外 API 启动/探活失败（apiPort=${String(config.apiPort ?? 0)}）：${err instanceof Error ? err.message : String(err)}`,
     )
+  }
+  try {
+    await opts?.onBootPhase?.('post-fence')
+  } catch (err) {
+    clearInterval(loopTimer)
+    await stop()
+    detachSignals()
+    throw err
   }
   // 唤起源统一启动（22-§一）：各源 start(emit)——emit 统一进引擎 ingest 队列，
   // 下一拍 state-diff 前消费；单源启动异常由注册表隔离（捕获+计数+继续，src/engine/sources.ts）
@@ -422,12 +459,9 @@ export async function runServe(
 
   while (!stopped) {
     try {
-      // —— 跨进程写者围栏 TTL 续期（ARCH-01）：每 TTL/3 续一次；旧代次或已过期立即 fail-closed 停写退出 ——
-      const nowBeforeTick = Date.now()
-      if (nowBeforeTick - lastFenceRenewAt >= fenceRenewIntervalMs) {
-        ledger.writerFence.renew()
-        lastFenceRenewAt = nowBeforeTick
-      }
+      // —— 跨进程写者围栏 TTL 续期（ARCH-01 / task-174）：后台心跳每 TTL/3 续期，拍前同步复核 ——
+      if (fenceFailure !== undefined) throw fenceFailure
+      if (!fenceHeartbeat.renewIfDue(Date.now()) && fenceFailure !== undefined) throw fenceFailure
       const report = await engine.tick()
       lastReport = report
       ticks += 1
@@ -505,6 +539,8 @@ export async function runServe(
     //    结算→检查点→exit；拒绝/重放/越级一律回执+事件不改运行态（体见 restart/orchestrator.ts）。
     const restartOutcome = await restart.step({ ticks, lastReport })
     if (restartOutcome.kind === 'exit') {
+      clearInterval(loopTimer)
+      fenceHeartbeat.stop()
       return restartOutcome.exit.kind === 'restart'
         ? { ticks, stopReason: 'restart', restart: restartOutcome.exit.restart }
         : { ticks, stopReason: 'restart-failed', lastError: restartOutcome.exit.lastError }
@@ -528,25 +564,16 @@ export async function runServe(
           `${consumed ? '（请求已消费：live 改名 .consume——重启见无请求即正常起）' : '（请求消费失败——daemon_kv 去重位兜底）'}`,
       )
     }
-    // 拍间隔等待（信号打断不硬等满；长间隔期间按 TTL/3 续期围栏，失权即退出）
+    // 拍间隔等待（信号打断不硬等满；后台心跳与拍间兜底共同维护围栏续期，失权即退出）
     const deadline = Date.now() + config.tickMs
     while (!stopped && Date.now() < deadline) {
-      const nowIdle = Date.now()
-      if (nowIdle - lastFenceRenewAt >= fenceRenewIntervalMs) {
-        try {
-          ledger.writerFence.renew()
-          lastFenceRenewAt = nowIdle
-        } catch (err) {
-          lastError = err instanceof Error ? err.message : String(err)
-          stopReason = 'error'
-          stopped = true
-          break
-        }
-      }
+      fenceHeartbeat.renewIfDue(Date.now())
+      if (stopped) break
       await new Promise((resolve) => setTimeout(resolve, Math.min(50, deadline - Date.now())))
     }
   }
 
+  clearInterval(loopTimer)
   console.log(`[serve] 停机（${stopReason}${lastError !== undefined ? `：${lastError}` : ''}）——先停唤起源（不进新意图）+ 在途 drain`)
   await stop()
   if (config.restartEnabled) writeExitMarkOnStop(rootDirAbs, stopReason === 'stop-request' ? 'stop-request' : stopReason, Date.now())
@@ -562,6 +589,6 @@ export async function runServe(
       detail: `优雅停收口完成：ticks=${ticks}（停唤起源→在途 drain→worker 整树杀→台账落盘）`,
     })
   }
-  for (const sig of ['SIGINT', 'SIGTERM'] as const) process.off(sig, onSignal)
+  detachSignals()
   return { ticks, stopReason, ...(lastError !== undefined ? { lastError } : {}) }
 }

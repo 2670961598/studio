@@ -39,7 +39,7 @@ import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 
 import { bunLockSha, installDeps } from './deploy-deps.mjs'
-import { probeDeployHealth, summarizeHealthWait, waitForReplacedDaemon } from './deploy-health.mjs'
+import { DEFAULT_HEALTH_SOAK_MS, probeDeployHealth, summarizeHealthWait, waitForReplacedDaemon } from './deploy-health.mjs'
 import { baseState, readState, rollbackDeployTree, STATE_SCHEMA, statePathOf, writeState } from './deploy-state.mjs'
 
 export const EXIT = Object.freeze({ ok: 0, usage: 1, preflight: 2, deploy: 3, health: 4 })
@@ -64,7 +64,8 @@ const USAGE = `用法：node scripts/ops/deploy.mjs <check|deploy|status|help> [
   --bun <bun 二进制>         依赖安装用（缺省 bun）
   --skip-install             跳过依赖安装（演练/离线；真实部署不建议）
   --skip-restart             跳过 launchctl 重启（演练）
-  --health-timeout-ms <ms>   等待健康超时（缺省 180000）
+  --health-timeout-ms <ms>   等待健康超时（缺省 240000；含慢启动与持续存活观察窗）
+  --health-soak-ms <ms>      新 pid 连续健康观察窗（缺省 90000，≥2 续期周期；0=仅演练/单测跳过）
   --log <file>               追加结构化部署日志（JSON lines）
   --json                     stdout 输出 JSON 摘要
 
@@ -425,9 +426,13 @@ async function cmdDeploy(opts) {
   const labelTargets = loadLabelTargets(opts) // null=单 label 兼容路径
   const multilabel = labelTargets !== null
   const targets = multilabel ? labelTargets : [{ label, healthUrl }]
-  const healthTimeoutMs = opts['health-timeout-ms'] === undefined ? 180_000 : Number(opts['health-timeout-ms'])
+  const healthTimeoutMs = opts['health-timeout-ms'] === undefined ? 240_000 : Number(opts['health-timeout-ms'])
   if (!Number.isFinite(healthTimeoutMs) || healthTimeoutMs <= 0) {
     throw new DeployError(EXIT.usage, '--health-timeout-ms 必须是正整数')
+  }
+  const healthSoakMs = opts['health-soak-ms'] === undefined ? DEFAULT_HEALTH_SOAK_MS : Number(opts['health-soak-ms'])
+  if (!Number.isFinite(healthSoakMs) || healthSoakMs < 0) {
+    throw new DeployError(EXIT.usage, '--health-soak-ms 必须是非负整数')
   }
   const statePath = statePathOf(opts, deploy)
   const logPath = typeof opts.log === 'string' ? opts.log : ''
@@ -541,22 +546,22 @@ async function cmdDeploy(opts) {
     restart = restartGuardian(label, opts)
   }
 
-  // ⑧ 等新 daemon：healthz 200 ∧ ok=true ∧ pid ≠ 部署前 pid（旧 daemon 未停完/不可达/
-  //    writer-lease 首启失败重试窗都只算过渡态——持续等，不首轮即判）
+  // ⑧ 等新 daemon：healthz 200 ∧ ok=true ∧ pid ≠ 部署前 pid，且同新 pid 连续健康满 healthSoakMs
+  //    （缺省 ≥90s / ≥2 续期周期，task-174 门禁：防首探 200 后在续期窗自杀假成功）
   let health = { replaced: false, skipped: true, reason: '--skip-restart' }
   if (multilabel) {
     if (restart.restarted === true) {
       const labels = {}
       for (const target of targets) {
-        const h = await waitForReplacedDaemon({ url: target.healthUrl, previousPid: previousHealthPids?.[target.label] ?? null, timeoutMs: healthTimeoutMs })
-        labels[target.label] = { ok: h.replaced, pid: h.pid ?? null, previousPid: h.previousPid, waitedMs: h.waitedMs, probes: h.observations.length }
+        const h = await waitForReplacedDaemon({ url: target.healthUrl, previousPid: previousHealthPids?.[target.label] ?? null, timeoutMs: healthTimeoutMs, soakMs: healthSoakMs })
+        labels[target.label] = { ok: h.replaced, pid: h.pid ?? null, previousPid: h.previousPid, waitedMs: h.waitedMs, soakMs: h.soakMs, probes: h.observations.length }
         health = { replaced: false, labels, ...(h.replaced ? {} : { failedLabel: target.label, reason: h.reason }) }
         if (!h.replaced) break
       }
       if (Object.values(labels).every((item) => item.ok === true)) health.replaced = true
     }
   } else if (restart.restarted === true) {
-    health = await waitForReplacedDaemon({ url: healthUrl, previousPid: previousHealthPid, timeoutMs: healthTimeoutMs })
+    health = await waitForReplacedDaemon({ url: healthUrl, previousPid: previousHealthPid, timeoutMs: healthTimeoutMs, soakMs: healthSoakMs })
   }
   if (restart.restarted === true && health.replaced !== true) {
     // 失败处置：回滚部署树到上一 commit 并恢复 state（保持树=state 一致，preflight 可放行旧代码），
@@ -606,7 +611,7 @@ async function cmdDeploy(opts) {
         ? { ok: false, skipped: true }
         : multilabel
           ? { ok: true, labels: health.labels, deployedCommit: verified.commit }
-          : { ok: true, pid: health.pid, previousPid: health.previousPid, waitedMs: health.waitedMs, probes: health.observations.length, deployedCommit: verified.commit },
+          : { ok: true, pid: health.pid, previousPid: health.previousPid, waitedMs: health.waitedMs, soakMs: health.soakMs ?? 0, probes: health.observations.length, deployedCommit: verified.commit },
   })
   writeState(statePath, state)
   appendDeployLog(logPath, { event: 'deploy-done', ...state })

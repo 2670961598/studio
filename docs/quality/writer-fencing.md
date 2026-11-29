@@ -24,8 +24,9 @@
   在 SQLite `BEGIN IMMEDIATE` 事务内严格按 `token = prev.token + 1` 递增；优雅关闭仅置 `released = true`，
   **永不回退或归零 `token`**。
 - **TTL 续期与墙钟防回拨（docs/80 §8.6）**：
-  - 默认 `ttlMs = 30_000`（可由 `OpenLedgerWriterOptions.ttlMs` 配置）；`daemon serve` 在主循环拍前及拍间休眠
-    每 `max(1000, floor(ttlMs / 3))` 续期一次。
+  - 默认 `ttlMs = 30_000`（可由 `OpenLedgerWriterOptions.ttlMs` 配置）；`daemon serve` 在取得围栏后
+    立即启动后台续期心跳 `startWriterFenceHeartbeat`（`packages/store/src/fencing/heartbeat.ts`，周期
+    `max(25, floor(ttlMs / 3))`，默认 30s TTL 下每 10s 续期一次），并在拍前与拍间兜底复核。
   - 续期在 `BEGIN IMMEDIATE` 内校验 `token`/`leaseId`/`!released`/`now <= expiresAt`；成功后更新
     `expiresAt = Math.max(current.expiresAt, now + ttlMs)`（墙钟回拨不使到期时间倒退）与 `renewSeq + 1`，
     并原子刷新 `<db>.writer.lock`（临时文件 fsync + 复核原文未变 + `rename`）。
@@ -35,7 +36,16 @@
 
 ## 2. 取得、续期与安全接管流程
 
-1. **正常启动 / 拒绝第二写者**：
+1. **启动期时序保护（task-174 P0；2026-11-29 部署事故修复）**：
+   - **非台账慢初始化前移**：`runServe` 在调用 `openLedgerWriter` 之前先完成公司目录/资产插件装载（`loadCompanyAtBoot`）、
+     Taiga 启动探针与外部锚章程读取；上述步骤耗时无论多长均不消耗 fence TTL，任一步失败即 fail-closed 拒启且零持锁。
+   - **开库阶段锁保护**：`openLedgerWriter` 在 `openLedger`（大库迁移与 `events_chain` 全量校验）期间先以存活 `pid`
+     排他持锁（不提前写入可过期 `expiresAt`），待开库完成并在 `BEGIN IMMEDIATE` 内认领 `FenceToken` 后再以完成时刻起算
+     `expiresAt` 并原子刷新锁文件（刷新失败即回滚释放并 `STALL/writer-lease-contended` 拒启）。
+   - **立即启动续期心跳**：`openLedgerWriter` 返回后立即启动 `startWriterFenceHeartbeat`，在 `api.start`、源启动及后续
+     每个异步 `await`（含长拍）期间按 `TTL/3` 持续续期；任何续期失败立即停表并置 `stopReason='error'` fail-closed 停机退出，
+     绝不无 fence 写入、不靠调大 TTL 掩盖竞态。
+2. **正常启动 / 拒绝第二写者**：
    - 调用 `openLedgerWriter(dbPath, owner?, opts?)` → 排他创建 `<db>.writer.lock`。
    - 若锁已存在且持有者 `isPidAlive(pid) && (expiresAt === undefined || now <= expiresAt)` → 立即抛
      `STALL/writer-lease-held`（不覆盖、不等待）。
@@ -82,7 +92,11 @@
 1. `vitest run --config vitest.v2.config.ts packages/store/test/v2/writer-lease.test.ts`（真实双子进程持锁拒启与释放接管）；
 2. `vitest run --config vitest.v2.config.ts packages/store/test/v2/writer-fence.test.ts`（单调 `FenceToken`、TTL 续期/过期、`BEGIN` 后换代事务内拒写、真实双子进程 + `SIGKILL` 崩溃安全接管）；
 3. `vitest run --config vitest.v2.config.ts packages/store/test/v2/writer-lease-cli.test.ts`（CLI 写面 `jobs catchup`/`ledger rebuild`/`ledger drill`/`gray`/`cutover`/`sandbox`/`postmortem`/`company create` 全拒第二写者）；
-4. `vitest run --config vitest.v2.config.ts apps/daemon/test/v2/serve/writer-fencing.test.ts`（双 daemon 模拟实例共享 SQLite + LocalFile 平台 + 公司 git 仓：第二写者拒启、stale writer 三源全拒、目标端高水位拒旧代次、回执未知审计与幂等重放）。
+4. `vitest run --config vitest.v2.config.ts apps/daemon/test/v2/serve/writer-fencing.test.ts`（双 daemon 模拟实例共享 SQLite + LocalFile 平台 + 公司 git 仓：第二写者拒启、stale writer 三源全拒、目标端高水位拒旧代次、回执未知审计与幂等重放）；
+5. `vitest run --config vitest.v2.config.ts apps/daemon/test/v2/serve/writer-fence-boot.test.ts`（启动期 pre-fence/post-fence 慢初始化 >2×TTL 不自杀、启动期外部接管与双实例拒启仍 fail-closed）；
+6. **部署前慢启动模拟与部署后存活门禁（task-174 P0）**：
+   - 部署前执行 `node scripts/ops/verify-writer-fence-slow-boot.mjs --json`（`ok=true` 且 exit 0）；
+   - 部署后经 `deploy.mjs`（默认 `--health-soak-ms 90000`）或 `deploy-health.mjs --wait --soak-ms 90000` 核验同一新 pid 连续 health ok ≥90s（≥2 个完整续期周期）方可宣告成功。
 
 > **主表纪律**：`docs/v2/12 §5.3` PRB-14 唯一主表行与 `docs/quality/governance/implementation-registry.json` 的状态升级，
 > 须在代码合入并取得当前 commit 原始日志后由探针收口方同步登记，本设计文档不代行主表改判。

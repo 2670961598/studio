@@ -22,11 +22,18 @@
  *
  * 类型（JSDoc；本文件是 .mjs，不依赖 TS 语法）：
  * @typedef {{kind: 'ok'|'previous-pid'|'not-ready', http: number|null, pid: number|null, okBody: boolean, reason?: string, atMs: number}} HealthProbe
- * @typedef {{replaced: boolean, pid: number|null, previousPid: number|null, waitedMs: number, observations: HealthProbe[], reason?: string}} HealthWaitResult
+ * @typedef {{replaced: boolean, pid: number|null, previousPid: number|null, waitedMs: number, soakMs: number, observations: HealthProbe[], reason?: string}} HealthWaitResult
  */
 
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+
+/**
+ * 生产部署持续存活观察窗口（task-174 P0；2026-11-29 writer-fence 启动 TTL 竞态事故门禁）：
+ * 新 pid 必须连续 health ok 满 ≥90s（≥3×默认 30s TTL / ≥2 个完整续期周期），防止「首探 200 后
+ * 在首轮/二轮续期自杀退出」的假成功窗口。
+ */
+export const DEFAULT_HEALTH_SOAK_MS = 90_000
 
 /**
  * 单次探测（fetch 注入；AbortSignal 超时；JSON 坏/网络错=not-ready 不抛）。
@@ -69,20 +76,27 @@ export async function probeDeployHealth(url, previousPid, options = {}) {
 }
 
 /**
- * 等「新 daemon」就绪：healthz 200 ∧ ok=true ∧ pid ≠ previousPid。
+ * 等「新 daemon」就绪并持续存活：healthz 200 ∧ ok=true ∧ pid ≠ previousPid，且当 `soakMs > 0`
+ * 时同一新 pid 须连续健康满 `soakMs`（期间任何非 ok 或 pid 变更均重置观察窗，防续期自杀假成功）。
  * - previousPid=null（部署前 daemon 未运行）：任一健康 daemon 即视为替换完成。
  * - 超时返回 replaced=false + 观测序列（含最后 pid/reason），调用方据此报错并给回滚提示。
- * @param {{url: string, previousPid: number|null, timeoutMs: number, intervalMs?: number, probeTimeoutMs?: number, fetchImpl?: typeof fetch, sleepImpl?: (ms: number) => Promise<void>, nowImpl?: () => number}} options
+ * @param {{url: string, previousPid: number|null, timeoutMs: number, soakMs?: number, intervalMs?: number, probeTimeoutMs?: number, fetchImpl?: typeof fetch, sleepImpl?: (ms: number) => Promise<void>, nowImpl?: () => number}} options
  * @returns {Promise<HealthWaitResult>}
  */
 export async function waitForReplacedDaemon(options) {
   const intervalMs = options.intervalMs ?? 1_000
+  const soakMs = options.soakMs ?? 0
+  if (!Number.isFinite(soakMs) || soakMs < 0) throw new Error('soakMs 必须是非负有限数字')
   const sleepImpl = options.sleepImpl ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
   const nowImpl = options.nowImpl ?? (() => Date.now())
   const startedAt = nowImpl()
   /** @type {HealthProbe[]} */
   const observations = []
   let last = null
+  /** @type {number|null} */
+  let candidatePid = null
+  /** @type {number|null} */
+  let candidateSinceMs = null
   while (nowImpl() - startedAt <= options.timeoutMs) {
     const probe = await probeDeployHealth(options.url, options.previousPid, {
       ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
@@ -92,17 +106,38 @@ export async function waitForReplacedDaemon(options) {
     last = probe
     observations.push(probe)
     if (probe.kind === 'ok') {
-      return { replaced: true, pid: probe.pid, previousPid: options.previousPid, waitedMs: nowImpl() - startedAt, observations }
+      if (soakMs <= 0) {
+        return { replaced: true, pid: probe.pid, previousPid: options.previousPid, waitedMs: nowImpl() - startedAt, soakMs: 0, observations }
+      }
+      if (candidatePid !== probe.pid) {
+        candidatePid = probe.pid
+        candidateSinceMs = probe.atMs
+      } else if (candidateSinceMs !== null && probe.atMs - candidateSinceMs >= soakMs) {
+        return {
+          replaced: true,
+          pid: probe.pid,
+          previousPid: options.previousPid,
+          waitedMs: nowImpl() - startedAt,
+          soakMs: probe.atMs - candidateSinceMs,
+          observations,
+        }
+      }
+    } else if (candidatePid !== null) {
+      // 持续存活窗中断（退回旧 pid / 503 / 不可达 / 自杀重启）：重置观察窗，禁止假成功
+      candidatePid = null
+      candidateSinceMs = null
     }
     await sleepImpl(intervalMs)
   }
+  const achievedSoakMs = candidatePid !== null && candidateSinceMs !== null && last !== null ? Math.max(0, last.atMs - candidateSinceMs) : 0
   return {
     replaced: false,
     pid: last !== null ? last.pid : null,
     previousPid: options.previousPid,
     waitedMs: nowImpl() - startedAt,
+    soakMs: achievedSoakMs,
     observations,
-    reason: last !== null ? (last.reason ?? last.kind) : 'no-probe',
+    reason: candidatePid !== null ? `soak-incomplete(${String(achievedSoakMs)}/${String(soakMs)}ms)` : last !== null ? (last.reason ?? last.kind) : 'no-probe',
   }
 }
 
@@ -118,7 +153,8 @@ export function summarizeHealthWait(result) {
     if (transitions.length === 0 || transitions[transitions.length - 1] !== probe.kind) transitions.push(probe.kind)
   }
   const lastPid = result.pid !== null ? `last-pid=${String(result.pid)}` : 'last-pid=none'
-  return `previous-pid=${result.previousPid === null ? 'none' : String(result.previousPid)}；${lastPid}；probes=${String(result.observations.length)}；transitions=${transitions.join('→')}；waited=${String(result.waitedMs)}ms；reason=${result.reason ?? 'ok'}`
+  const soakPart = typeof result.soakMs === 'number' && result.soakMs > 0 ? `；soak=${String(result.soakMs)}ms` : ''
+  return `previous-pid=${result.previousPid === null ? 'none' : String(result.previousPid)}；${lastPid}；probes=${String(result.observations.length)}；transitions=${transitions.join('→')}；waited=${String(result.waitedMs)}ms${soakPart}；reason=${result.reason ?? 'ok'}`
 }
 
 // ————————————————————————— CLI（717 演练/测试用；与 deploy.mjs 共用同一实现） —————————————————————————
@@ -128,8 +164,8 @@ async function main(argv) {
     const token = argv[i]
     if (token === '--help' || token === '-h') {
       process.stdout.write(
-        '用法：node scripts/ops/deploy-health.mjs --url <healthz> --previous-pid <pid|none> [--timeout-ms 180000] [--interval-ms 1000] [--once] [--json]\n' +
-          '  部署成功判定（717）：等 healthz 200∧ok=true∧pid≠部署前 pid。exit 0=新 daemon 就绪；2=超时/未就绪；1=用法错误\n',
+        '用法：node scripts/ops/deploy-health.mjs --url <healthz> --previous-pid <pid|none> [--timeout-ms 240000] [--soak-ms 0] [--interval-ms 1000] [--once] [--json]\n' +
+          '  部署成功判定（717 + task-174）：等 healthz 200∧ok=true∧pid≠部署前 pid；设置 --soak-ms（生产建议 ≥90000）时同新 pid 须连续健康满观察窗。exit 0=就绪；2=超时/未就绪；1=用法错误\n',
       )
       return 0
     }
@@ -147,7 +183,9 @@ async function main(argv) {
   const rawPid = typeof opts['previous-pid'] === 'string' ? opts['previous-pid'] : 'none'
   const previousPid = rawPid === 'none' ? null : Number(rawPid)
   if (previousPid !== null && (!Number.isInteger(previousPid) || previousPid < 0)) throw new Error('--previous-pid 必须是整数或 none')
-  const timeoutMs = opts['timeout-ms'] !== undefined ? Number(opts['timeout-ms']) : 180_000
+  const timeoutMs = opts['timeout-ms'] !== undefined ? Number(opts['timeout-ms']) : 240_000
+  const soakMs = opts['soak-ms'] !== undefined ? Number(opts['soak-ms']) : 0
+  if (!Number.isFinite(soakMs) || soakMs < 0) throw new Error('--soak-ms 必须是非负整数')
   const intervalMs = opts['interval-ms'] !== undefined ? Number(opts['interval-ms']) : 1_000
   const emit = (payload) => {
     if (opts.json === true) process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
@@ -159,7 +197,7 @@ async function main(argv) {
     emit(payload)
     return probe.kind === 'ok' ? 0 : 2
   }
-  const result = await waitForReplacedDaemon({ url: opts.url, previousPid, timeoutMs, intervalMs })
+  const result = await waitForReplacedDaemon({ url: opts.url, previousPid, timeoutMs, soakMs, intervalMs })
   const payload = { mode: 'wait', ...result, summary: summarizeHealthWait(result) }
   emit(payload)
   return result.replaced ? 0 : 2

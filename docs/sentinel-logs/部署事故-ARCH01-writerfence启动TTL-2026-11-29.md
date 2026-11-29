@@ -31,3 +31,18 @@ ARCH-01 新增 writer-fence：daemon 启动时先取得租约（token=1，TTL 30
 - guardian.jsonl：`daemon-start pid=16446 attempt=6` → `restart-scheduled attempt=7` → `daemon-start pid=16843`；
 - daemon.log：`STALL/writer-fence-expired` 停机行、恢复后 tick#1164749；
 - deploy-state：target 回滚 `db42eef1`。
+
+## task-174 P0 修复说明与验证证据要求（未部署，待独立 verifier 与窗口）
+### 1. 根因修复（保持默认 30s TTL 与 fail-closed，不靠调大 TTL 掩盖）
+1. **非台账慢初始化前移**（`apps/daemon/src/assembly/serve/run.ts`）：将 `loadCompanyAtBoot`（公司目录校验+资产/插件同步）、Taiga 启动探针与 `loadRootGrantFromAnchors` 移至 `openLedgerWriter` 之前；任一失败仍 fail-closed 拒启且零持锁，慢初始化不消耗 fence TTL。
+2. **开库阶段锁保护**（`packages/store/src/writer-lease.ts`）：`openLedgerWriter` 在执行 `openLedger`（大库迁移与 `events_chain` 全量校验）期间先以存活 pid 排他占锁（不预先写入可过期 `expiresAt`），待开库完成并提交 `claimWriterFence` 后再以完成时刻起算 `expiresAt` 原子刷新锁文件（刷新失败即回滚释放并 fail-closed 拒启）。
+3. **后台续期心跳提前启动**（`packages/store/src/fencing/heartbeat.ts` + `apps/daemon/src/assembly/serve/run.ts`）：`openLedgerWriter` 返回后立即启动 `startWriterFenceHeartbeat`（每 `TTL/3` 续期，默认 10s），覆盖 `api.start` 等异步启动等待及长拍；一旦续期失败（`writer-fence-stale`/`writer-fence-expired`）立即停表并置 `stopReason='error'` fail-closed 停机。
+4. **部署门禁加固**（`scripts/ops/deploy-health.mjs`、`scripts/ops/deploy.mjs`、`scripts/ops/verify-writer-fence-slow-boot.mjs`）：
+   - `deploy.mjs` 新增 `--health-soak-ms`（默认 `90000`，即 ≥2 续期周期），要求同一新 pid 连续 `/healthz` 200+`ok=true` 满 90s（期间掉线或换 pid 均重置窗）方宣告成功；
+   - 新增部署前慢启动模拟脚本 `node scripts/ops/verify-writer-fence-slow-boot.mjs --json`。
+
+### 2. 重部署前必须具备的验证证据
+- 定向单测/集成：`writer-fence.test.ts`（含慢开库与心跳 fail-closed）、`writer-fencing.test.ts`、`writer-fence-boot.test.ts`（pre-fence/post-fence >2×TTL 慢启动与启动期失权）、`deploy-health.test.ts`（`--soak-ms` 门禁）全绿；
+- 变异验证：去掉启动期心跳/保护时慢启动用例必须转红（`STALL/writer-fence-expired`）；
+- 部署前慢启动脚本：`node scripts/ops/verify-writer-fence-slow-boot.mjs --json` 返回 `ok=true`、exit 0；
+- 部署窗口实测：新 daemon 同一 pid 连续存活 ≥90s 且 `/healthz` `ok=true`、`chain.ok=true`、`tick` 前进，独立 verifier 留证后方可宣告成功。

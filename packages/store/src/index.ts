@@ -167,6 +167,13 @@ export {
   writerFenceOf,
 } from './fencing/ledger-guard.ts'
 export { readPersistedFence, runFencedTransaction } from './fencing/fence.ts'
+export {
+  DEFAULT_FENCE_RENEW_MIN_INTERVAL_MS,
+  defaultFenceRenewIntervalMs,
+  startWriterFenceHeartbeat,
+  type WriterFenceHeartbeat,
+  type WriterFenceHeartbeatOptions,
+} from './fencing/heartbeat.ts'
 export { DEFAULT_WRITER_LEASE_TTL_MS, WRITER_FENCE_KV_KEY } from './fencing/types.ts'
 export type {
   FenceToken,

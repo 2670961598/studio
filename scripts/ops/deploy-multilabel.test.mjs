@@ -121,7 +121,7 @@ test('多 label：两个 label 均 kickstart+health（pid≠旧）→ 成功，s
   const b = await fakeHealth(42001, 42002)
   const labelsFile = path.join(root, 'labels.json')
   writeFileSync(labelsFile, JSON.stringify([{ label: 'io.studionext.daemon', healthUrl: a.url }, { label: 'io.studionext.profit', healthUrl: b.url }]))
-  const r = await runDeployAsync(['deploy', '--repo', repo, '--deploy', deploy, '--ref', target, '--state', statePath, '--labels-file', labelsFile, '--skip-install', '--health-timeout-ms', '8000', '--json'], { PATH: `${bin}:${process.env.PATH}` })
+  const r = await runDeployAsync(['deploy', '--repo', repo, '--deploy', deploy, '--ref', target, '--state', statePath, '--labels-file', labelsFile, '--skip-install', '--health-timeout-ms', '8000', '--health-soak-ms', '0', '--json'], { PATH: `${bin}:${process.env.PATH}` })
   assert.equal(r.status, 0, r.stderr)
   const state = JSON.parse(readFileSync(statePath, 'utf8'))
   assert.equal(state.status, 'active')
@@ -147,7 +147,7 @@ test('多 label：某 label health 失败 → exit4 且回滚部署树/state 到
   const bad = await fakeHealth(44001, 44002, true) // 恒旧 pid → 不 replaced
   const labelsFile = path.join(root, 'labels.json')
   writeFileSync(labelsFile, JSON.stringify([{ label: 'io.studionext.daemon', healthUrl: ok.url }, { label: 'io.studionext.profit', healthUrl: bad.url }]))
-  const r = await runDeployAsync(['deploy', '--repo', repo, '--deploy', deploy, '--ref', target, '--state', statePath, '--labels-file', labelsFile, '--skip-install', '--health-timeout-ms', '1500'], { PATH: `${bin}:${process.env.PATH}` })
+  const r = await runDeployAsync(['deploy', '--repo', repo, '--deploy', deploy, '--ref', target, '--state', statePath, '--labels-file', labelsFile, '--skip-install', '--health-timeout-ms', '1500', '--health-soak-ms', '0'], { PATH: `${bin}:${process.env.PATH}` })
   assert.equal(r.status, 4, r.stderr)
   const state = JSON.parse(readFileSync(statePath, 'utf8'))
   assert.equal(state.targetCommit, base) // 回滚恢复上一 state

@@ -36,8 +36,25 @@ node apps/daemon/src/index.ts --help
 - API 缺省 `apiPort: 0`（临时端口）；要固定写 `apiPort: 8788`；
 - 无 `--config` 只打印 usage 并 exit 1，不假装常驻。
 
-## 三、健康检查
+## 三、健康检查与部署门禁
 
+### 3.1 部署前慢启动验证（writer-fence TTL 门禁，task-174）
+```bash
+# 模拟初始化耗时 >2×TTL（pre-fence 与 post-fence 两阶段），须 ok=true 且 exit 0
+node scripts/ops/verify-writer-fence-slow-boot.mjs --json
+```
+
+### 3.2 部署后持续存活判定（≥2 个续期周期 / ≥90s）
+- `deploy.mjs deploy` 默认启用 `--health-soak-ms 90000`（`--health-timeout-ms 240000`）：**同一新 pid** 必须连续满足 `/healthz` 返回 `200` ∧ `ok=true` ∧ `pid ≠ 旧 pid` 满 **≥90s**（期间掉线、503 或重启换 pid 均重置观察窗），才可宣告部署成功；
+- 手工/独立探活校验等价命令：
+```bash
+node scripts/ops/deploy-health.mjs --wait \
+  --url http://127.0.0.1:<port>/healthz \
+  --previous-pid <oldpid|none> \
+  --soak-ms 90000 --timeout-ms 240000 --json
+```
+
+### 3.3 API 读面检查
 ```bash
 curl -s http://127.0.0.1:<port>/api/v1/company
 curl -s http://127.0.0.1:<port>/api/v1/org

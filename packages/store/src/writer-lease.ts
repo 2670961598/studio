@@ -55,7 +55,7 @@ import { closeSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, w
 import { resolve } from 'node:path'
 import { configInvalid, type ClassifiedError } from '@studio-next/contract'
 import { openLedger, type Ledger } from './ledger.ts'
-import { assertValidTtlMs, claimWriterFence } from './fencing/fence.ts'
+import { assertValidTtlMs, claimWriterFence, releaseWriterFence } from './fencing/fence.ts'
 import { wrapFencedLedger } from './fencing/ledger-guard.ts'
 import {
   DEFAULT_WRITER_LEASE_TTL_MS,
@@ -105,12 +105,12 @@ export interface WriterLease {
   readonly acquiredAt: number
   /** 租约唯一 id（提供 leaseId 时存在） */
   readonly leaseId?: string
-  /** 租约 TTL（ms；启用 TTL 时存在） */
-  readonly ttlMs?: number
+  /** 租约 TTL（ms；启用 TTL 时存在，随 refresh 推进） */
+  readonly ttlMs?: number | undefined
   /** 当前到期时刻（epoch ms；启用 TTL 时存在，随 refresh 推进） */
   readonly expiresAt?: number | undefined
-  /** 原子刷新锁文件的 expiresAt / fenceToken（仅当锁仍逐字等于本句柄上次写入时更新） */
-  refresh?(next: { readonly expiresAt: number; readonly fenceToken?: number }): boolean
+  /** 原子刷新锁文件的 expiresAt / fenceToken / ttlMs（仅当锁仍逐字等于本句柄上次写入时更新） */
+  refresh?(next: { readonly expiresAt: number; readonly fenceToken?: number; readonly ttlMs?: number }): boolean
   /** 释放：仅当锁文件内容与本次写入逐字一致时删除；返回是否真的删了 */
   release(): boolean
 }
@@ -303,16 +303,19 @@ function makeLease(
     owner: initialRecord.owner,
     acquiredAt: initialRecord.at,
     ...(initialRecord.leaseId !== undefined ? { leaseId: initialRecord.leaseId } : {}),
-    ...(initialRecord.ttlMs !== undefined ? { ttlMs: initialRecord.ttlMs } : {}),
+    get ttlMs(): number | undefined {
+      return currentRecord.ttlMs
+    },
     get expiresAt(): number | undefined {
       return currentRecord.expiresAt
     },
-    refresh(next: { readonly expiresAt: number; readonly fenceToken?: number }): boolean {
+    refresh(next: { readonly expiresAt: number; readonly fenceToken?: number; readonly ttlMs?: number }): boolean {
       if (released) return false
       const current = readLockRawQuietly(lockPath)
       if (current === undefined || current !== writtenRaw) return false
       const updatedRecord: LeaseFileContent = {
         ...currentRecord,
+        ...(next.ttlMs !== undefined ? { ttlMs: next.ttlMs } : {}),
         expiresAt: next.expiresAt,
         ...(next.fenceToken !== undefined ? { fenceToken: next.fenceToken } : {}),
       }
@@ -488,7 +491,10 @@ export function openLedgerWriter(
   const aliveCheck = opts?.isPidAlive ?? isProcessAlive
   const pid = opts?.pid ?? process.pid
   const leaseId = randomUUID()
-  const lease = acquireWriterLease(dbPath, owner, { ttlMs, leaseId, clock, isPidAlive: aliveCheck, pid })
+  // task-174：openLedger（含大库 migrate + events 哈希链全量校验）期间不预先写入可过期 TTL——
+  // 期间由存活 pid 保护互斥（崩溃仍可按死 pid 接管），待开库完成并认领 FenceToken 后再原子写入 ttlMs/expiresAt，
+  // 消除「大库打开 > TTL」导致锁文件在认领前提前过期的启动竞态。
+  const lease = acquireWriterLease(dbPath, owner, { leaseId, clock, isPidAlive: aliveCheck, pid })
   let ledger: Ledger
   try {
     ledger = openLedger(lease.dbPath)
@@ -512,7 +518,14 @@ export function openLedgerWriter(
       isPidAlive: aliveCheck,
     })
     grant = claimed.grant
-    lease.refresh?.({ expiresAt: grant.expiresAt, fenceToken: grant.token })
+    const refreshed = lease.refresh?.({ ttlMs, expiresAt: grant.expiresAt, fenceToken: grant.token })
+    if (refreshed === false) {
+      releaseWriterFence(ledger.db, { fenceToken: grant.token, leaseId })
+      throw stall(
+        'writer-lease-contended',
+        `认领写者围栏（token=${grant.token}）后刷新锁文件失败（锁已被外部修改或移除），fail-closed 拒绝启动`,
+      )
+    }
   } catch (err) {
     try {
       ledger.close()

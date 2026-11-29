@@ -25,6 +25,7 @@ import {
   openLedger,
   openLedgerWriter,
   readPersistedFence,
+  startWriterFenceHeartbeat,
   WRITER_FENCE_KV_KEY,
   writerFenceOf,
   writerLeasePath,
@@ -399,6 +400,88 @@ describe('PRB-14 真实双进程：持锁拒启 + SIGKILL 崩溃安全接管与 
       expect(JSON.parse(resC.stdout.trim())).toEqual({ ok: true, fenceToken: 2, prev: 'proc-A' })
     } finally {
       if (procA.exitCode === null && procA.signalCode === null) procA.kill('SIGKILL')
+    }
+  })
+})
+
+describe('启动期长初始化保护与后台续期心跳（task-174 P0）', () => {
+  it('openLedgerWriter：开库阶段耗时 > 2×TTL 时锁文件不提前过期，认领后以完成时刻起算 expiresAt', () => {
+    const db = dbPath('slow-open-ledger.sqlite')
+    const lockPath = writerLeasePath(db)
+    let now = 1_700_001_000_000
+    let calls = 0
+    // 第 1 次 clock() 在 acquireWriterLease，第 2 次在 openLedger 完成后的 claimWriterFence
+    const clock = (): number => {
+      calls += 1
+      if (calls === 2) now += 12_000 // 模拟 openLedger（大库迁移/events_chain 全量校验）耗时 2.4×TTL
+      return now
+    }
+    const w = openLedgerWriter(db, 'daemon-slow-open', { ttlMs: 5_000, clock, pid: 7001, isPidAlive: () => true })
+    try {
+      const grant = w.writerFence.currentGrant()
+      expect(grant.token).toBe(1)
+      expect(grant.acquiredAt).toBe(1_700_001_012_000)
+      expect(grant.expiresAt).toBe(1_700_001_017_000)
+      const lockJson = JSON.parse(readFileSync(lockPath, 'utf8')) as {
+        ttlMs?: number
+        expiresAt?: number
+        fenceToken?: number
+      }
+      expect(lockJson).toMatchObject({ ttlMs: 5_000, expiresAt: 1_700_001_017_000, fenceToken: 1 })
+      // 随后在有效窗口内正常写入与续期
+      now += 2_000
+      w.kvSet('slow-open', 'ok')
+      const renewed = w.writerFence.renew()
+      expect(renewed.renewSeq).toBe(1)
+      expect(renewed.expiresAt).toBe(1_700_001_019_000)
+    } finally {
+      w.close()
+    }
+  })
+
+  it('startWriterFenceHeartbeat：异步等待 > 2×TTL 期间持续续期不自杀，外部接管立即 fail-closed 回调', async () => {
+    const db = dbPath('heartbeat-slow-init.sqlite')
+    const wA = openLedgerWriter(db, 'daemon-hb-A', { ttlMs: 180 })
+    const errors: unknown[] = []
+    let renewedCount = 0
+    const hb = startWriterFenceHeartbeat(wA.writerFence, {
+      onRenewed: () => {
+        renewedCount += 1
+      },
+      onError: (err) => {
+        errors.push(err)
+      },
+    })
+    try {
+      // 模拟异步初始化耗时 2.5×TTL（450ms > 180ms）
+      await new Promise((resolve) => setTimeout(resolve, 450))
+      expect(errors).toEqual([])
+      expect(hb.isStopped()).toBe(false)
+      expect(renewedCount).toBeGreaterThanOrEqual(3)
+      expect(wA.writerFence.currentGrant().renewSeq).toBeGreaterThanOrEqual(3)
+      wA.kvSet('after-slow-init', 'alive')
+      expect(wA.kvGet('after-slow-init')).toBe('alive')
+
+      // 模拟外部强行换代（例如 B 在过期/分区后接管拿 token=2）→ A 心跳立即 fail-closed 停表并回调
+      const fakeFutureNow = wA.writerFence.currentGrant().expiresAt + 1_000
+      const wB = openLedgerWriter(db, 'daemon-hb-B', {
+        ttlMs: 10_000,
+        clock: () => fakeFutureNow,
+        pid: 8002,
+        isPidAlive: () => true,
+      })
+      try {
+        expect(wB.writerFence.currentGrant().token).toBe(2)
+        await new Promise((resolve) => setTimeout(resolve, 160))
+        expect(hb.isStopped()).toBe(true)
+        expect(errors.length).toBe(1)
+        expect(errors[0]).toMatchObject({ category: 'STALL', subcause: 'writer-fence-stale' })
+      } finally {
+        wB.close()
+      }
+    } finally {
+      hb.stop()
+      wA.close()
     }
   })
 })

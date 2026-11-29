@@ -221,6 +221,8 @@ function runDeploy(env: DeployEnvWithHealth, timeoutMs = '5000') {
       env.healthUrl,
       '--health-timeout-ms',
       timeoutMs,
+      '--health-soak-ms',
+      '0',
       '--json',
     ],
     REPO_ROOT,

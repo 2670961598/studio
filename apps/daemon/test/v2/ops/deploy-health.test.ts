@@ -192,3 +192,52 @@ describe('异常面（不谎报成功）', () => {
     expect(String(payload.summary)).toContain('previous-pid=1')
   })
 })
+
+describe('持续存活观察窗（task-174 P0：--soak-ms 门禁）', () => {
+  it('--soak-ms：同一新 pid 持续 health ok 满观察窗才 exit 0（记录 soakMs）', async () => {
+    const daemon = await startFakeDaemon([
+      { body: { ok: true, pid: 70001 } },
+      { body: { ok: true, pid: 70002 } },
+    ])
+    const result = await runHealthCli([
+      '--wait', '--json', '--url', daemon.url, '--previous-pid', '70001',
+      '--soak-ms', '250', '--timeout-ms', '3000', '--interval-ms', '60',
+    ])
+    expect(result.status).toBe(0)
+    const payload = parseJson(result.stdout)
+    expect(payload.replaced).toBe(true)
+    expect(payload.pid).toBe(70002)
+    expect(Number(payload.soakMs)).toBeGreaterThanOrEqual(250)
+  })
+
+  it('--soak-ms：新 pid 首探 200 后在观察窗内掉线（模拟续期自杀）→ 不得假成功，exit 2', async () => {
+    const daemon = await startFakeDaemon([
+      { body: { ok: true, pid: 71002 } },
+      { status: 503, body: { ok: false, reasons: ['stopped'] } },
+    ])
+    const result = await runHealthCli([
+      '--wait', '--json', '--url', daemon.url, '--previous-pid', '71001',
+      '--soak-ms', '300', '--timeout-ms', '500', '--interval-ms', '60',
+    ])
+    expect(result.status).toBe(2)
+    const payload = parseJson(result.stdout)
+    expect(payload.replaced).toBe(false)
+    expect(payload.reason).toBe('http-503')
+  })
+
+  it('--soak-ms：新 pid 中途崩溃重启换 pid（72002→72003）→ 重置观察窗，仅稳定 pid 满窗才通过', async () => {
+    const daemon = await startFakeDaemon([
+      { body: { ok: true, pid: 72002 } },
+      { body: { ok: true, pid: 72003 } },
+    ])
+    const result = await runHealthCli([
+      '--wait', '--json', '--url', daemon.url, '--previous-pid', '72001',
+      '--soak-ms', '220', '--timeout-ms', '3000', '--interval-ms', '60',
+    ])
+    expect(result.status).toBe(0)
+    const payload = parseJson(result.stdout)
+    expect(payload.replaced).toBe(true)
+    expect(payload.pid).toBe(72003)
+    expect(Number(payload.soakMs)).toBeGreaterThanOrEqual(220)
+  })
+})
