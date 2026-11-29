@@ -387,6 +387,7 @@ export async function stateDiffPhase(
       onMutation: () => {
         ctx.mutations += 1
       },
+      ...(rt.writeMode !== undefined ? { assertWritable: (op: string) => { rt.writeMode!.assertWritable(op) } } : {}),
     }
     const roomClose =
       rooms === undefined

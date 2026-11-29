@@ -60,6 +60,8 @@ export interface HealthzInput {
   readonly loop?: { readonly lagMs: number; readonly windowMs: number }
   /** @唤醒源选型（M4-1 task-136 加法观测；缺省不出现于 body——旧探针忽略未知字段） */
   readonly mentionSource?: 'matrix' | 'chatd'
+  /** ARCH-02 I6：运行时写态（加法观测；缺省不出现于 body） */
+  readonly writeMode?: { readonly mode: 'read-write' } | { readonly mode: 'read-only'; readonly reason: string; readonly since: number; readonly detail: string }
 }
 
 /** 一面对照结果（body 明细） */
@@ -104,6 +106,8 @@ export interface HealthzReport {
     readonly loop?: HealthzLoopDetail
     /** @唤醒源选型（M4-1 task-136 加法；未注入时不出现） */
     readonly mentionSource?: 'matrix' | 'chatd'
+    /** ARCH-02 I6：运行时写态（未注入时不出现） */
+    readonly writeMode?: { readonly mode: 'read-write' } | { readonly mode: 'read-only'; readonly reason: string; readonly since: number; readonly detail: string }
     readonly reasons: readonly string[]
   }
 }
@@ -164,6 +168,7 @@ export function buildHealthz(input: HealthzInput): HealthzReport {
       ...(input.loop !== undefined ? { loop: { lagMs: Math.max(0, input.loop.lagMs), windowMs: Math.max(0, input.loop.windowMs) } } : {}),
       ...(input.routing !== undefined ? { routing: input.routing } : {}),
       ...(input.mentionSource !== undefined ? { mentionSource: input.mentionSource } : {}),
+      ...(input.writeMode !== undefined ? { writeMode: input.writeMode } : {}),
       reasons,
     },
   }

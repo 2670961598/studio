@@ -42,6 +42,7 @@ import { errText, isClassified } from '../company-commit/errors.ts'
 import { applyOrgChangeOrder } from '../company-commit/index.ts'
 import type { CommitEvidence, CommitFenceGuard, SoleWriterAudit } from '../company-commit/types.ts'
 import { createGitCommitFence } from '../fencing/git-fence.ts'
+import type { WriteModeController } from '../fencing/write-mode.ts'
 
 // ───────────────────────── 证据形状 ─────────────────────────
 
@@ -118,6 +119,8 @@ export interface CompanyWriteDeps {
   audit?: (companyDir: string) => Promise<SoleWriterAudit>
   /** 跨进程写者围栏（缺省从 `writerFenceOf(deps.ledger)` 自动派生；无围栏台账则不启用） */
   fence?: CommitFenceGuard
+  /** 运行时写态控制器（ARCH-02 I6：宿主不可达/只读态禁写公司 git） */
+  writeMode?: WriteModeController
   log?: (line: string) => void
 }
 
@@ -129,8 +132,10 @@ export interface CompanyWriteDeps {
  */
 export function createCompanyWriteFace(deps: CompanyWriteDeps): CompanyWriteFace {
   const autoFence = writerFenceOf(deps.ledger)
-  const fence: CommitFenceGuard | undefined =
+  const baseFence: CommitFenceGuard | undefined =
     deps.fence ?? (autoFence === undefined ? undefined : createGitCommitFence(autoFence))
+  const fence: CommitFenceGuard | undefined =
+    deps.writeMode !== undefined ? deps.writeMode.asGitCommitFence(baseFence) : baseFence
   const commit =
     deps.commit ??
     ((dir: string, order: unknown): Promise<CommitEvidence> =>

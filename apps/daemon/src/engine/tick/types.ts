@@ -41,6 +41,7 @@ import {
   type TierId,
 } from '@studio-next/core'
 import type { MergeGateCommandPort, MergeGitPort } from '../merge/merge-gate.ts'
+import type { MergePushAcceptanceConfig } from '../merge/push-gate.ts'
 import type { ReadTier } from '../read-tiers.ts'
 
 // ————————————————————————— 配置 —————————————————————————
@@ -324,6 +325,8 @@ export interface MergeRunDeps {
   git: MergeGitPort
   /** 门禁命令端口（repo 内执行；超时=code≠0+note 如实） */
   gate: MergeGateCommandPort
+  /** ARCH-02 R7：push 前人工验收位配置（显式跳过白名单默认空=拒绝） */
+  pushAcceptance?: MergePushAcceptanceConfig
 }
 
 /** 在途合并跑上下文（Inflight.mergeRun 在场=合并跑收割位别接线生效） */

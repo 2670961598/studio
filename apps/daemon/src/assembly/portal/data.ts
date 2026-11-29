@@ -19,6 +19,7 @@ import path from 'node:path'
 import type { CompanySnapshot, EventRecord, IssueRecord, TicketId } from '@studio-next/contract'
 import { getIssue, listIssues, parseIssueEvents, type IssueEvent } from '@studio-next/localplatform'
 import type { Ledger } from '@studio-next/store'
+import { readPersistedWriteMode, type WriteMode } from '../../engine/fencing/write-mode.ts'
 import { createSessionArchive, type DecompressFn, type SessionArchive } from './sessions.ts'
 import { queryTickets, type TicketQuery, type TicketSortDir, type TicketSortKey } from './tickets-view.ts'
 
@@ -379,6 +380,7 @@ export function createPortalData(opts: PortalDataOptions) {
     reports,
     reportView,
     sessions: () => sessions,
+    writeMode: (): WriteMode => readPersistedWriteMode(opts.ledger),
   }
 }
 

@@ -125,6 +125,11 @@ export interface PlatformWriteFence {
   onReceiptUnknown?(info: PlatformReceiptUnknown): void
 }
 
+/** 写态守卫结构口（ARCH-02 I6；engine/tools 零反向依赖 engine/fencing） */
+export interface WriteModeGate {
+  assertWritable(op: string): void
+}
+
 /** 包装器选项（daemon 侧控制面身份——署名注入的权威来源） */
 export interface GatedPlatformOptions {
   /** 署名上下文四身份位（公司/部门/岗位/级别；构造期校验，非法抛 CONFIG_INVALID） */
@@ -146,6 +151,8 @@ export interface GatedPlatformOptions {
   ticket?: TicketId
   /** 跨进程写者围栏（ARCH-01 / P0-07；缺省不启用＝存量单测零变更；serve 生产装配恒注入） */
   fence?: PlatformWriteFence
+  /** 运行时写态闸（ARCH-02 I6：宿主不可达/只读态一律先拒写，底层 platform 零调用） */
+  writeMode?: WriteModeGate
 }
 
 /** 运行期拒绝（两级分类的运行级通道：Error 本体 + ClassifiedError 形状，对齐 configInvalid 手法） */
@@ -231,6 +238,10 @@ export function createGatedPlatform(platform: FlowPlatform, gateway: Gateway, op
         )
       }
       entryAction = action
+    }
+    // -2) 运行时写态只读闸（ARCH-02 I6：宿主不可达/对账期先于一切写动作 fail-closed 拒写）
+    if (opts.writeMode !== undefined) {
+      opts.writeMode.assertWritable(`platform:${op}`)
     }
     // -1) 跨进程写者围栏校验（先于授权/铸造 token：旧代次/过期立即拒，底层平台零调用）
     let fenceGrant: PlatformFenceGrant | undefined

@@ -39,6 +39,7 @@ import type {
   ReadContext,
 } from '@studio-next/contract'
 import { makeUlid } from '../../engine/tools/id.ts'
+import type { WriteModeController } from '../../engine/fencing/write-mode.ts'
 
 /** 装配面署名（Err 必答责任位置；v2/11 §0.4-6） */
 const RESPONSIBLE_POSITION = '宰衡/装配（assembly 意图入口）'
@@ -295,6 +296,8 @@ export interface IntentGateArgs {
   readonly enqueue: (intent: InvokeIntent) => void
   /** 装配/入队日志出口（缺省 no-op；不记 body/凭据值） */
   readonly log?: (line: string) => void
+  /** ARCH-02 I6：可选写态总闸（只读态下拒绝一切外部意图入队，映射 503 unavailable） */
+  readonly writeMode?: Pick<WriteModeController, 'current' | 'assertWritable'>
 }
 
 /** 生产 PORT-GATE 面（比 GatePort 多两个只读观测槽；不放宽端口方法集） */
@@ -330,12 +333,39 @@ export function createIntentGate(args: IntentGateArgs): IntentGate {
   if (log !== undefined && typeof log !== 'function') {
     configInvalid('assembly/intent:log-shape', 'PORT-GATE log 须为 (line: string) => void（缺省不注入=no-op）')
   }
+  const writeMode = args.writeMode
+  if (
+    writeMode !== undefined &&
+    (!isRecord(writeMode) || typeof writeMode.current !== 'function' || typeof writeMode.assertWritable !== 'function')
+  ) {
+    configInvalid('assembly/intent:write-mode-shape', 'PORT-GATE writeMode 须实现 current()/assertWritable()')
+  }
   const mountedCompany: CompanyRef = Object.freeze({ companyId: company.companyId, slug: company.slug })
   const clock = args.clock
   const enqueue = args.enqueue
   const receipts = new Map<string, ReceiptEntry>()
 
   function receiveIntent(intent: ExternalIntent, ctx: CallContext): PortResult<IntentReceipt> {
+    // ARCH-02 I6：写态总闸——只读态拒绝全部外部意图写入（requests/hooks/subscriptions 统一映射 503 unavailable）
+    if (writeMode !== undefined) {
+      const wm = writeMode.current()
+      if (wm.mode === 'read-only') {
+        try {
+          writeMode.assertWritable('api:intent-enqueue')
+        } catch {
+          // assertWritable 仅用于记录只读阻断审计轨；下方以标准 PortFailure(unavailable→503) 返回
+        }
+        return {
+          kind: 'err',
+          error: failure({
+            category: 'unavailable',
+            subcause: `write-mode-read-only:${wm.reason}`,
+            detail: `生产面处于只读态（${wm.reason}）：${wm.detail}——外部意图入队已阻断（I6）`,
+            retryable: true,
+          }),
+        }
+      }
+    }
     const checked = checkIntent(intent, ctx, mountedCompany)
     if (!('intent' in checked)) return { kind: 'err', error: checked }
     const key = identityOf(checked.intent)

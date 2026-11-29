@@ -29,6 +29,7 @@ export async function simulatedMergeTransition(
   note: string,
   detail: string,
 ): Promise<MergeActionOutcome> {
+  host.writeMode?.assertWritable('merge:simulated-transition')
   const transitioned = await host.platform.issues.transition(action.ticket, action.toState)
   host.syncMirror(transitioned)
   host.makeEvent('MERGE', transitioned, index.attemptOf(action.ticket), tickEvents, { note })

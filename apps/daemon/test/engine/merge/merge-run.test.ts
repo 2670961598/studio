@@ -32,6 +32,7 @@ import { runMergeAction, closeOutMergeHarvest, failMergeHarvest, type MergeRunHo
 import { createMergeLeaseRegistry } from '../../../src/engine/merge/merge-lease.ts'
 import { runMergeGate, type MergeGitPort } from '../../../src/engine/merge/merge-gate.ts'
 import { mergeDirectiveBlock, MERGE_BRIEF_FILENAME, MERGE_RECEIPT_FILENAME } from '../../../src/engine/merge/merge-brief.ts'
+import { recordAcceptance } from '../../../src/engine/acceptance/index.ts'
 import type { TickPhaseDispatchBudget } from '../../../src/engine/tick-report/types.ts'
 import type { DirectiveVerb } from '../../../src/engine/directive/index.ts'
 
@@ -372,8 +373,19 @@ describe('S1e 派发-租约-收口全链（host 级）', () => {
     expect(rb.result.detail).toContain('merge-lease-busy')
     expect(rb.result.ok).toBe(true) // 顺延不失败（判负线反面）
     expect(u.events.filter((e) => e.event === 'DISPATCH').length).toBe(1)
-    // —— 收口全绿：GATE_PASS→push→MERGE→已交付 ——
+    // —— 收口全绿（R7：push 前已落独立人工验收 pass）：GATE_PASS→push→MERGE→已交付 ——
     if (entry === undefined) throw new Error('inflight 缺位')
+    recordAcceptance({
+      ledger: u.ledger,
+      company: 'demo',
+      ticket: a.id,
+      status: 'pass',
+      by: 'QA-1',
+      evidence: 'merge-unit-pass-a',
+      signoff: 'lead-verifier',
+      at: 999,
+      makeId: () => ulid(980),
+    })
     entry.foldCompleted = true
     entry.foldNonEmpty = true
     const adapter = u.host.registry.resolve('fake-mg')
@@ -401,6 +413,17 @@ describe('S1e 派发-租约-收口全链（host 级）', () => {
     expect(u.events.filter((e) => e.event === 'DISPATCH').length).toBe(2)
     const entryB = u.host.inflight.get(b.id) // B 也收口（租约释放——模块级租约簿不污染后续用例）
     if (entryB !== undefined) {
+      recordAcceptance({
+        ledger: u.ledger,
+        company: 'demo',
+        ticket: b.id,
+        status: 'pass',
+        by: 'QA-1',
+        evidence: 'merge-unit-pass-b',
+        signoff: 'lead-verifier',
+        at: 999,
+        makeId: () => ulid(981),
+      })
       entryB.foldCompleted = true
       entryB.foldNonEmpty = true
       await closeOutMergeHarvest(u.host, adapter, entryB, [], [])

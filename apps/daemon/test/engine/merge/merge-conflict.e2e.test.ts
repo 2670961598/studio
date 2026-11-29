@@ -35,6 +35,8 @@ import { createDefaultAssembler } from '../../../src/engine/prompt-assembly.ts'
 import { flowsFromWorkflows } from '../../../src/engine/typeflows.ts'
 import type { MergeGitPort } from '../../../src/engine/merge/merge-gate.ts'
 import type { MergeRunDeps } from '../../../src/engine/merge/merge-run.ts'
+import { recordAcceptance } from '../../../src/engine/acceptance/index.ts'
+import { makeUlid } from '../../../src/engine/tools/id.ts'
 import { MERGE_RECEIPT_FILENAME } from '../../../src/engine/merge/merge-brief.ts'
 
 const T0 = Date.parse('2026-10-24T00:00:00.000Z')
@@ -253,8 +255,19 @@ describe('S5 双单冲突（第二单合并跑不齐→MERGE_CONFLICT 兜底→�
   it('首单真单刀收口→门禁翻红＝第二单四要件不齐→冲突四件套+不自动重试；宰相（R6 白名单腿）批示后收口 note 如实', async () => {
     const stack = buildStack('p3-conflict')
     try {
-      // —— 首单 A：真单刀全链（同泳道串行——A 不回收 B 不得入道；同拍争租约的序问题不在本面） ——
+      // —— 首单 A：真单刀全链（同泳道串行——A 不回收 B 不得入道；R7 须有独立人工验收 pass） ——
       const a = await seedToAcceptance(stack)
+      recordAcceptance({
+        ledger: stack.ledger,
+        company: snapshot.slug,
+        ticket: a,
+        status: 'pass',
+        by: 'QA-1',
+        evidence: 'p3-conflict-a-pass',
+        signoff: 'lead-verifier',
+        at: stack.clock.now(),
+        makeId: (ts) => makeUlid(ts),
+      })
       await comment(stack, a, 'pln-9', '批示:批准')
       stack.clock.advance(1000)
       const r1 = await stack.engine.tick()

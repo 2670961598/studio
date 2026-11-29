@@ -139,7 +139,11 @@ describe('§十.1 指令台页面（GET /console）', () => {
 
 describe('§十.1 POST /api/console/send（发送编排契约）', () => {
   const post = async (a: Hono, body: unknown): Promise<Response> =>
-    a.request('/api/console/send', { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body), headers: { 'Content-Type': 'application/json' } })
+    a.request('/api/console/send', {
+      method: 'POST',
+      body: typeof body === 'string' ? body : JSON.stringify(body),
+      headers: { Origin: 'http://localhost', 'Content-Type': 'application/json' },
+    })
 
   it('chatd 未配：503 chat-disabled（门户不直写，不伪装成功）', async () => {
     const res = await post(app, { person: 'ENG-1', roomId: 'room-1', templateId: 'custom', text: 'hi' })

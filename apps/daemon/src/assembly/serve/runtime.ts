@@ -81,12 +81,10 @@ import { wireServeHarvestRecords } from '../harvest/records-wire.ts'
 import { createCompanyWriteFace, type CompanyWriteFace } from '../../engine/company-write/runtime.ts'
 import { createModelsHotSwap, type ModelsHotSwap } from './models-hot-swap.ts'
 import { createCompanyApplySegment } from './company-apply.ts'
-
+import { createServeWriteMode, createServeWriteModeReconciler } from './write-mode/face.ts'
 import type { ServeRecordsOptions, ServeRuntime } from './runtime-types.ts'
 import type { ObjectRecordPositions } from '../../engine/records/object-wire.ts'
-
 export type { ServeRuntime }
-
 
 /** matrix 源 manifest（工厂注入面——daemon 不强依赖 @studio-next/matrix，22-§二） */
 const MATRIX_MANIFEST: SourceManifest = {
@@ -307,10 +305,12 @@ export function buildServeRuntime(
     : undefined
   // cost 警戒出口（181 EngineDeps.notify 注入件）：面注入=IM 即时广播叠加（129 批示项④）
   const costNotifyOutlet = wiredNotify?.costNoticeOutlet ?? createCostNotifyOutlet(log)
-  // 平台写出站闸（exits.ts platform-write）：gated 代理外再包出站扫描（写文本过闸后才出站）
+  // 平台写出站闸（exits.ts platform-write）＋ARCH-02 I6 写态控制器（宿主不可达只读禁写）
+  const writeMode = createServeWriteMode({ ledger, company: config.company, dept: identity.ctx.dept, actor: identity.author, clock, makeId: makeUlid, log })
   const enginePlatform = outbound.wrapPlatform(
     wireGatedPlatform(rawPlatform, config, identity, clock, log, {
       authority: derivation.authority,
+      writeMode,
       ...authorityEvidenceGateOptions({ root: rootDelegation?.options, ledger, company: config.company, actor: identity.author, dept: identity.ctx.dept, level: identity.ctx.level, config }),
     }),
   )
@@ -322,7 +322,9 @@ export function buildServeRuntime(
   const engine = createEngine({
     ...(modelSources !== undefined ? { modelRouting: { sources: modelSources, rootDir: path.resolve(config.rootDir) } } : {}),
     platform: enginePlatform,
-    signature: identity.signature, // 署名三值注入（SEC-FC-06/SEC-SIG-01；studio-dev-529）：system＋onBehalfOf=决定人——engine 写路径 actor 取决定人，构造期校验先行
+    writeMode,
+    reconcileWriteMode: createServeWriteModeReconciler({ ledger, platform: rawPlatform, ...(typeFlows !== undefined ? { flows: typeFlows } : {}) }),
+    signature: identity.signature, // 署名三值注入（SEC-FC-06/SEC-SIG-01；studio-dev-529）
     ...(workerKeys !== undefined ? { workerKeys } : {}),
     kimiToken, // Kimi via DSH（kimi-on-dsh §4；恒注入——未路由 kimi-coding 源=零行为）
     ...(wiredConversation !== undefined ? { conversation: wiredConversation.tick } : {}),
@@ -538,10 +540,7 @@ export function buildServeRuntime(
       companyDir: companyDirAbs,
       company: config.company,
       dept: engineConfig.deptFallback,
-      ledger,
-      clock,
-      makeId: makeUlid,
-      log,
+      ledger, clock, makeId: makeUlid, log, writeMode,
       apply: async (): Promise<void> => {
         const mounted = loadCompanyDirectory(await readDirectoryFiles(companyDirAbs))
         if (!mounted.ok) {
@@ -564,7 +563,7 @@ export function buildServeRuntime(
   //    PORT-TRUST 生产装配（studio-dev-544/rework-624）：声明经组合根注入；未注入＝目录
   //    空置（伙伴档/供给 fail-closed），注入非法/缺证＝构造期 CONFIG_INVALID 拒启。
   const secretTrust = wireSecretTrust({ ...(opts?.secretDeclarations !== undefined ? { declarations: opts.secretDeclarations } : {}), clock, log })
-  const api = wireServeApi({ company: { companyId: config.company, slug: config.company }, readSnapshot: () => companyState.snapshot, port: config.apiPort ?? 0, clock, log, enqueueIntent: (intent) => engine.ingest([intent]), guardResponse: outbound.guardApiResponse, ...(secretTrust !== undefined ? { trust: secretTrust } : {}) })
+  const api = wireServeApi({ company: { companyId: config.company, slug: config.company }, readSnapshot: () => companyState.snapshot, port: config.apiPort ?? 0, clock, log, writeMode, enqueueIntent: (intent) => engine.ingest([intent]), guardResponse: outbound.guardApiResponse, ...(secretTrust !== undefined ? { trust: secretTrust } : {}) })
 
   return {
     engine,
@@ -573,6 +572,7 @@ export function buildServeRuntime(
     api,
     dispatchSeatbelt: config.seatbelt,
     derivation,
+    writeMode,
     ...(rootDelegation !== undefined ? { rootDelegation: rootDelegation.trace } : {}),
     ...opsFace,
     evolveSelfCheck,

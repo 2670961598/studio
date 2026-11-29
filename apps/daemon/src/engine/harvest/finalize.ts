@@ -158,6 +158,8 @@ export async function finalizeHarvest(
     return failHarvest(rt, entry, tickEvents, 'CONFIG_INVALID：等级未登记状态流（收割去向不可定）', requirements, errors)
   }
   if (passed) {
+    // ARCH-02 I6：宿主不可达/对账只读态禁落 GATE_PASS 与平台推进（fail-closed：保留在途，零副作用）
+    rt.writeMode?.assertWritable('harvest:finalize-pass')
     const anchors = flowAnchors(flow)
     const transitioned = await platform.issues.transition(ticket, anchors.evidenceReady)
     // 记录族生产写面·相位 4 收割（docs/17-§2）：证据就绪迁移→REC-WORK-06（前置不齐即拒）

@@ -53,6 +53,8 @@ export interface ChatAppOptions {
    * 的渲染器以统一导航与主题——业务脚本/类名/路由仍单源在本包，不改聊天业务逻辑。
    */
   readonly pageRenderer?: (opts: ChatPageOptions) => string
+  /** ARCH-02 I6：可选写态读取器（只读态下 /api/chat/send 与 /api/chat/read 503） */
+  readonly writeMode?: () => { readonly mode: 'read-write' } | { readonly mode: 'read-only'; readonly reason: string; readonly detail: string }
 }
 
 const WB_CODES = new Set<string>(WB_ERROR_CODES)
@@ -239,7 +241,21 @@ export function createChatApp(opts: ChatAppOptions): Hono {
     }
   })
 
+  const checkChatWrite = (c: Context): Response | null => {
+    const wm = opts.writeMode?.()
+    if (wm !== undefined && wm.mode === 'read-only') {
+      return c.json({ ok: false, error: { code: 'read-only', reason: wm.reason, message: `生产面处于只读态（${wm.reason}）：${wm.detail}` } }, 503)
+    }
+    const sfs = c.req.header('sec-fetch-site')?.trim().toLowerCase()
+    if (sfs !== undefined && sfs !== '' && sfs !== 'same-origin' && sfs !== 'none') {
+      return c.json({ ok: false, error: { code: 'csrf-sec-fetch-rejected', message: `拒绝跨源 Sec-Fetch-Site 写请求（${sfs}）` } }, 403)
+    }
+    return null
+  }
+
   app.post('/api/chat/send', async (c) => {
+    const blocked = checkChatWrite(c)
+    if (blocked !== null) return blocked
     const transport = opts.transport
     if (transport === null) return failResponse(c, DISABLED())
     const body = await readJsonBody(c)
@@ -262,6 +278,8 @@ export function createChatApp(opts: ChatAppOptions): Hono {
   })
 
   app.post('/api/chat/read', async (c) => {
+    const blocked = checkChatWrite(c)
+    if (blocked !== null) return blocked
     const transport = opts.transport
     if (transport === null) return failResponse(c, DISABLED())
     const body = await readJsonBody(c)

@@ -50,7 +50,8 @@ export async function runPhases(
     // —— 相位 3 派发：submit_approval（派发前置呈批）→ dispatch ——
     // draining 闸（studio-dev-504 S2；docs/17-§2）：只关本相位——审批不新起、派发不执行，
     // 相位 1/2/4/5/6/7 照跑（自然收割/合并/回收/落账不被停机打断）。
-    const dispatchGate: 'open' | 'draining' = drainCtl.active ? 'draining' : 'open'
+    const readOnly = rt.writeMode?.isReadOnly() === true
+    const dispatchGate: 'open' | 'draining' = drainCtl.active || readOnly ? 'draining' : 'open'
     const approvals = dispatchGate === 'draining' ? 0 : await runApprovalTransitions(workPhaseHost, approvalQ)
     let dispatched = 0
     let drainSkipped = 0

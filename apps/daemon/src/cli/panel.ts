@@ -11,13 +11,22 @@ import {
 } from '@studio-next/panel'
 import { DaemonPanelConversationStore } from '../assembly/panel/conversation-store.ts'
 import { ConversationStore as DaemonConversationStore } from '../engine/conversation/store.ts'
-import { PORTAL_DEFAULT_CHAT_ACTOR, PORTAL_DEFAULT_PORT, servePortal } from '../assembly/portal/server.ts'
+import { assertPortalBindPolicy, PORTAL_DEFAULT_CHAT_ACTOR, PORTAL_DEFAULT_PORT, servePortal } from '../assembly/portal/server.ts'
+import { parseAllowedOrigins } from '../assembly/portal/security.ts'
 import { CONCISE, SECTION } from './usage.ts'
 import { helpOk, usageFail, wantsHelp } from './help.ts'
 import { errText, parseArgv } from './argv.ts'
 
 /** 仅 --portal 公司门户态有效的旗标（监控面给出即用法错——防静默忽略） */
-const PORTAL_ONLY_FLAGS: readonly string[] = ['platform-root', 'portal-port', 'chatd-socket', 'chatd-token-file', 'chat-actor']
+const PORTAL_ONLY_FLAGS: readonly string[] = [
+  'platform-root',
+  'portal-port',
+  'chatd-socket',
+  'chatd-token-file',
+  'chat-actor',
+  'host',
+  'allowed-origins',
+]
 
 /** --chat-actor 合法形：非空白、无内嵌空白、≤64 字符（chatd 按房间成员校验工号） */
 const CHAT_ACTOR_RE = /^\S{1,64}$/
@@ -40,7 +49,7 @@ export async function cmdPanel(argv: string[], runtime: PanelRuntime = {}): Prom
     argv,
     new Set(['db', 'port', 'company-dir', ...PORTAL_ONLY_FLAGS]),
     undefined,
-    new Set(['portal']),
+    new Set(['portal', 'allow-lan']),
   )
   if ('error' in parsed) {
     return usageFail('panel', parsed.error, CONCISE.panel)
@@ -49,7 +58,10 @@ export async function cmdPanel(argv: string[], runtime: PanelRuntime = {}): Prom
     return usageFail('panel', `多余的位置参数：${parsed.positionals.join(' ')}`, CONCISE.panel)
   }
   if (parsed.booleans.has('portal')) {
-    return cmdCompanyPortal(parsed.flags, runtime)
+    return cmdCompanyPortal(parsed.flags, parsed.booleans, runtime)
+  }
+  if (parsed.booleans.has('allow-lan')) {
+    return usageFail('panel', '--allow-lan 仅在 --portal 公司门户态有效（监控面无此旗标）', CONCISE.panel)
   }
   const portalOnly = PORTAL_ONLY_FLAGS.find((f) => parsed.flags[f] !== undefined)
   if (portalOnly !== undefined) {
@@ -146,7 +158,7 @@ function buildPortalChat(flags: Record<string, string>): { options: ChatAppOptio
  * （概览/单子/聊天/组织/报表）+ 只读 JSON API；监控面 :8791 不并入。缺件降级矩阵：
  * 平台根缺→单子面空列表；chatd 缺→聊天面降级卡；库/公司目录缺→拒启（只读不代建）。
  */
-async function cmdCompanyPortal(flags: Record<string, string>, runtime: PanelRuntime): Promise<number> {
+async function cmdCompanyPortal(flags: Record<string, string>, booleans: ReadonlySet<string>, runtime: PanelRuntime): Promise<number> {
   const companyDirFlag = flags['company-dir']
   if (companyDirFlag === undefined) {
     return usageFail('panel', '--portal 需要 --company-dir <公司目录>（组织/报表/mission 读此目录）', CONCISE.panel)
@@ -185,6 +197,13 @@ async function cmdCompanyPortal(flags: Record<string, string>, runtime: PanelRun
   if (chat.socketPath !== null && !existsSync(chat.socketPath)) {
     console.error(`[portal] chatd socket 不存在：${chat.socketPath}（不拒启；聊天面实时降级 503，chatd 起后自愈）`)
   }
+  const allowLan = booleans.has('allow-lan')
+  const bind = assertPortalBindPolicy({ hostname: flags.host, allowLan })
+  if (!bind.ok) {
+    console.error(`portal 启动失败：${bind.code}：${bind.message}`)
+    return 1
+  }
+  const extraOrigins = parseAllowedOrigins(flags['allowed-origins'])
   let handle
   try {
     handle = await servePortal({
@@ -193,7 +212,9 @@ async function cmdCompanyPortal(flags: Record<string, string>, runtime: PanelRun
       platformRoot: platformOk ? platformRoot : null,
       chat: chat.options,
       port,
-      hostname: '127.0.0.1',
+      hostname: bind.hostname,
+      allowLan,
+      ...(extraOrigins.length > 0 ? { allowedOrigins: extraOrigins } : {}),
     })
   } catch (err) {
     // 公司目录校验不过 / 端口占用等：CONFIG_INVALID 形状，如实分类上报

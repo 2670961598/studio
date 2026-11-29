@@ -41,6 +41,8 @@ import { flowsFromWorkflows } from '../../../src/engine/typeflows.ts'
 import type { MergeGitPort } from '../../../src/engine/merge/merge-gate.ts'
 import type { MergeRunDeps } from '../../../src/engine/merge/merge-run.ts'
 import { MERGE_BRIEF_FILENAME, MERGE_RECEIPT_FILENAME } from '../../../src/engine/merge/merge-brief.ts'
+import { recordAcceptance } from '../../../src/engine/acceptance/index.ts'
+import { makeUlid } from '../../../src/engine/tools/id.ts'
 
 const GIT_ENV: Record<string, string> = {
   GIT_AUTHOR_NAME: 'studio-next-e2e',
@@ -295,7 +297,18 @@ describe('S4 真单刀全链（批准→派发合并跑→收割四要件→MERG
       expect(brief).toContain('目标分支：dev')
       expect(brief).toContain('不得强推、不得重写历史')
       expect(brief).toContain('门禁命令 `bun run test`')
-      // 次拍收割：四要件→GATE_PASS→代推→MERGE→已交付
+      // 次拍收割（R7：push 前已落独立人工验收 pass）：四要件→GATE_PASS→代推→MERGE→已交付
+      recordAcceptance({
+        ledger: stack.ledger,
+        company: snapshot.slug,
+        ticket,
+        status: 'pass',
+        by: 'QA-1',
+        evidence: 'e2e-s4-pass',
+        signoff: 'lead-verifier',
+        at: stack.clock.now(),
+        makeId: (ts) => makeUlid(ts),
+      })
       stack.clock.advance(1000)
       const r2 = await stack.engine.tick()
       expect(r2.errors).toEqual([])
@@ -321,21 +334,30 @@ describe('S4 真单刀全链（批准→派发合并跑→收割四要件→MERG
     }
   })
 
-  it('push 失败不阻迁移（P4 缝——note 如实入 MERGE）', async () => {
+  it('push 失败不得宣告已交付（R7 裁决：零 MERGE、状态留待验收、ESCALATE 留痕）', async () => {
     const stack = buildStack('s4-pushfail')
     try {
       const ticket = await seedToAcceptance(stack)
       stack.git.pushOk = false
+      recordAcceptance({
+        ledger: stack.ledger,
+        company: snapshot.slug,
+        ticket,
+        status: 'pass',
+        by: 'QA-1',
+        evidence: 'e2e-s4-pushfail',
+        signoff: 'lead-verifier',
+        at: stack.clock.now(),
+        makeId: (ts) => makeUlid(ts),
+      })
       await comment(stack, ticket, 'pln-9', '批示:批准')
       stack.clock.advance(1000)
       await stack.engine.tick() // 派发合并跑
       stack.clock.advance(1000)
       const r2 = await stack.engine.tick()
-      expect(r2.errors).toEqual([])
-      const mergeNote = notes(r2, 'MERGE')[0] ?? ''
-      expect(mergeNote).toContain('push=fail')
-      expect(mergeNote).toContain('P4 重试面')
-      expect((await stack.platform.issues.get(ticket)).state).toBe('已交付') // 迁移照走
+      expect(notes(r2, 'MERGE')).toHaveLength(0)
+      expect(notes(r2, 'ESCALATE').some((n) => n.includes('MERGE_PUSH_FAILED'))).toBe(true)
+      expect((await stack.platform.issues.get(ticket)).state).toBe('待验收') // push 失败不得宣告已交付
     } finally {
       stack.ledger.close()
     }
@@ -445,6 +467,19 @@ describe('S7 合并租约（单栈双单同拍批准——一进一顺延；合�
       const a = await seedToAcceptance(stack, { assignee: 'ENG-1', lane: 'core' })
       const b = await seedToAcceptance(stack, { assignee: 'ENG-2', lane: 'aux' }) // 异人异道：人闸/泳道互不涉——只争合并租约
       expect(a).not.toBe(b)
+      for (const tid of [a, b]) {
+        recordAcceptance({
+          ledger: stack.ledger,
+          company: snapshot.slug,
+          ticket: tid,
+          status: 'pass',
+          by: 'QA-1',
+          evidence: `e2e-s7-${tid}`,
+          signoff: 'lead-verifier',
+          at: stack.clock.now(),
+          makeId: (ts) => makeUlid(ts),
+        })
+      }
       await comment(stack, a, 'pln-9', '批示:批准')
       await comment(stack, b, 'pln-9', '批示:批准')
       stack.clock.advance(1000)

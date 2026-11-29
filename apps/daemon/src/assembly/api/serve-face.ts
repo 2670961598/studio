@@ -53,6 +53,7 @@ import type {
 } from '@studio-next/contract'
 import type { ApiReadSources } from '@studio-next/api'
 import { makeUlid } from '../../engine/tools/id.ts'
+import type { WriteModeController } from '../../engine/fencing/write-mode.ts'
 import { assembleApi, type ApiAssembly } from './index.ts'
 import { buildApiReaders, API_READ_FACE_GAPS, API_READ_FACE_GAP_REASONS, API_READ_FACE_SERVED } from './readers.ts'
 import { buildApiIntakeAuth } from './auth.ts'
@@ -192,6 +193,8 @@ export interface ServeApiArgs {
   readonly host?: string
   /** 启动只读探活选项（超时缺省 5s；fetch 可注入——测试面不触网；缺省＝生产全局 fetch） */
   readonly probe?: ApiProbeOptions
+  /** ARCH-02 I6：写态总闸（只读态下拒绝一切外部意图入队，返回 503 unavailable） */
+  readonly writeMode?: Pick<WriteModeController, 'current' | 'assertWritable'>
 }
 
 /** serve 侧 API 装配面（`ServeRuntime.api`）：装配一次、监听一次、停机一处收口 */
@@ -232,7 +235,13 @@ export function wireServeApi(args: ServeApiArgs): ServeApiWiring {
   const gate =
     args.gate ??
     (args.enqueueIntent !== undefined
-      ? createIntentGate({ company: args.company, clock: args.clock, enqueue: args.enqueueIntent, log: args.log })
+      ? createIntentGate({
+          company: args.company,
+          clock: args.clock,
+          enqueue: args.enqueueIntent,
+          log: args.log,
+          ...(args.writeMode !== undefined ? { writeMode: args.writeMode } : {}),
+        })
       : buildFailClosedGate())
   if (args.gate === undefined && args.enqueueIntent !== undefined) {
     args.log(

@@ -45,6 +45,7 @@ import type { RoutingHealthSource } from '../routing/source-executor.ts'
 import type { EngineConfig, MergeRunDeps } from '../tick/types.ts'
 import type { TickReport } from '../tick-report/types.ts'
 import type { CompanyWriteFace } from '../company-write/runtime.ts'
+import type { WriteModeController } from '../fencing/write-mode.ts'
 
 // ————————————————————————— 依赖注入 —————————————————————————
 
@@ -164,6 +165,10 @@ export interface EngineDeps extends HarvestRecordingDeps {
   derivationRegistry?: DispatchDerivationRegistry // GAP-V2-04 S6 派发时登记（省略=不登记；注入=spawn 前 register，失败即派发失败）
   capabilitySupply?: import('../capability/index.ts').CapabilitySupplyFace // CAP 记录＋五出口决策（studio-dev-540；缺省＝面关零行为）
   dispatchSelection?: DispatchSelectionDeps // studio-dev-620 执行器选择链（serve 恒注入；缺省=面关——仅测试直连引擎的兼容缝；NEG-RUN-05／GAP-V2-04 代偿）
+  /** ARCH-02 I6：运行时写态控制器（宿主不可达切 read-only，阻断平台写/git push/已发生事件；缺省=面关兼容旧单测） */
+  writeMode?: WriteModeController
+  /** ARCH-02 I6：宿主恢复后进入 takeover_reconcile 的对账回调（缺省=verifyEventsChain + platform.fields.schema） */
+  reconcileWriteMode?: () => Promise<{ ok: boolean; detail: string }>
 }
 
 /** 引擎句柄：serve 循环每拍调 tick()；停机走 dispose()（在途 drain=优雅杀） */

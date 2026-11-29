@@ -178,7 +178,7 @@ export async function runServe(
     declarationPresent: config.recordRootGrantAbsence !== undefined,
   })
   if (injection.skippedReason !== undefined) console.log(`[records][anchor-grant] ${injection.skippedReason}`)
-  const { engine, sources, stop, hotReload, modelsHotSwap, notifyRelay, conversationRelay, api, ops, restartProbe } = buildServeRuntime(config, ledger, snapshot, {
+  const { engine, sources, stop, hotReload, modelsHotSwap, notifyRelay, conversationRelay, api, ops, restartProbe, writeMode } = buildServeRuntime(config, ledger, snapshot, {
     ...(opts?.matrixSource !== undefined ? { matrixSource: opts.matrixSource } : {}),
     ...(opts?.chatdSource !== undefined ? { chatdSource: opts.chatdSource } : {}),
     ...(opts?.matrixRoomFace !== undefined ? { matrixRoomFace: opts.matrixRoomFace } : {}),
@@ -325,7 +325,7 @@ export async function runServe(
   //    org-config 等其它脏路径不纳入；失败回滚索引、下拍再试；状态切换才打日志防刷屏）。
   const reportsCommit = createReportsCommitFace({
     ...(config.companyDir !== undefined ? { companyDir: config.companyDir } : {}),
-    fence: createGitCommitFence(ledger.writerFence),
+    fence: createGitCommitFence(ledger.writerFence, { writeMode }),
     log: (line) => console.log(line),
   })
   let reportsCommitState = 'init'
@@ -370,6 +370,7 @@ export async function runServe(
             loop: { lagMs: loopLagMaxMs, windowMs: Math.max(1, Date.now() - loopLagWindowStart) },
             ...(engine.modelRoutingHealth?.() !== undefined ? { routing: engine.modelRoutingHealth() } : {}),
             mentionSource: config.mentionSource, // M4-1 task-136：加法观测（body 新字段，旧探针忽略）
+            writeMode: writeMode.current(), // ARCH-02 I6：写态只读/可写观测
           }),
       })
     }

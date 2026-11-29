@@ -54,6 +54,7 @@ import type { WorkTransitionHost } from '../work/transition.ts'
 import type { EngineConfig, Inflight } from '../tick/types.ts'
 import type { EngineDeps } from './contract.ts'
 import type { CompanyWriteQueue } from '../company-write/runtime.ts'
+import type { WriteModeController } from '../fencing/write-mode.ts'
 
 /** 事件落账附加列（EventRecord 既有可选列；填列非加列——F1-15 causation_id 同面） */
 export interface EngineEventExtra {
@@ -134,6 +135,10 @@ export interface EngineRuntime {
   readonly onWorkComplete: ((signal: RelayWorkSignal) => void) | undefined
   /** 任职闸门接缝（v2/02 §3.4；create-runtime 单点装配——事实/留痕/兜底/观测） */
   readonly hrGate: EmploymentGateSeam
+  /** ARCH-02 I6：运行时写态控制器（宿主不可达/对账期只读禁写） */
+  readonly writeMode: WriteModeController | undefined
+  /** ARCH-02 I6：takeover_reconcile 对账执行器 */
+  readonly reconcileWriteMode: (() => Promise<{ ok: boolean; detail: string }>) | undefined
   /** 最终写路径署名（SEC-FC-06：system→onBehalfOf；person/control→actorRef） */
   readonly writeActor: string
   readonly makeId: (ts: number) => string

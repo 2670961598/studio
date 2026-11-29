@@ -131,6 +131,8 @@ export interface WorkPhaseHost extends WorkTransitionHost {
   readonly actionResults: TickActionResult[]
   /** 有账面动作的拍不落心跳（mutations 计数） */
   readonly onMutation: () => void
+  /** ARCH-02 I6：只读态写前总闸（宿主不可达/对账期抛 STALL/write-mode-read-only，零副作用） */
+  readonly assertWritable?: (op: string) => void
 }
 
 /** 派发前置呈批动作（core decide 产出；v0 直迁平台、事件名待批示） */
@@ -151,6 +153,7 @@ export async function runApprovalTransitions(
   let approvals = 0
   for (const action of queue) {
     try {
+      host.assertWritable?.('work:submit-approval')
       await applyWorkTransition(host, {
         ticket: action.ticket,
         attempt: host.attemptOf(action.ticket),
@@ -184,6 +187,7 @@ export async function runCollectTransitions(
   let collected = 0
   for (const action of queue) {
     try {
+      host.assertWritable?.('work:collect')
       const fresh = await host.platform.issues.get(action.ticket)
       const flow = host.flowOf(fresh)
       if (flow === undefined) {
@@ -251,6 +255,8 @@ export async function runRecycleTransitions(
   let recycled = 0
   for (const action of queue) {
     try {
+      // ARCH-02 I6：只读态在释放泳道/吊销 wkey/落 CLOSE 前即拦截（零副作用）
+      host.assertWritable?.('work:recycle-close')
       const fresh = await host.platform.issues.get(action.ticket)
       const attemptNo = host.attemptOf(action.ticket)
       // —— 验收口径门（task-39；提案 task-38）：功能类 CLOSE 前需 pass/waived+证据 ——

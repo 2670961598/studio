@@ -21,6 +21,7 @@ import { writerFenceOf, type Ledger } from '@studio-next/store'
 import { createTaigaPlatform, type TaigaAuth, type TaigaEntity } from '@studio-next/taiga'
 import { createFakePlatform } from '../../engine/fakes.ts'
 import { createPlatformWriteFence } from '../../engine/fencing/platform-fence.ts'
+import type { WriteModeController } from '../../engine/fencing/write-mode.ts'
 import { createAuthorityGate, type AuthorityGate } from '../../engine/tools/authority-gate.ts'
 import {
   AUTHORITY_EVIDENCE_EVENT,
@@ -92,6 +93,8 @@ export interface WireGatedPlatformDeps {
   enforceBy?: string
   /** 跨进程写者围栏（ARCH-01 / P0-07）：生产装配由 buildServeRuntime 注入，缺省仅测试对照面 */
   fence?: PlatformWriteFence
+  /** 运行时写态控制器（ARCH-02 I6：宿主不可达/对账期只读禁写） */
+  writeMode?: WriteModeController
 }
 
 export function wireGatedPlatform(
@@ -204,11 +207,14 @@ export function wireGatedPlatform(
         `${config.platform === 'localfile' ? '（含 LocalFile 平台根高水位防线）' : ''}（旧代次写拒、回执未知留痕）`,
     )
   }
+  const finalFence =
+    deps?.writeMode !== undefined ? deps.writeMode.asPlatformWriteFence(resolvedFence) : resolvedFence
   return createGatedPlatform(raw, gateway, {
     ctx,
     author,
     authority,
-    ...(resolvedFence !== undefined ? { fence: resolvedFence } : {}),
+    ...(finalFence !== undefined ? { fence: finalFence } : {}),
+    ...(deps?.writeMode !== undefined ? { writeMode: deps.writeMode } : {}),
   })
 }
 

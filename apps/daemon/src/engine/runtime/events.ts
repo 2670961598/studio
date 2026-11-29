@@ -39,6 +39,10 @@ export function emitEvent(
     ...(extra?.note !== undefined ? { note: extra.note } : {}),
     ...(extra?.causation_id !== undefined ? { causation_id: extra.causation_id } : {}),
   }
+  // ARCH-02 I6：只读态禁落「已发生」类事件（GATE_PASS / MERGE / CLOSE）；审计类 ESCALATE 照常落账
+  if (rt.writeMode !== undefined) {
+    rt.writeMode.assertEventAllowed(name)
+  }
   if (rt.ledger.appendEvent(rec).appended) tickEvents.push(rec)
   return rec
 }

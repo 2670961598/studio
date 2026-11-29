@@ -34,6 +34,19 @@ import { CONSOLE_SEND_BODY_MAX, consoleBody, consoleTemplate, parseConsoleSendBo
 import { parseDirParam, parseSortParam, parseStatesParam, ticketsCsv, ticketsExportJson, ticketsExportName, TICKETS_EXPORT_MAX_ROWS, type TicketSortDir, type TicketSortKey } from './tickets-view.ts'
 import { emptyState, esc, icon } from './html.ts'
 import { portalShell, type ShellOptions } from './layout.ts'
+import {
+  assertPortalBindPolicy,
+  containsApprovalPayload,
+  defaultPortalOrigins,
+  installPortalSecurityGuard,
+  parseAllowedOrigins,
+  PORTAL_ALLOWED_ORIGINS_ENV,
+  PORTAL_ALLOWED_WRITE_ROUTES,
+  type PortalSecurityOptions,
+} from './security.ts'
+import type { WriteMode } from '../../engine/fencing/write-mode.ts'
+
+export { assertPortalBindPolicy, containsApprovalPayload, PORTAL_ALLOWED_ORIGINS_ENV, PORTAL_ALLOWED_WRITE_ROUTES }
 
 /** 缺省端口（§一.1；--portal-port 覆盖；监控 :8791 不动） */
 export const PORTAL_DEFAULT_PORT = 8800
@@ -110,6 +123,10 @@ export interface PortalAppOptions {
   readonly data: PortalData
   readonly chat: ChatAppOptions
   readonly version: string
+  /** ARCH-02 I6：可选写态读取器（缺省从台账 daemon_kv `runtime.write_mode` 实时读取） */
+  readonly writeMode?: () => WriteMode
+  /** ARCH-02 I7：可选安全覆盖项（同源白名单/反代认证头；缺省强制 loopback 同源 + defaultActorId 防伪造） */
+  readonly security?: Partial<PortalSecurityOptions>
 }
 
 function errorBody(status: number, code: string, message: string): string {
@@ -171,6 +188,15 @@ export function createPortalApp(opts: PortalAppOptions): Hono {
   }
 
   const app = new Hono()
+  // ARCH-02 I6/I7：在全部路由前安装门户安全防线（只读态 503 + 零新增写路由 + CSRF/Origin/Sec-Fetch + 防伪造 + 禁审批文案）
+  const authenticatedActor =
+    opts.security?.authenticatedActor ?? opts.chat.defaultActorId ?? PORTAL_DEFAULT_CHAT_ACTOR
+  installPortalSecurityGuard(app, {
+    ...(opts.security?.allowedOrigins !== undefined ? { allowedOrigins: opts.security.allowedOrigins } : {}),
+    writeMode: opts.security?.writeMode ?? opts.writeMode ?? (() => data.writeMode()),
+    authenticatedActor,
+    ...(opts.security?.verifiedActorHeader !== undefined ? { verifiedActorHeader: opts.security.verifiedActorHeader } : {}),
+  })
   app.onError((err, c) => {
     const message = err instanceof Error ? err.message : String(err)
     if (c.req.path.startsWith('/api/')) return c.json(jsonError('portal-internal', message), 500)
@@ -453,6 +479,12 @@ export interface PortalServeOptions {
   readonly chat: ChatAppOptions
   readonly port?: number
   readonly hostname?: string
+  /** ARCH-02 I7：非 loopback 绑定必须显式 allowLan=true（默认拒绝） */
+  readonly allowLan?: boolean
+  /** ARCH-02 I7：额外同源白名单（与绑定地址衍生同源及 STUDIO_PORTAL_ALLOWED_ORIGINS 合并） */
+  readonly allowedOrigins?: readonly string[]
+  /** ARCH-02 I6：写态读取器（缺省读台账 daemon_kv `runtime.write_mode`） */
+  readonly writeMode?: () => WriteMode
 }
 
 /** 版本面：apps/daemon/package.json 单源（cli/main.ts cliVersion 同判例，不引 env 仿冒） */
@@ -472,8 +504,13 @@ export async function mountCompany(companyDir: string): Promise<{ snapshot: Comp
   return { snapshot: mounted.snapshot, mission: extractMission(files['org-config.yaml']) }
 }
 
-/** 真监听壳：装载公司目录＋开台账（库须已存在——CLI 层前置闸）→ app → listenHono */
+/** 真监听壳：绑定策略闸→装载公司目录＋开台账（库须已存在——CLI 层前置闸）→ app → listenHono */
 export async function servePortal(opts: PortalServeOptions): Promise<HonoShellHandle> {
+  const bind = assertPortalBindPolicy({ hostname: opts.hostname, allowLan: opts.allowLan })
+  if (!bind.ok) {
+    throw new Error(`CONFIG_INVALID/${bind.code}：${bind.message}`)
+  }
+  const port = opts.port ?? PORTAL_DEFAULT_PORT
   const mounted = await mountCompany(opts.companyDir)
   const ledger = openLedger(opts.dbPath)
   const data = createPortalData({
@@ -484,9 +521,20 @@ export async function servePortal(opts: PortalServeOptions): Promise<HonoShellHa
     ledger,
     chatStats: createChatStats(opts.chat),
   })
-  const app = createPortalApp({ data, chat: opts.chat, version: portalVersion() })
-  return listenHono(app, opts.port ?? PORTAL_DEFAULT_PORT, {
-    ...(opts.hostname !== undefined ? { hostname: opts.hostname } : {}),
+  const allowedOrigins = [
+    ...defaultPortalOrigins(bind.hostname, port),
+    ...(opts.allowedOrigins ?? []),
+    ...parseAllowedOrigins(process.env[PORTAL_ALLOWED_ORIGINS_ENV]),
+  ]
+  const app = createPortalApp({
+    data,
+    chat: opts.chat,
+    version: portalVersion(),
+    ...(opts.writeMode !== undefined ? { writeMode: opts.writeMode } : {}),
+    security: { allowedOrigins },
+  })
+  return listenHono(app, port, {
+    hostname: bind.hostname,
     label: 'portal',
     onClose: () => ledger.close(),
   })

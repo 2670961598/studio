@@ -17,6 +17,7 @@ import { spawn } from 'node:child_process'
 import { ACCEPTANCE_GATE_TIMEOUT_MS } from '../gate.ts'
 import type { MergeRunDeps } from './merge-run.ts'
 import type { MergeGitPort } from './merge-gate.ts'
+import type { MergePushAcceptanceConfig } from './push-gate.ts'
 
 /** 输出采集上限（字符/命令——摘要留证即可，gate.ts 同口径） */
 const OUTPUT_CAP = 2_000
@@ -121,12 +122,14 @@ export function createDefaultMergeRunDeps(opts: {
   targetBranch?: string
   repoRelPath?: string
   timeoutMs?: number
+  pushAcceptance?: MergePushAcceptanceConfig
 }): MergeRunDeps {
   const timeoutMs = opts.timeoutMs ?? ACCEPTANCE_GATE_TIMEOUT_MS
   return {
     targetBranch: opts.targetBranch ?? 'dev',
     gateCommand: opts.gateCommand,
     ...(opts.repoRelPath !== undefined ? { repoRelPath: opts.repoRelPath } : {}),
+    ...(opts.pushAcceptance !== undefined ? { pushAcceptance: opts.pushAcceptance } : {}),
     git: createSpawnMergeGitPort({ timeoutMs }),
     gate: {
       // 逐条真执行冻结验收命令（createAcceptanceGateRunner 同语义：首条非零短路；note 携逐条摘要）

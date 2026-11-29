@@ -66,12 +66,13 @@ import type {
   TaskBrief,
   TicketId,
 } from '@studio-next/contract'
-import { flowAnchors, type StateFlow } from '@studio-next/core'
+import type { StateFlow } from '@studio-next/core'
 import type { ExecutorRegistry } from '@studio-next/adapters'
 import type { Ledger } from '@studio-next/store'
 import { gateDispatch, settleDispatch, type BudgetGateDeps } from '../budget-gate.ts'
-import { foldHarvestCost, writeThroughHarvestUsage } from '../cost-guard/harvest.ts'
+import { foldHarvestCost } from '../cost-guard/harvest.ts'
 import { personDayGateInput } from '../cost-guard/fold.ts'
+import type { WriteModeController } from '../fencing/write-mode.ts'
 import { resolveResumePlan } from '../intents/relay-resume.ts'
 import type { PromptAssembler } from '../prompt-assembly.ts'
 import { blindArtifactPaths, createView, resolveReadTier, roleOfAssignee } from '../read-tiers.ts'
@@ -86,6 +87,7 @@ import { MERGE_BRIEF_FILENAME, MERGE_RECEIPT_FILENAME, mergeDirectiveBlock } fro
 import { mergeLeaseKey, type MergeLeaseRegistry } from './merge-lease.ts'
 import { degradeToManualChain, noteSafe, simulatedMergeTransition } from './merge-fallback.ts'
 import { runMergeGate } from './merge-gate.ts'
+import { completeMergeDelivery } from './push-gate.ts'
 
 /** 引擎侧 merge 动作形状（core decide 产物；此声明只为类型收窄，运行时透传） */
 export interface MergeAction {
@@ -116,6 +118,8 @@ export interface MergeRunHost {
   mergeRun: MergeRunDeps | undefined
   /** 合并租约簿（202-P4：per-engine 实例——createEngine 内建；TTL/续租/死主回收见 merge-lease.ts） */
   mergeLease: MergeLeaseRegistry
+  /** ARCH-02 I6：运行时写态控制器（宿主不可达/只读态禁写/禁 push/禁 MERGE） */
+  writeMode?: WriteModeController
   seq: () => number
   now: () => number
   makeId: (ts: number) => string
@@ -232,6 +236,7 @@ export async function runMergeAction(
   const ticket = action.ticket
   const deps = host.mergeRun
   try {
+    host.writeMode?.assertWritable('merge:action')
     const fresh = await host.platform.issues.get(ticket)
     const flow = host.flowOf(fresh)
     // —— 轨道分派：面关/非验收位=v0 模拟（零行为变更——P1 语义与测试不动） ——
@@ -488,41 +493,21 @@ export async function closeOutMergeHarvest(
     if (entry.instructionsPath !== undefined) removeInstructions(entry.instructionsPath)
     return 'failed'
   }
-  // —— 全绿：先门禁后 MERGE ——
-  host.makeEvent('GATE_PASS', fresh, entry.attempt, tickEvents, {
-    tokens: stats.tokens,
-    cost_usd: harvestCost.usd,
-    duration_ms: stats.duration,
-    note: `合并跑四要件齐（终态/非空/回执${MERGE_RECEIPT_FILENAME}/闸门exit0）；${MERGE_RUN_ANCHOR};gate=${noteSafe(gate.note)};receipt=${ctx.receiptPath}${budgetNote}${harvestCost.noteSuffix}`,
+  // —— 全绿：I6 只读闸 + 先门禁 + R7 push 前人工验收位 + push 失败不宣告已交付 ——
+  return completeMergeDelivery({
+    host,
+    entry,
+    fresh,
+    gate,
+    stats,
+    harvestCost,
+    budgetNote,
+    endedAt,
+    execSid,
+    mergeRunAnchor: MERGE_RUN_ANCHOR,
+    tickEvents,
+    errors,
   })
-  const push = await deps.git.push(path.join(entry.workspace, deps.repoRelPath ?? 'repo'), ctx.targetBranch)
-  const flow = host.flowOf(fresh)
-  const toState = flow !== undefined ? flowAnchors(flow).delivered : '已交付' // 等级未登记流防御缺省（正常链路 flow 恒在）
-  const transitioned = await host.platform.issues.transition(ticket, toState)
-  host.syncMirror(transitioned)
-  const usageNote = writeThroughHarvestUsage({
-    ledger: host.ledger, company: host.config.company, personId: entry.personId, workRecordId: entry.workRecordId,
-    model: stats.model, tokens: stats.tokens, endedAt, makeId: host.makeId, onError: (message) => errors.push(message),
-  })
-  host.ledger.endWorkRecord(entry.workRecordId, {
-    ended_at: endedAt,
-    status: 'done',
-    cost_usd: harvestCost.usd,
-    tokens: stats.tokens,
-    ...(stats.model !== undefined ? { model: stats.model } : {}),
-    report_ref: ctx.receiptPath,
-    ...(execSid !== undefined ? { executor_session_id: execSid } : {}),
-  })
-  host.makeEvent('MERGE', transitioned, entry.attempt, tickEvents, {
-    tokens: stats.tokens,
-    cost_usd: harvestCost.usd,
-    duration_ms: stats.duration,
-    note: `→${toState}（v0.5 真单刀：sha=${gate.mergeSha ?? '?'};gate=exit0【${noteSafe(gate.note)}】;resume=${ctx.executorSessionId}@${entry.executor}（唤起原会话自合并，causation=${ctx.causationId}）;push=${push.ok ? `ok（${push.note}）` : `fail（${push.note}——迁移照走，P4 重试面）`}${usageNote}）`,
-  })
-  host.inflight.delete(ticket)
-  host.mergeLease.release(ctx.leaseKey, ticket, ctx.leaseEpoch)
-  if (entry.instructionsPath !== undefined) removeInstructions(entry.instructionsPath)
-  return 'completed'
 }
 
 /**

@@ -72,6 +72,7 @@ import { createConversationApp, type ConversationAppOptions } from './conversati
 import { loadConversationWritePolicy } from './conversation/api.ts'
 import { createChatApp, type ChatAppOptions } from './chat/server.ts'
 import { createChatPanelOptions } from './chat/wiring.ts'
+import { readPanelWriteMode, type PanelWriteMode } from './write-mode.ts'
 import {
   DEFAULT_BREAKER_DAYS,
   DEFAULT_COSTS_DAYS,
@@ -113,6 +114,8 @@ export interface PanelAppOptions {
    * ——socket 未配=未启用：页面降级「未启用」、/api/chat/* 503，不拒启）。
    */
   chat?: ChatAppOptions
+  /** ARCH-02 I6：可选写态读取器（缺省从 ledger daemon_kv `runtime.write_mode` 读取） */
+  writeMode?: () => PanelWriteMode
 }
 
 function clampLimit(raw: string | undefined, fallback: number): number {
@@ -187,6 +190,24 @@ export function createPanelApp(opts: PanelAppOptions): PanelApp {
 
   app.onError((err, c) => c.json({ ok: false, error: errText(err) }, 500))
 
+  const currentWriteMode = (): PanelWriteMode =>
+    opts.writeMode !== undefined ? opts.writeMode() : readPanelWriteMode(getLedger())
+
+  // ARCH-02 I6：只读态下监控面所有写路由（chat/conversation POST 等）统一 503，只读 GET 照常 200
+  app.use('*', async (c, next) => {
+    const method = c.req.method.toUpperCase()
+    if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
+      const wm = currentWriteMode()
+      if (wm.mode === 'read-only') {
+        return c.json(
+          { ok: false, error: { code: 'read-only', reason: wm.reason, message: `生产面处于只读态（${wm.reason}）：${wm.detail}` } },
+          503,
+        )
+      }
+    }
+    await next()
+  })
+
   // 对话页（docs/v2/14-§8.1）：满路径子应用。store 未注入时页面降级、API 503（fail-closed）。
   app.route(
     '/',
@@ -207,7 +228,8 @@ export function createPanelApp(opts: PanelAppOptions): PanelApp {
 
   app.get('/api/health', (c) => {
     const ledger = getLedger()
-    return c.json({ ok: true, schema_version: ledger.version() })
+    const writeMode = currentWriteMode()
+    return c.json({ ok: true, schema_version: ledger.version(), writeMode, readOnly: writeMode.mode === 'read-only' })
   })
 
   app.get('/api/jobs', (c) => {

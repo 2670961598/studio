@@ -13,7 +13,9 @@
  *   绿：注入 `createIntentGate` → `Ok(queued)`、恰一次入队、回执可查；负向场景（越权/
  *   缺证/坏形状/幂等冲突）全部 Err 且零入队。
  */
+import { createHmac } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
+import { createApiApp, type ApiReadSources } from '@studio-next/api'
 import type {
   CallContext,
   CallerRef,
@@ -23,8 +25,9 @@ import type {
   InvokeIntent,
   ReadContext,
 } from '@studio-next/contract'
-import { buildFailClosedGate, wireServeApi } from '../../../src/assembly/api/serve-face.ts'
+import { buildFailClosedGate, buildServeObsFace, wireServeApi } from '../../../src/assembly/api/serve-face.ts'
 import { createIntentGate } from '../../../src/assembly/intent/gate.ts'
+import { WriteModeController } from '../../../src/engine/fencing/write-mode.ts'
 import { checkWebhookPayload } from '../../../src/engine/intents/taxonomy.ts'
 
 const COMPANY: CompanyRef = { companyId: 'studio-dev', slug: 'studio-dev' }
@@ -280,5 +283,132 @@ describe('PORT-GATE · 装配 fail-closed', () => {
     expect(() => createIntentGate({ company: { companyId: '', slug: '' }, clock: () => NOW, enqueue: () => {} } as never)).toThrowError(
       /CONFIG_INVALID/,
     )
+  })
+})
+
+describe('PORT-GATE · ARCH-02 I6 只读写态总闸（requests/hooks/subscriptions POST 全部 503 且零入队）', () => {
+  it('RO 态下 requests / hooks / subscriptions POST 均 503 unavailable 且 enqueued=0；恢复 RW 后可正常入队', async () => {
+    const sink: InvokeIntent[] = []
+    const wm = new WriteModeController({ owner: 'api-i6', leaseId: 'l-api', clock: () => NOW })
+    const gate = createIntentGate({
+      company: COMPANY,
+      clock: () => NOW,
+      enqueue: (intent) => sink.push(intent),
+      writeMode: wm,
+    })
+    const emptyReaders = {
+      company: () => ({ kind: 'err', error: { category: 'unavailable', subcause: 'stub', detail: 'stub', retryable: false, sideEffectPossible: false, reconcile: { required: false, reason: 'stub' }, responsiblePosition: 'test' } }),
+      org: () => ({ kind: 'err', error: { category: 'unavailable', subcause: 'stub', detail: 'stub', retryable: false, sideEffectPossible: false, reconcile: { required: false, reason: 'stub' }, responsiblePosition: 'test' } }),
+      people: () => ({ kind: 'err', error: { category: 'unavailable', subcause: 'stub', detail: 'stub', retryable: false, sideEffectPossible: false, reconcile: { required: false, reason: 'stub' }, responsiblePosition: 'test' } }),
+      projects: () => ({ kind: 'err', error: { category: 'unavailable', subcause: 'stub', detail: 'stub', retryable: false, sideEffectPossible: false, reconcile: { required: false, reason: 'stub' }, responsiblePosition: 'test' } }),
+      issues: () => ({ kind: 'err', error: { category: 'unavailable', subcause: 'stub', detail: 'stub', retryable: false, sideEffectPossible: false, reconcile: { required: false, reason: 'stub' }, responsiblePosition: 'test' } }),
+      finance: () => ({ kind: 'err', error: { category: 'unavailable', subcause: 'stub', detail: 'stub', retryable: false, sideEffectPossible: false, reconcile: { required: false, reason: 'stub' }, responsiblePosition: 'test' } }),
+      reports: () => ({ kind: 'err', error: { category: 'unavailable', subcause: 'stub', detail: 'stub', retryable: false, sideEffectPossible: false, reconcile: { required: false, reason: 'stub' }, responsiblePosition: 'test' } }),
+      agentCard: () => ({ kind: 'err', error: { category: 'unavailable', subcause: 'stub', detail: 'stub', retryable: false, sideEffectPossible: false, reconcile: { required: false, reason: 'stub' }, responsiblePosition: 'test' } }),
+    } as unknown as ApiReadSources
+    const hookSecret = 'arch02-i6-hook-secret-test-key'
+    const app = createApiApp({
+      company: COMPANY,
+      obs: buildServeObsFace({ clock: () => NOW }),
+      gate,
+      readers: emptyReaders,
+      auth: () => ({
+        ok: true,
+        auth: { tier: 'partner', credentialRef: 'credential:partner-i6' },
+        caller: CALLER,
+      }),
+      hooks: [{ source: 'gh', signingSecret: hookSecret }],
+      subscriptions: { allowlist: ['hooks.partner.example'] },
+      log: () => {},
+    })
+
+    // 切只读态
+    wm.markHostUnreachable(NOW, 'host down')
+
+    // 1) POST /v1/requests → 503，零入队
+    const reqBody = JSON.stringify({
+      dedupKey: 'ro-req-1',
+      commissioner: { mapped: true, caller: CALLER },
+      body: { title: 'RO 下不得入队' },
+    })
+    const reqRes = await app.request('/v1/requests', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: reqBody,
+    })
+    expect(reqRes.status).toBe(503)
+    expect(await reqRes.json()).toMatchObject({
+      error: { category: 'unavailable', subcause: 'write-mode-read-only:host_unreachable' },
+    })
+
+    // 2) POST /v1/hooks/gh → 503，零入队
+    const hookRaw = JSON.stringify({ body: { title: 'RO 下 hook 不得入队' } })
+    const ts = String(NOW)
+    const nonce = 'nonce-ro-1'
+    const sig = createHmac('sha256', hookSecret).update(`${ts}.${nonce}.${hookRaw}`).digest('hex')
+    const hookRes = await app.request('/v1/hooks/gh', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-sn-timestamp': ts,
+        'x-sn-nonce': nonce,
+        'x-sn-signature': sig,
+        'x-sn-delivery': 'deliv-ro-1',
+      },
+      body: hookRaw,
+    })
+    expect(hookRes.status).toBe(503)
+    expect(await hookRes.json()).toMatchObject({
+      error: { category: 'unavailable', subcause: 'write-mode-read-only:host_unreachable' },
+    })
+
+    // 3) POST /v1/subscriptions → 503，零入队
+    const subRes = await app.request('/v1/subscriptions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        dedupKey: 'ro-sub-1',
+        callbackUrl: 'https://hooks.partner.example/cb',
+        events: ['MERGE'],
+      }),
+    })
+    expect(subRes.status).toBe(503)
+    expect(await subRes.json()).toMatchObject({
+      error: { category: 'unavailable', subcause: 'write-mode-read-only:host_unreachable' },
+    })
+
+    // 4) wireServeApi 装配传递 writeMode 同口径阻断
+    const wiredSink: InvokeIntent[] = []
+    const wired = wireServeApi({
+      company: COMPANY,
+      readSnapshot: snapshot,
+      port: 0,
+      clock: () => NOW,
+      log: () => {},
+      enqueueIntent: (i) => wiredSink.push(i),
+      writeMode: wm,
+    })
+    const wiredRes = wired.assembly.ports.gate.receiveIntent(makeIntent({ key: 'ro-wired-1' }), CTX)
+    expect(wiredRes.kind).toBe('err')
+    if (wiredRes.kind === 'err') {
+      expect(wiredRes.error.category).toBe('unavailable')
+      expect(wiredRes.error.subcause).toBe('write-mode-read-only:host_unreachable')
+    }
+
+    expect(sink).toHaveLength(0)
+    expect(wiredSink).toHaveLength(0)
+    expect(gate.pending).toBe(0)
+    expect(wm.auditTrail().some((a) => a.action === 'blocked' && a.op === 'api:intent-enqueue')).toBe(true)
+
+    // 5) 经 takeover_reconcile 恢复 RW → POST /v1/requests 恢复 202 入队
+    wm.beginTakeoverReconcile(NOW + 100, 'host back')
+    expect((await wm.completeReconcile(async () => ({ ok: true, detail: 'ok' }), NOW + 200)).ok).toBe(true)
+    const okRes = await app.request('/v1/requests', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: reqBody,
+    })
+    expect(okRes.status).toBe(202)
+    expect(sink).toHaveLength(1)
   })
 })

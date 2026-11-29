@@ -12,6 +12,7 @@
  * 本件只回传拍作用域观测值（报告用），不产生相位外副作用。
  */
 import type { IssueRecord, TicketId } from '@studio-next/contract'
+import { reconcileWriteModeState } from '../fencing/write-mode.ts'
 import type { DirectiveVerb } from '../directive/index.ts'
 import { engineDirectiveDeps, runDirectiveLayer } from '../directive/index.ts'
 import { runMirrorGcTick, type MirrorGcTickReport } from '../mirror-gc/step.ts'
@@ -179,9 +180,36 @@ export async function collectPhase(rt: EngineRuntime, ctx: TickCtx): Promise<Col
       issues = []
     }
     const issueById = new Map<TicketId, IssueRecord>(issues.map((i) => [i.id, i]))
+    // ARCH-02 I6：在写镜像之前完成宿主探活与对账判定（防 syncMirrorsIncremental 提前覆盖本地镜像掩盖平台单态漂移）
+    if (rt.writeMode !== undefined) {
+      if (obsFailures.length === 0) {
+        const entered = rt.writeMode.recordHostProbeSuccess(startedAt, `collect tick#${String(seq)} reachable`)
+        const cur = rt.writeMode.current()
+        if (entered || (cur.mode === 'read-only' && cur.reason === 'takeover_reconcile')) {
+          const reconciler =
+            rt.reconcileWriteMode ??
+            (() =>
+              reconcileWriteModeState({
+                ledger,
+                platform,
+                ...(config.flows !== undefined ? { flows: config.flows } : {}),
+              }))
+          const recon = await rt.writeMode.completeReconcile(reconciler, now())
+          if (!recon.ok) errors.push(`写态对账未通过（保持只读）：${recon.detail}`)
+        }
+      } else {
+        const hostFailure = obsFailures.find((f) => f.source === 'activity' || f.source === 'mirror-list')
+        if (hostFailure !== undefined) {
+          rt.writeMode.recordHostProbeFailure(startedAt, hostFailure.message)
+        }
+      }
+    }
     // studio-dev-790 v3：镜像增量 upsert——期望行与现有行全字段比对，未变跳过（766 行/拍 → 变化行）。
     // 可重建投影语义不变：平台全量对账仍在本拍完成；mirror GC 仍按活动集删除残行（下方 step）。
-    syncMirrorsIncremental(rt, issues)
+    // ARCH-02 I6：只读态（含对账未通过）不覆盖本地镜像，保留漂移证据供下拍继续复核。
+    if (rt.writeMode?.isReadOnly() !== true) {
+      syncMirrorsIncremental(rt, issues)
+    }
     // 记录族生产写面·相位 1 采集尾（docs/17-§2）：活动驱动单 → REC-WORK-01（钩子体=records/hooks.ts）
     if (records !== undefined) {
       recordTickIntake({ records, issueById, affected, at: now(), actorOf: (issue) => resolvePerson(issue)?.id ?? config.defaultPersonId })
@@ -230,7 +258,9 @@ export async function collectPhase(rt: EngineRuntime, ctx: TickCtx): Promise<Col
       errors.push(...obsOutcome.errors)
     }
     // 最后可信点只在本拍采集无失败时前移（不取当前时刻冒充——v2/11 §十二 last_trusted.at）
-    if (obsFailures.length === 0) rt.lastCollectOkAt = startedAt
+    if (obsFailures.length === 0) {
+      rt.lastCollectOkAt = startedAt
+    }
 
     // —— 相位 1 尾：DEV-49 A4 双哨（未知态哨+状态集巡逻核，docs/52-§十；体=sentinels.ts，
     // 键派生=events-index.ts）——流外态单/出厂态回流不再只走 NOOP 静默观测链：ESCALATE
