@@ -18,6 +18,7 @@ import type { EventRecord, IssueRecord, ResultStats, TicketId } from '@studio-ne
 import { flowAnchors } from '@studio-next/core'
 import type { Ledger } from '@studio-next/store'
 import { acceptanceDecisionOf } from '../acceptance/index.ts'
+import { recordMergeShadow } from '../accept-release/shadow.ts'
 import { writeThroughHarvestUsage } from '../cost-guard/harvest.ts'
 import { removeInstructions } from '../instructions-store.ts'
 import type { Inflight } from '../tick/types.ts'
@@ -246,7 +247,7 @@ export async function completeMergeDelivery(input: MergeDeliveryInput): Promise<
   host.writeMode?.assertWritable('merge:closeout-pass')
 
   // 2) 四要件齐：先落 GATE_PASS（与 ACCEPTED/RELEASED 严格分离）
-  host.makeEvent('GATE_PASS', fresh, entry.attempt, tickEvents, {
+  const gatePassEvent = host.makeEvent('GATE_PASS', fresh, entry.attempt, tickEvents, {
     tokens: stats.tokens,
     cost_usd: harvestCost.usd,
     ...(stats.duration !== undefined ? { duration_ms: stats.duration } : {}),
@@ -262,6 +263,25 @@ export async function completeMergeDelivery(input: MergeDeliveryInput): Promise<
     config: deps.pushAcceptance,
   })
   if (!verdict.allow) {
+    recordMergeShadow({
+      ...(host.config.acceptReleaseShadowMode !== undefined ? { mode: host.config.acceptReleaseShadowMode } : {}),
+      ledger: host.ledger,
+      company: host.config.company,
+      ticket,
+      attempt: entry.attempt,
+      workRecordId: entry.workRecordId,
+      deliverer: entry.personId,
+      workspace: entry.workspace,
+      briefPath: entry.briefPath,
+      receiptPath: ctx.receiptPath,
+      targetBranch: ctx.targetBranch,
+      ...(gate.mergeSha !== undefined ? { mergeSha: gate.mergeSha } : {}),
+      gateNote: gate.note,
+      gateEventId: gatePassEvent.id,
+      stage: 'GATE_PASS',
+      at: endedAt,
+      onError: (message) => errors.push(message),
+    })
     host.ledger.endWorkRecord(entry.workRecordId, {
       ended_at: endedAt,
       status: 'failed',
@@ -302,6 +322,28 @@ export async function completeMergeDelivery(input: MergeDeliveryInput): Promise<
 
   // 5) R7：push 失败不得宣告已交付（零平台迁移、零 MERGE）
   if (!push.ok) {
+    recordMergeShadow({
+      ...(host.config.acceptReleaseShadowMode !== undefined ? { mode: host.config.acceptReleaseShadowMode } : {}),
+      ledger: host.ledger,
+      company: host.config.company,
+      ticket,
+      attempt: entry.attempt,
+      workRecordId: entry.workRecordId,
+      deliverer: entry.personId,
+      workspace: entry.workspace,
+      briefPath: entry.briefPath,
+      receiptPath: ctx.receiptPath,
+      targetBranch: ctx.targetBranch,
+      ...(gate.mergeSha !== undefined ? { mergeSha: gate.mergeSha } : {}),
+      gateNote: gate.note,
+      gateEventId: gatePassEvent.id,
+      stage: 'GATE_PASS',
+      ...(verdict.kind === 'human-accepted' ? { acceptance: { by: verdict.by, eventId: verdict.eventId, evidence: verdict.evidence } } : {}),
+      ...(verdict.kind === 'explicit-skip' ? { explicitSkip: { by: verdict.by, reason: verdict.reason, auditRef: verdict.auditRef } } : {}),
+      release: { pushOk: false, pushNote: push.note },
+      at: endedAt,
+      onError: (message) => errors.push(message),
+    })
     host.ledger.endWorkRecord(entry.workRecordId, {
       ended_at: endedAt,
       status: 'failed',
@@ -346,11 +388,34 @@ export async function completeMergeDelivery(input: MergeDeliveryInput): Promise<
     report_ref: ctx.receiptPath,
     ...(execSid !== undefined ? { executor_session_id: execSid } : {}),
   })
-  host.makeEvent('MERGE', transitioned, entry.attempt, tickEvents, {
+  const mergeEvent = host.makeEvent('MERGE', transitioned, entry.attempt, tickEvents, {
     tokens: stats.tokens,
     cost_usd: harvestCost.usd,
     ...(stats.duration !== undefined ? { duration_ms: stats.duration } : {}),
     note: `→${toState}（v0.5 真单刀：sha=${gate.mergeSha ?? '?'};gate=exit0【${noteSafe(gate.note)}】;resume=${ctx.executorSessionId}@${entry.executor}（唤起原会话自合并，causation=${ctx.causationId}）;push=ok（${noteSafe(push.note)}）${r7Note}${usageNote}）`,
+  })
+  // ARCH-02 S6 改案：push 成功 → 落 RELEASED 影子记录至 daemon_kv（全链外键齐，零写 records 表）
+  recordMergeShadow({
+    ...(host.config.acceptReleaseShadowMode !== undefined ? { mode: host.config.acceptReleaseShadowMode } : {}),
+    ledger: host.ledger,
+    company: host.config.company,
+    ticket,
+    attempt: entry.attempt,
+    workRecordId: entry.workRecordId,
+    deliverer: entry.personId,
+    workspace: entry.workspace,
+    briefPath: entry.briefPath,
+    receiptPath: ctx.receiptPath,
+    targetBranch: ctx.targetBranch,
+    ...(gate.mergeSha !== undefined ? { mergeSha: gate.mergeSha } : {}),
+    gateNote: gate.note,
+    gateEventId: gatePassEvent.id,
+    stage: 'RELEASED',
+    ...(verdict.kind === 'human-accepted' ? { acceptance: { by: verdict.by, eventId: verdict.eventId, evidence: verdict.evidence } } : {}),
+    ...(verdict.kind === 'explicit-skip' ? { explicitSkip: { by: verdict.by, reason: verdict.reason, auditRef: verdict.auditRef } } : {}),
+    release: { mergeEventId: mergeEvent.id, pushOk: true, pushNote: push.note },
+    at: endedAt,
+    onError: (message) => errors.push(message),
   })
   host.inflight.delete(ticket)
   host.mergeLease.release(ctx.leaseKey, ticket, ctx.leaseEpoch)

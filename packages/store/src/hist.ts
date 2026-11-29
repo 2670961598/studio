@@ -60,10 +60,25 @@ import {
   type HistReadMethod,
   type HistRecord,
 } from './hist/read.ts'
+import {
+  classifyRowForRead,
+  createUnknownRecordTracker,
+  isFutureUnknownRecordType,
+  type HistUnknownRecordDiagnostics,
+  type HistUnknownRecordEntry,
+} from './hist/forward-compat.ts'
 
-// 读面知悉范围（ReadContext）闸/审计类型与纯函数、记录读形：本文件是唯一出口（store/index.ts 经此取用）。
-export { companyInReadScope, readContextDenial }
-export type { HistReadAudit, HistReadDenial, HistReadDenialSpec, HistReadMethod, HistRecord }
+// 读面知悉范围（ReadContext）闸/审计类型与纯函数、记录读形与前向兼容诊断类型：本文件是唯一出口（store/index.ts 经此取用）。
+export { companyInReadScope, isFutureUnknownRecordType, readContextDenial }
+export type {
+  HistReadAudit,
+  HistReadDenial,
+  HistReadDenialSpec,
+  HistReadMethod,
+  HistRecord,
+  HistUnknownRecordDiagnostics,
+  HistUnknownRecordEntry,
+}
 
 /** append/correct 结果（身份＋是否本次落库；false=同 id/幂等键内容一致的重放） */
 export interface HistRecordRef {
@@ -130,6 +145,9 @@ export interface HistReconcileBatch {
   readonly differences: readonly HistReconcileDifference[]
   readonly settled: boolean
   readonly completedAt: string
+  /** ARCH-02 S6 前向兼容：本次对账跳过隔离的未来/未知 recordType 行数与按类型计数（不判 conflict） */
+  readonly skippedUnknownCount: number
+  readonly skippedUnknownByType: Readonly<Record<string, number>>
 }
 
 /** HIST 面（createHistFace 返回；唯一记录写口，读写同出一句柄） */
@@ -144,7 +162,8 @@ export interface HistFace {
   append(record: unknown, tx?: HistTx): HistRecordRef
   /**
    * 按 id 取记录（必带读上下文）：缺上下文/越权＝拒（不泄漏记录存在性与内容）；
-   * 只有**权威确认不存在**才 undefined（坏行=fail-closed）。
+   * 只有**权威确认不存在**或遇到前向兼容未来未知 recordType 隔离时返回 undefined（坏行仍 fail-closed）。
+   * 二者对调用方不可区分（同为 undefined）；需判别「是否存在被隔离的未来类型行」走 reconcile 批次的 skippedUnknownCount/skippedUnknownByType 诊断计数。
    */
   get(recordId: string, rc: ReadContext): HistRecord | undefined
   /** 读查询（必带读上下文；company 须在知悉范围内）；area/type/since 过滤；produced_at,record_id 升序 */
@@ -155,13 +174,19 @@ export interface HistFace {
   reconcile(query: HistReconcileQuery, rc: ReadContext): HistReconcileBatch
   /** 记忆读面（必带读上下文；REC-MEM-01 按 owner_scope 精确等值，不自动继承） */
   memory(query: HistMemoryQuery, rc: ReadContext): HistRecord[]
+  /** ARCH-02 S6 前向兼容诊断快照：累计跳过隔离的未来/未知 recordType 计数与样本 id */
+  unknownDiagnostics(): HistUnknownRecordDiagnostics
 }
 
-/** 面工厂选项：时钟注入（created_at/completedAt；缺省 Date.now）＋读面审计钩子 */
+/** 面工厂选项：时钟注入（created_at/completedAt；缺省 Date.now）＋读面审计钩子＋前向兼容诊断钩子 */
 export interface HistFaceOptions {
   readonly now?: () => number
   /** 读面审计钩子（每次读调用一次；allow/deny 都记——谁在读、范围依据、判定） */
   readonly onRead?: (audit: HistReadAudit) => void
+  /** ARCH-02 S6 前向兼容：读面遇到未来/未知 recordType 跳过隔离时的诊断回调 */
+  readonly onUnknownRecord?: (entry: HistUnknownRecordEntry) => void
+  /** ARCH-02 S6 前向兼容开关（缺省 true：跳过未来未知 recordType 而不抛 corrupt-row） */
+  readonly forwardCompatUnknownTypes?: boolean
 }
 
 
@@ -284,6 +309,8 @@ export function createHistFace(db: DatabaseSync, options: HistFaceOptions = {}):
   const clock = options.now ?? (() => Date.now())
   // 读面闸/审计（缺省/越权＝拒；onRead 缺省＝不落审计行，闸行为不变）
   const read = createHistReadGuards(options.onRead === undefined ? { now: clock } : { now: clock, onRead: options.onRead })
+  const forwardCompat = options.forwardCompatUnknownTypes !== false
+  const unknownTracker = createUnknownRecordTracker(options.onUnknownRecord)
   const txStates = new WeakMap<HistTx, { readonly refs: HistRecordRef[] }>()
   let txSeq = 0
 
@@ -384,14 +411,21 @@ export function createHistFace(db: DatabaseSync, options: HistFaceOptions = {}):
     return insertRow(columnsOf(checked), tx)
   }
 
-  /** 行读闸：解码＋contract 形状双关；坏行即 CONFIG_INVALID（读面不得冒充「无行」） */
-  const readRowChecked = (row: SqlRow): HistRecord => {
-    const decoded = decodeRow(row)
-    const issues = decoded.ok ? [] : decoded.issues
-    const shape = decoded.ok ? parseRecord(decoded.record) : undefined
-    if (decoded.ok && shape !== undefined && shape.ok) return shape.record
-    const all = shape !== undefined && !shape.ok ? shape.issues : issues
-    const first = all[0]
+  /** 行读闸：解码＋前向兼容分类＋contract 形状闸；未知未来类型跳过隔离并记诊断，坏行仍 CONFIG_INVALID */
+  const readRowForMethod = (row: SqlRow, method: HistReadMethod): HistRecord | undefined => {
+    const classified = classifyRowForRead(row, forwardCompat)
+    if (classified.kind === 'known') return classified.record
+    if (classified.kind === 'unknown-future') {
+      unknownTracker.record({
+        recordId: classified.recordId,
+        recordType: classified.recordType,
+        recordArea: classified.recordArea,
+        company: classified.company,
+        method,
+      })
+      return undefined
+    }
+    const first = classified.issues[0]
     configInvalid(`store/hist:corrupt-row:${first?.path ?? '(root)'}`, first?.message ?? '行不可解码')
   }
 
@@ -418,8 +452,15 @@ export function createHistFace(db: DatabaseSync, options: HistFaceOptions = {}):
     return db.prepare(sql).all(...params) as SqlRow[]
   }
 
-  /** 行读（无审计）：调用方已过上下文/公司维闸 */
-  const selectRecords = (q: HistQuery): HistRecord[] => selectRows(q).map(readRowChecked)
+  /** 行读（无审计）：调用方已过上下文/公司维闸；未来/未知 recordType 跳过隔离并计入诊断 */
+  const selectRecords = (q: HistQuery, method: HistReadMethod): HistRecord[] => {
+    const out: HistRecord[] = []
+    for (const row of selectRows(q)) {
+      const record = readRowForMethod(row, method)
+      if (record !== undefined) out.push(record)
+    }
+    return out
+  }
 
   const get = (recordId: string, rc: ReadContext): HistRecord | undefined => {
     const ctx = read.requireReadContext('get', rc)
@@ -431,13 +472,13 @@ export function createHistFace(db: DatabaseSync, options: HistFaceOptions = {}):
     }
     // 先判公司维再解码：越权调用者拿不到坏行/内容细节
     read.requireCompanyInScope('get', ctx, str(row, 'company'))
-    return read.auditedRead('get', ctx, () => readRowChecked(row), () => 1)
+    return read.auditedRead('get', ctx, () => readRowForMethod(row, 'get'), (rec) => (rec === undefined ? 0 : 1))
   }
 
   const query = (q: HistQuery, rc: ReadContext): HistRecord[] => {
     const ctx = read.requireReadContext('query', rc)
     read.requireCompanyInScope('query', ctx, q.company)
-    return read.auditedRead('query', ctx, () => selectRecords(q), (records) => records.length)
+    return read.auditedRead('query', ctx, () => selectRecords(q, 'query'), (records) => records.length)
   }
 
   const reconcile = (q: HistReconcileQuery, rc: ReadContext): HistReconcileBatch => {
@@ -449,6 +490,8 @@ export function createHistFace(db: DatabaseSync, options: HistFaceOptions = {}):
       () => {
         const rows = selectRows(q)
         const differences: HistReconcileDifference[] = []
+        let skippedUnknownCount = 0
+        const skippedUnknownByType: Record<string, number> = {}
         const add = (kind: ReconcileDifferenceKind, recordId: string, detail: string): void => {
           differences.push({ kind, recordId, detail })
         }
@@ -457,6 +500,19 @@ export function createHistFace(db: DatabaseSync, options: HistFaceOptions = {}):
           const decoded = decodeRow(row)
           if (!decoded.ok) {
             for (const issue of decoded.issues) add('undeterminable', recordId, `${issue.path}: ${issue.message}`)
+            continue
+          }
+          if (forwardCompat && isFutureUnknownRecordType(decoded.record)) {
+            skippedUnknownCount += 1
+            const rt = decoded.record.recordType
+            skippedUnknownByType[rt] = (skippedUnknownByType[rt] ?? 0) + 1
+            unknownTracker.record({
+              recordId,
+              recordType: rt,
+              recordArea: str(row, 'record_area'),
+              company: decoded.record.companyRef,
+              method: 'reconcile',
+            })
             continue
           }
           const shape = parseRecord(decoded.record)
@@ -485,6 +541,8 @@ export function createHistFace(db: DatabaseSync, options: HistFaceOptions = {}):
           differences,
           settled: differences.length === 0,
           completedAt: isoTimestamp(clock()),
+          skippedUnknownCount,
+          skippedUnknownByType,
         }
       },
       (batch) => batch.checked,
@@ -506,7 +564,7 @@ export function createHistFace(db: DatabaseSync, options: HistFaceOptions = {}):
       'memory',
       ctx,
       () =>
-        selectRecords({ company: q.company, type: 'REC-MEM-01' }).filter((record) => {
+        selectRecords({ company: q.company, type: 'REC-MEM-01' }, 'memory').filter((record) => {
           const payload = record.payload
           if (typeof payload !== 'object' || payload === null) return false
           const bag = payload as { owner_scope?: unknown; domain?: unknown }
@@ -526,5 +584,6 @@ export function createHistFace(db: DatabaseSync, options: HistFaceOptions = {}):
     correct,
     reconcile,
     memory,
+    unknownDiagnostics: () => unknownTracker.snapshot(),
   }
 }

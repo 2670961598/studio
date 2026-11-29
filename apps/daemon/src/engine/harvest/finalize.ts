@@ -42,6 +42,7 @@ import { recordSourceSuccess, serializeRoutingState } from '../routing/router.ts
 import { recordRoutedFailure, recordSupplyQuotaFailure, resolveRoutedPool, resolveSupplyPool, routedProviderOf } from '../routing/quota-gate.ts'
 import { TERMINAL_BACKFILL_GAP, reverifyTerminalByEvidence, terminalBackfillIneligibility, type TerminalBackfill } from './reverify.ts'
 import { claimAttemptCloseout, closeoutAnchored, closeoutSkipNote, releaseAttemptCloseout, settleAttemptCloseout } from '../recovery/closeout.ts'
+import { recordHarvestShadow } from '../accept-release/shadow.ts'
 
 /** 判定体（原收割后半零改动迁移）：折算态（要件 1/2）→ gateRunner（要件 3/4）→ 收口 */
 export async function finalizeHarvest(
@@ -250,12 +251,34 @@ export async function finalizeHarvest(
     const completedSlot = backfill?.ok === true
       ? `completed=补终态[来源=证据复验；原自述 completed=false${terminalError !== undefined ? `；error=${terminalError}` : ''}；REPORT size=${String(backfill.reportSize)}；${backfill.note}]${errorKindNote(classifyHarvestFailure({ detail: harvestFailureDetail(requirements, { terminalError, gateNote: gate.note }), terminalError, now: now() }), { provider: routedProviderOf(rt, entry) })}`
       : 'completed'
-    makeEvent('GATE_PASS', transitioned, entry.attempt, tickEvents, {
+    const gatePassEvent = makeEvent('GATE_PASS', transitioned, entry.attempt, tickEvents, {
       tokens: tokenBuckets(stats),
       cost_usd: harvestCost.usd,
       duration_ms: stats.duration,
       // model 留痕走 note 后缀（132-§6.1 单A：events 列集冻结不动——`model=…` 尾缀）
       note: `四要件齐（${completedSlot}/非空/REPORT/exit0）；report=${gate.reportPath}${gate.summaryPath !== undefined ? `;summary=${gate.summaryPath}` : ''}${budgetNote}${harvestCost.noteSuffix}${usageNote}${account.noteSuffix}${pricingNote}${account.sidecarSuffix}${sentinelNote}${sessionClose.noteSegment}${stats.model !== undefined ? `;model=${stats.model}` : ''}`,
+    })
+    // ARCH-02 S6 改案：shadow 模式下将 GATE_PASS 影子记录旁路落 daemon_kv（不写 records、不升 schema、不阻断主链）
+    recordHarvestShadow({
+      ...(config.acceptReleaseShadowMode !== undefined ? { mode: config.acceptReleaseShadowMode } : {}),
+      ledger,
+      company: config.company,
+      ticket,
+      attempt: entry.attempt,
+      workRecordId: entry.workRecordId,
+      deliverer: entry.personId,
+      workspace: entry.workspace,
+      briefPath: entry.briefPath,
+      passed: true,
+      completed: true,
+      exitCode: gate.exitCode,
+      reportExists: gate.reportExists,
+      reportPath: gate.reportPath,
+      ...(gate.summaryPath !== undefined ? { summaryPath: gate.summaryPath } : {}),
+      ...(gate.note !== undefined ? { gateNote: gate.note } : {}),
+      gateEventId: gatePassEvent.id,
+      at: endedAt,
+      onError: (message) => errors.push(message),
     })
     // bridge 通道指令临时文件：保留至收割完成→此刻删（v1.5#1 清理策略；内容指纹已在
     // DISPATCH note/payload_hash 落账——证据不依赖文件存活）
@@ -265,6 +288,29 @@ export async function finalizeHarvest(
     // 停摆 20.5min）。registry.release 内部 holder 校验：不误放他单道；重复释放幂等。
     lanes.release(entry.lane, ticket, entry.laneEpoch) // studio-dev-809：epoch 栅栏
     return 'completed'
+  }
+  // ARCH-02 S6 改案（I2 四态分离）：执行终态完成但闸门未过 → 仅落 EXECUTION_DONE 影子记录，绝不落 GATE_PASS
+  if (requirements.completed) {
+    recordHarvestShadow({
+      ...(config.acceptReleaseShadowMode !== undefined ? { mode: config.acceptReleaseShadowMode } : {}),
+      ledger,
+      company: config.company,
+      ticket,
+      attempt: entry.attempt,
+      workRecordId: entry.workRecordId,
+      deliverer: entry.personId,
+      workspace: entry.workspace,
+      briefPath: entry.briefPath,
+      passed: false,
+      completed: true,
+      exitCode: gate.exitCode,
+      reportExists: gate.reportExists,
+      reportPath: gate.reportPath,
+      ...(gate.summaryPath !== undefined ? { summaryPath: gate.summaryPath } : {}),
+      ...(gate.note !== undefined ? { gateNote: gate.note } : {}),
+      at: now(),
+      onError: (message) => errors.push(message),
+    })
   }
   // FIX-04 ②：具资格但复验不过——detail 尾段留复验结果（四要件缺项文案不动；无资格单零变化）
   const detail = harvestFailureDetail(requirements, { terminalError, gateNote: gate.note })

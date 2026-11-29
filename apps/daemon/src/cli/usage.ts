@@ -76,10 +76,13 @@ export const SECTION = {
 `,
   acceptance: `  studio-next acceptance record --db <库路径> --company <slug> --ticket <单号> --status pass|return|need-evidence|waived
                                   --by <验收方> --evidence <证据说明/路径> [--signoff lead-verifier|eng0|producer]
+                                   [--shadow off|shadow]
        验收结论记录（task-39，提案 task-38）：写一条既有事件词 APPROVE（note \`ACCEPTANCE;status=…\`；
        不新增事件词/表/schema），由派发/CLOSE 闸读取；验收方/证据必填（不伪造），不自动改单。
        status=pass|waived 视为通过；return/need-evidence 不通过（功能类 CLOSE enforce 下 HOLD）。
        分级签收：低风险=lead-verifier；中风险=eng0；高风险/契约/对外=producer（本命令记录签名位）。
+       --shadow（ARCH-02 S6）：验收决定旁路影子写 daemon_kv（缺省 shadow；off=零影子写）；
+       仅 pass|waived 记 ACCEPTED，return/need-evidence 不冒充已验收。
 `,
   candidates: `  studio-next candidates list --db <库路径>
        进化管线现状只读列表（v0.10，docs/16-§四）：汇总行（总数+状态分布）+ 候选逐行
@@ -294,7 +297,7 @@ export const CONCISE = {
   本组全文：studio-next ledger --help（各子命令 -h 看分面全文）
 `,
   acceptance: `acceptance <record> —— 验收结论记录（task-39）：写既有 APPROVE 事件，供派发/CLOSE 验收闸读取；不自动改单
-  studio-next acceptance record --db <库路径> --company <slug> --ticket <单号> --status pass|return|need-evidence|waived --by <验收方> --evidence <证据> [--signoff lead-verifier|eng0|producer]
+  studio-next acceptance record --db <库路径> --company <slug> --ticket <单号> --status pass|return|need-evidence|waived --by <验收方> --evidence <证据> [--signoff lead-verifier|eng0|producer] [--shadow off|shadow]
   例：studio-next acceptance record --db var/ledger.sqlite --company my-corp --ticket ISSUE-7 --status pass --by verifier --evidence "REPORT#L12;verify:v2 exit0"
   本命令全文：studio-next acceptance --help
 `,

@@ -10,6 +10,7 @@
 import type { SeatbeltGrant } from '@studio-next/adapters'
 import type { SelectionChain } from '@studio-next/adapters/bindcard'
 import { ENGINE_CONFIG_DEFAULTS } from '../../engine/engine.ts'
+import { DEFAULT_ACCEPT_RELEASE_SHADOW_MODE, type AcceptReleaseShadowMode } from '../../engine/accept-release/shadow.ts'
 import { HR_SERVE_DEFAULTS, type HrServeConfig } from '../hrsync/config.ts'
 import { RESTART_SERVE_DEFAULTS, type RestartServeConfig } from '../serveconfig/restart.ts'
 import type { SignatureServeConfig } from '../serveconfig/signature.ts'
@@ -93,6 +94,12 @@ export interface ServeConfig extends HrServeConfig, RestartServeConfig, Signatur
   acceptanceEnforce: 'off' | 'observe' | 'enforce'
   /** 存量判定线 epoch ms（缺省=首次启动时间，daemon_kv 持久化） */
   acceptanceEnforceSince?: number
+  /**
+   * ARCH-02 S6 不可变验收发布链影子写模式（docs/sentinel-logs/提案-ARCH02-…-2026-11-28 §8.2）：
+   * off|shadow，缺省 shadow（R2 裁决）——旁路写 daemon_kv，零写 records/零升 schema/零阻断 CLOSE；
+   * 回滚第一步＝置 off（零影子写）。
+   */
+  acceptReleaseShadowMode: AcceptReleaseShadowMode
   /**
    * 验收闸门超时 ms（task-138，公司级可配；docs/quality/验收超时配置与调优.md）：
    * 真验收闸门逐条冻结验收命令的执行超时（gate runShell + 合并跑门禁同值——单一生效值双消费）。
@@ -381,6 +388,7 @@ export const DEFAULT_SERVE_CONFIG: ServeConfig = {
   mirrorRescanEveryTicks: ENGINE_CONFIG_DEFAULTS.mirrorRescanEveryTicks ?? 30,
   autoApprove: false,
   acceptanceEnforce: 'off',
+  acceptReleaseShadowMode: DEFAULT_ACCEPT_RELEASE_SHADOW_MODE,
   jobs: false,
   jobPollMs: 15_000,
   matrix: false,

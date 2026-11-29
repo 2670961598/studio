@@ -62,6 +62,18 @@ export function bool(v: unknown, key: string): boolean {
   return v
 }
 
+/**
+ * 键值须为给定枚举字面量之一（首消费=acceptReleaseShadowMode，ARCH-02 S6：非法值启动即明报
+ * fail-closed，不静默取缺省——与 `acceptanceEnforce` 同纪律）；首尾空白容错；返回收窄后的字面量联合。
+ */
+export function oneOf<T extends string>(v: unknown, key: string, ...allowed: readonly [T, ...T[]]): T {
+  const text = typeof v === 'string' ? v.trim() : ''
+  if (text === '' || !(allowed as readonly string[]).includes(text)) {
+    throw new Error(`daemon.yaml：${key} 须为 ${allowed.join('|')}（实得 ${String(v)}）`)
+  }
+  return text as T
+}
+
 // ---------------------------------------------------------------------------
 // seatbelt 配置通道（IMPL-07-09 随动；daemon.yaml 三键 → SeatbeltGrant）
 // ---------------------------------------------------------------------------

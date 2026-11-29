@@ -313,6 +313,7 @@ export { EndSessionSchema, type EndSession, type EndSessionInput } from './sessi
 export {
   companyInReadScope,
   createHistFace,
+  isFutureUnknownRecordType,
   readContextDenial,
   type HistCorrectionDraft,
   type HistFace,
@@ -330,7 +331,71 @@ export {
   type HistReconcileQuery,
   type HistTx,
   type HistTxReceipt,
+  type HistUnknownRecordDiagnostics,
+  type HistUnknownRecordEntry,
 } from './hist.ts'
+
+// ARCH-02 S6 改案：draft `immutable-accept-release` 影子记录形状与 daemon_kv 读写/回放/清理/预检报告工具
+// （R2 shadow 期保持 schema_version=17、零写 records 表、零改 contract 冻结面；GOV-04 后经 replay 转 records）
+export {
+  ACCEPT_RELEASE_MIGRATION_MODES,
+  ACCEPT_RELEASE_STAGES,
+  assessDraftAcceptReleaseChain,
+  DRAFT_ACCEPT_RELEASE_RECORD_TYPE,
+  DRAFT_ACCEPT_RELEASE_SCHEMA_VERSION,
+  DraftAcceptReleaseShadowSchema,
+  isAnonymousShadowActor,
+  isPassingAcceptanceStatus,
+  PASSING_ACCEPTANCE_STATUSES,
+  sha256DigestOf,
+  SHADOW_ACCEPTANCE_STATUSES,
+  toFutureRecordEnvelopeDraft,
+  validateDraftAcceptReleaseShadow,
+  type AcceptReleaseMigrationMode,
+  type AcceptReleaseStage,
+  type DraftAcceptReleaseShadow,
+  type FutureAcceptReleaseRecordEnvelopeDraft,
+  type ShadowAcceptanceRef,
+  type ShadowAcceptanceStatus,
+  type ShadowAttemptRef,
+  type ShadowDispatchRef,
+  type ShadowEvidenceRef,
+  type ShadowExplicitSkipRef,
+  type ShadowGateRunRef,
+  type ShadowReleaseRef,
+  type ShadowRevisionRef,
+  type ShadowValidationIssue,
+  type ShadowValidationOutcome,
+} from './shadow/accept-release-schema.ts'
+// ARCH-02 S6 改案：缺失链/批量预检报告（纯函数、只读；尺寸阈拆件——报告口径独立于 kv 读写面）
+export {
+  buildShadowPreflightReport,
+  type ShadowBatchPreflightReport,
+  type ShadowMissingChainCounts,
+  type ShadowPerTicketPrecheck,
+  type ShadowPrecheckCategory,
+  type ShadowPreflightTicketInput,
+} from './shadow/accept-release-preflight.ts'
+export {
+  createAcceptReleaseShadowKvStore,
+  SHADOW_ACCEPT_RELEASE_KEY_PREFIX,
+  SHADOW_ACCEPT_RELEASE_RECORD_PREFIX,
+  SHADOW_ACCEPT_RELEASE_REPORT_KEY,
+  shadowAcceptReleaseKey,
+  type AcceptReleaseShadowKvStore,
+  type ShadowCleanupOptions,
+  type ShadowCleanupReport,
+  type ShadowCorruptEntry,
+  type ShadowKvLedgerLike,
+  type ShadowListFilter,
+  type ShadowListResult,
+  type ShadowPutResult,
+  type ShadowRecordEntry,
+  type ShadowReplayDetail,
+  type ShadowReplayOptions,
+  type ShadowReplayReport,
+  type ShadowReplaySinkResult,
+} from './shadow/accept-release-kv.ts'
 
 // OBS 观察族写面（studio-dev-539／重出 studio-dev-617；v2/11 §十二／v2/14 §1.8 PORT-OBS.reportFault 数据面）：
 // 记录写口仍唯一经 hist.append（本面只做端口形状→记录 payload 映射与不变量前置判定）；

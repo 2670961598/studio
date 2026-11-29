@@ -9,7 +9,8 @@
  * 默认 observe（提案 §7：先观察后强制）；daemon.yaml `acceptanceEnforce: off|observe|enforce` 切换。
  */
 import type { EventRecord, IssueRecord, TicketId } from '@studio-next/contract'
-import type { Ledger } from '@studio-next/store'
+import type { Ledger, ShadowKvLedgerLike } from '@studio-next/store'
+import { recordAcceptanceShadow, type AcceptReleaseShadowMode } from '../accept-release/shadow.ts'
 
 export type AcceptanceEnforcement = 'off' | 'observe' | 'enforce'
 export type AcceptanceStatus = 'pass' | 'return' | 'need-evidence' | 'waived'
@@ -204,9 +205,9 @@ export function evaluateCloseAcceptance(cfg: AcceptanceGateConfig, issue: IssueR
   return { allow: false, kind: 'blocked-no-decision', note }
 }
 
-/** 记录验收决定（既有事件词 APPROVE；不新增事件名） */
+/** 记录验收决定（既有事件词 APPROVE；不新增事件名；shadow 模式下旁路落 daemon_kv，不阻断既有验收/CLOSE） */
 export function recordAcceptance(input: {
-  readonly ledger: Pick<Ledger, 'appendEvent'>
+  readonly ledger: Pick<Ledger, 'appendEvent'> & Partial<ShadowKvLedgerLike>
   readonly company: string
   readonly ticket: TicketId
   readonly status: AcceptanceStatus
@@ -215,6 +216,7 @@ export function recordAcceptance(input: {
   readonly signoff: string
   readonly at: number
   readonly makeId: (ts: number) => string
+  readonly acceptReleaseShadowMode?: AcceptReleaseShadowMode
 }): EventRecord {
   if (input.by.trim() === '' || input.evidence.trim() === '') throw new Error('验收记录须有 by 与 evidence（不伪造验收方/证据）')
   const ts = input.at
@@ -232,5 +234,22 @@ export function recordAcceptance(input: {
     note: `${ACCEPTANCE_NOTE_PREFIX}status=${input.status};by=${input.by};at=${new Date(ts).toISOString()};evidence=${input.evidence};signoff=${input.signoff}`,
   }
   input.ledger.appendEvent(event)
+  if (
+    input.ledger.db !== undefined &&
+    typeof input.ledger.kvGet === 'function' &&
+    typeof input.ledger.kvSet === 'function'
+  ) {
+    recordAcceptanceShadow({
+      ...(input.acceptReleaseShadowMode !== undefined ? { mode: input.acceptReleaseShadowMode } : {}),
+      ledger: { db: input.ledger.db, kvGet: input.ledger.kvGet, kvSet: input.ledger.kvSet },
+      company: input.company,
+      ticket: input.ticket,
+      status: input.status,
+      by: input.by,
+      evidence: input.evidence,
+      eventId: event.id,
+      at: ts,
+    })
+  }
   return event
 }

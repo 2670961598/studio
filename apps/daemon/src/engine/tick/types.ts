@@ -159,6 +159,8 @@ export interface EngineConfig {
   acceptanceEnforce?: 'off' | 'observe' | 'enforce'
   /** 存量判定线（epoch ms；ticket_mirror.created < 此值=legacy 不阻塞只告警）；缺省=首次启动时间（kv 持久化） */
   acceptanceEnforceSince?: number
+  /** ARCH-02 S6 改案：immutable-accept-release 影子落盘模式（默认 shadow：写 daemon_kv、零写 records、不阻断 CLOSE/验收） */
+  acceptReleaseShadowMode?: 'off' | 'shadow'
   /** 零动作拍 HEARTBEAT 的哨兵单号（contract events.issue 必填——拟稿待批） */
   heartbeatIssue: string
   /** 每拍 activity 翻页上限 */
@@ -301,6 +303,7 @@ export const ENGINE_CONFIG_DEFAULTS: EngineConfig = {
   breakerCooldownMs: 30 * 60_000,
   autoApprove: false,
   acceptanceEnforce: 'off',
+  acceptReleaseShadowMode: 'shadow',
   heartbeatIssue: '-',
   maxActivityPages: 10,
   killGraceMs: 5_000,
