@@ -115,9 +115,10 @@ function clearCheckpoint(ledger: FencedLedger): void {
   ledger.db.prepare('DELETE FROM daemon_kv WHERE key = ?').run(KV_KEY)
 }
 
+/** 检查点读回：缺键/已作废（空串——task-177 §9.3 判负即作废）=null */
 function checkpointOf(ledger: FencedLedger): { seq: number; tip: string; events: number } | null {
   const raw = ledger.kvGet(KV_KEY)
-  return raw === null ? null : (JSON.parse(raw) as { seq: number; tip: string; events: number })
+  return raw === null || raw === '' ? null : (JSON.parse(raw) as { seq: number; tip: string; events: number })
 }
 
 /** healthz 分类（只看链面：tick 前进；now 取摘要自身时钟——新鲜度归读取器的 TTL 用例管） */
@@ -293,7 +294,7 @@ describe('链摘要读取器：检查点缺失 → 后台单飞全量（task-175
     }
   })
 
-  it('无检查点且链已断：后台全量判负并锁存（不写检查点、之后不再启动校验）', async () => {
+  it('无检查点且链已断：后台全量判负并锁存（检查点作废＝空串——下次启动同步全量拒开；之后不再启动校验）', async () => {
     const { ledger, ids } = openWriter('broken-full', 3)
     let now = 2_000_000
     let fullCalls = 0
@@ -312,6 +313,9 @@ describe('链摘要读取器：检查点缺失 → 后台单飞全量（task-175
       expect(broken.error).toContain('store/events-chain:hash-mismatch')
       expect(reader.state()).toMatchObject({ inflight: false, latchedError: broken.error })
       expect(fullCalls).toBe(1)
+      // task-177 §9.3：判负即作废检查点（空串，非缺键）——下次启动检查点缺失 → 同步全量 → 坏链拒开，
+      // 不再「检查点有效 → delta 通过 → 后台判负 → 503 → guardian 重启」循环
+      expect(ledger.kvGet(KV_KEY)).toBe('')
       expect(checkpointOf(ledger)).toBeNull()
       expect(logs.some((l) => l.includes('链全量校验失败（后台；fail-closed 锁存'))).toBe(true)
       expect(chainReasons(broken)).toEqual(['chain-invalid'])

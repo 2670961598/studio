@@ -35,8 +35,12 @@ import { atomicWrite, defaultDaemonConfigPath, defaultDeployRoot, parsePort, par
 
 /** run 面约定（宽限/轮询节拍——与 guardian stopGraceMs 15s 相比收紧：run 是临时面） */
 export const RUN_CONVENTIONS = Object.freeze({
-  /** 就绪窗口（daemon /healthz ∧ chatd health 双绿；对齐 guardian startupGraceMs 60s） */
-  readyTimeoutMs: 60_000,
+  /**
+   * 就绪窗口（daemon /healthz ∧ chatd health 双绿）——与 guardian 启动期最早重启时刻下限同数 240s（task-177，
+   * docs/quality/writer-fencing.md §9.4）：daemon 健康＝后台链全量复核完成，百万行台账上 503 chain-verifying
+   * 可持续「启动段＋22–41s」；60s 窗口会把合法慢启动误判未就绪。干净机器小库秒级就绪（轮询即返回），窗口只是上限。
+   */
+  readyTimeoutMs: 240_000,
   /** 就绪轮询间隔 */
   pollMs: 250,
   /** 单次探针超时（daemon fetch / chatd 两步共用） */

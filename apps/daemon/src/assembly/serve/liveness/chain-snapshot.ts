@@ -28,9 +28,16 @@
  *     运行，交 guardian 重启）；verify-aborted 是「未完成」，永不锁存。
  *   - 检查点 seq 取报告真实链尾 seq（AUTOINCREMENT 可留空洞；旧写法 `seq=行数` 在空洞库上每个 TTL
  *     都判检查点失效→回退全量）。
+ *   - task-177（docs/quality/writer-fencing.md §9.3）：开库若走 `chainVerification='checkpoint-first'` 的 delta
+ *     快路径（`ledger.chainVerification.mode==='delta'`——旧前缀未在本进程复核），boot kick 在 delta 通过后起
+ *     `boot-reverify` 后台全量；复核收尾前视图恒 `ok=false`（healthz 503 `chain-verifying`，不宣 ok）。任何判负
+ *     锁存都**作废检查点**（空串）——下次启动检查点缺失 → 同步全量 → 坏链拒开，杜绝「起得来→判负→重启」循环。
  */
 import {
   CHAIN_VERIFY_BATCH_ROWS,
+  EVENTS_CHAIN_CHECKPOINT_KV_KEY,
+  parseEventsChainCheckpoint,
+  serializeEventsChainCheckpoint,
   verifyEventsChainAsync,
   verifyEventsChainDelta,
   type EventsChainCheckpoint,
@@ -38,8 +45,6 @@ import {
   type FencedLedger,
 } from '@studio-next/store'
 import { DEFAULT_CHAIN_VERIFY_TIMEOUT_MS } from '../lifecycle/limits.ts'
-
-const CHAIN_CHECKPOINT_KV_KEY = 'events.chain.checkpoint'
 /** 链摘要复算节流 TTL（ms） */
 const CHAIN_CACHE_TTL_MS = 120_000
 /** 检查点失效的 subcause（store/events-chain；只有这一类回退全量） */
@@ -79,7 +84,15 @@ export interface ChainSnapshotReaderOptions {
   readonly errorLine?: (line: string) => void
   /** 全量校验器注入（缺省 store verifyEventsChainAsync） */
   readonly verifyFull?: FullChainVerifier
+  /**
+   * task-177：开库 delta 后的后台全量复核（`boot-reverify`）每次收尾的回调（启动归因 `[boot-timing] chain-reverify`；
+   * elapsedMs 自该次全量起算；超时重试的收尾同样回调）。
+   */
+  readonly onReverifySettled?: (outcome: ReverifyOutcome, elapsedMs: number) => void
 }
+
+/** 后台全量复核的收尾形态：verified=通过；failed=判负锁存；timed-out=预算用尽（未得出结论） */
+export type ReverifyOutcome = 'verified' | 'failed' | 'timed-out'
 
 /** 读取器观测面（测试/停机用；探针只调用函数本身） */
 export interface ChainSnapshotReaderState {
@@ -128,24 +141,32 @@ export function createChainSnapshotReader(ledger: FencedLedger, opts: ChainSnaps
   let inflight: { startedAt: number; controller: AbortController; done: Promise<void> } | undefined
   let timedOutAt: number | undefined
   let disposed = false
+  /**
+   * task-177：开库只做了 delta（旧前缀 seq ≤ sinceSeq 未在本进程复核）——boot kick 后须后台全量复核，
+   * 且复核成功前视图恒 ok=false（§9.3）。缺省开库/旧调用方/无此字段的替身＝false，行为与 task-175 逐字相同。
+   */
+  let prefixUnverified = ledger.chainVerification?.mode === 'delta'
 
-  const readChainCheckpoint = (): EventsChainCheckpoint | undefined => {
-    const raw = ledger.kvGet(CHAIN_CHECKPOINT_KV_KEY)
-    if (raw === null || raw === '') return undefined
-    try {
-      const parsed = JSON.parse(raw) as { seq?: unknown; tip?: unknown; events?: unknown }
-      if (typeof parsed.seq !== 'number' || typeof parsed.tip !== 'string' || typeof parsed.events !== 'number') return undefined
-      return { seq: parsed.seq, tip: parsed.tip, events: parsed.events }
-    } catch {
-      return undefined
-    }
-  }
+  const readChainCheckpoint = (): EventsChainCheckpoint | undefined =>
+    parseEventsChainCheckpoint(ledger.kvGet(EVENTS_CHAIN_CHECKPOINT_KV_KEY))
   /** 检查点落盘（主线程串行、fenced 写）：失败只记日志，不阻断探针（下轮仍可 delta 自洽重写） */
   const writeChainCheckpoint = (report: EventsChainReport): void => {
     try {
-      ledger.kvSet(CHAIN_CHECKPOINT_KV_KEY, JSON.stringify({ seq: report.seq, tip: report.tip, events: report.events }))
+      ledger.kvSet(EVENTS_CHAIN_CHECKPOINT_KV_KEY, serializeEventsChainCheckpoint(report))
     } catch (err) {
       errorOut(`[serve] 链检查点写入失败（不阻断探针）：${errorLineOf(err)}`)
+    }
+  }
+  /**
+   * 判负即作废检查点（§9.3）：否则旧前缀真断的库每次启动都「检查点有效 → delta 通过 → 后台判负 → 503 →
+   * guardian 重启」死循环；作废后下次启动检查点缺失 → 同步全量 → 拒开（fail-closed 跨重启）。写失败只记日志
+   * （下次启动仍会经 delta/后台全量判负，不会误宣绿）。
+   */
+  const invalidateCheckpoint = (source: '增量' | '全量'): void => {
+    try {
+      ledger.kvSet(EVENTS_CHAIN_CHECKPOINT_KV_KEY, '')
+    } catch (err) {
+      errorOut(`[serve] 链检查点作废失败（${source}判负已锁存；下次启动仍会判负）：${errorLineOf(err)}`)
     }
   }
   const okSnapshot = (report: EventsChainReport, mode: 'full' | 'delta', sinceSeq: number, checkedAt: number): ChainSnapshot => ({
@@ -159,7 +180,13 @@ export function createChainSnapshotReader(ledger: FencedLedger, opts: ChainSnaps
 
   /** 当前视图：完成态摘要（无则合成「在飞起点」）＋ 在飞/超时标记 */
   const view = (): ChainSnapshot => {
-    const base: ChainSnapshot = settled ?? { ok: false, checkedAt: inflight?.startedAt ?? bootAt }
+    // prefixUnverified：delta 通过只证明「锚点未动＋新增行自洽」——后台全量复核成功前不宣 ok（信息字段保留）
+    const base: ChainSnapshot =
+      settled === undefined
+        ? { ok: false, checkedAt: inflight?.startedAt ?? bootAt }
+        : prefixUnverified && settled.ok
+          ? { ...settled, ok: false }
+          : settled
     return { ...base, verifying: inflight !== undefined, timedOutAt: timedOutAt ?? null }
   }
 
@@ -169,6 +196,11 @@ export function createChainSnapshotReader(ledger: FencedLedger, opts: ChainSnaps
    */
   const startFullVerification = (now: number, reason: string): void => {
     const controller = new AbortController()
+    // task-177：开库 delta 后的复核（及其超时重试）每次收尾都回报——启动归因用
+    const reverify = reason === 'boot-reverify' || prefixUnverified
+    const settleReverify = (outcome: ReverifyOutcome): void => {
+      if (reverify) opts.onReverifySettled?.(outcome, clock() - now)
+    }
     let finish: () => void = (): void => {}
     const done = new Promise<void>((resolve) => {
       finish = resolve
@@ -189,6 +221,7 @@ export function createChainSnapshotReader(ledger: FencedLedger, opts: ChainSnaps
           // 预算用尽：中止（校验器在下一批边界看到信号）。未得出结论——不判链坏；保留上次摘要，退避后重试复核
           controller.abort()
           timedOutAt = clock()
+          settleReverify('timed-out')
           errorOut(`[serve] 链全量校验超时（预算 ${String(budgetMs)}ms）：中止并保留上次摘要，${String(backoffMs)}ms 后重试（task-175）`)
           // 晚到结果不采纳（已被超时裁决取代）：非中止类失败只留日志供排查；挂上处置避免未处理拒绝
           void verifying.then(undefined, (err: unknown) => {
@@ -203,13 +236,17 @@ export function createChainSnapshotReader(ledger: FencedLedger, opts: ChainSnaps
         writeChainCheckpoint(report)
         settled = okSnapshot(report, 'full', 0, now)
         timedOutAt = undefined
+        prefixUnverified = false
+        settleReverify('verified')
         log(`[serve] 链全量校验完成（后台）：events=${String(report.events)} 耗时=${String(clock() - now)}ms；检查点已写回`)
       } catch (err) {
         // 停机中止静默；verify-aborted=未完成，不是链结论（预算路径已在上面裁决）
         if (disposed || subcauseOf(err) === VERIFY_ABORTED) return
         latchedError = errorLineOf(err)
         settled = { ok: false, checkedAt: clock(), error: latchedError }
-        errorOut(`[serve] 链全量校验失败（后台；fail-closed 锁存，重启前不再翻绿）：${latchedError}`)
+        invalidateCheckpoint('全量')
+        settleReverify('failed')
+        errorOut(`[serve] 链全量校验失败（后台；fail-closed 锁存，重启前不再翻绿；检查点已作废——下次启动同步全量、坏链拒开）：${latchedError}`)
       } finally {
         clearTimeout(timer)
         inflight = undefined
@@ -228,6 +265,13 @@ export function createChainSnapshotReader(ledger: FencedLedger, opts: ChainSnaps
         const report = verifyEventsChainDelta(ledger.db, checkpoint)
         writeChainCheckpoint(report)
         settled = okSnapshot(report, 'delta', checkpoint.seq, now)
+        if (prefixUnverified) {
+          // task-177：开库 delta 之后旧前缀未复核 → 起后台全量（复用 §8.1 单飞/预算）；视图保持 ok=false。
+          // delta 通过不能清 timedOutAt（全量超时的退避期须走完），故不走下面的清零。
+          if (timedOutAt === undefined) startFullVerification(now, 'boot-reverify')
+          else if (now - timedOutAt >= backoffMs) startFullVerification(now, 'retry-after-timeout')
+          return view()
+        }
         timedOutAt = undefined
         return view()
       } catch (err) {
@@ -235,7 +279,8 @@ export function createChainSnapshotReader(ledger: FencedLedger, opts: ChainSnaps
           // 新增链行真断/覆盖缺口：立即判负并锁存（fail-closed，不等后台全量；append-only 下不可自愈）
           latchedError = errorLineOf(err)
           settled = { ok: false, checkedAt: now, error: latchedError }
-          errorOut(`[serve] 链增量校验失败（fail-closed 锁存，重启前不再翻绿）：${latchedError}`)
+          invalidateCheckpoint('增量')
+          errorOut(`[serve] 链增量校验失败（fail-closed 锁存，重启前不再翻绿；检查点已作废）：${latchedError}`)
           return view()
         }
       }

@@ -105,7 +105,9 @@
    - 部署前执行 `node scripts/ops/verify-writer-fence-slow-boot.mjs --json`（`ok=true` 且 exit 0）；
    - 部署后经 `deploy.mjs`（默认 `--health-soak-ms 90000`）或 `deploy-health.mjs --wait --soak-ms 90000` 核验同一新 pid 连续 health ok ≥90s（≥2 个完整续期周期）方可宣告成功。
      task-178 注：默认 TTL 120s 下续期周期 40s，第 1/2 次续期落点 40s/80s 均在 90s 窗内；若要覆盖**完整** TTL 窗口须
-     `--health-soak-ms ≥240000`——缺省值上调与 runbook 归 task-177，本单不改部署门禁缺省。
+     `--health-soak-ms ≥240000`。task-177 裁定（§9.4）：门禁缺省 soak **维持 90s**（任务口径「alive soak ≥90s」，
+     下限 90000 fail-closed），新 pid 等待上限另计 240s；覆盖完整 TTL 窗须显式 `--health-soak-ms 240000`（可选，非缺省）；
+     部署窗口内围栏失效行由 daemon 日志扫描兜底（§9.4 第 3 条，命中即回滚）。
 
 > **主表纪律**：`docs/v2/12 §5.3` PRB-14 唯一主表行与 `docs/quality/governance/implementation-registry.json` 的状态升级，
 > 须在代码合入并取得当前 commit 原始日志后由探针收口方同步登记，本设计文档不代行主表改判。
@@ -270,12 +272,13 @@ token 20/21/22…各命自杀一次后被 guardian 拉起），同期 loop-lag �
 | 无结论（从未完成、无在飞/超时；如停机后） | 503 | `chain-unverified` | 如实上报「尚无结论」 |
 | ok 摘要过期（>10min） | 503 | `chain-stale` | 既有语义不变 |
 
-- **与 guardian**：guardian 以 `200 ∧ body.ok===true` 才判健康；无检查点的全量若在启动宽限（`startupGraceMs`
-  缺省 60s、生产 240s）内完成则不计失败。**边界（如实）**：全量耗时超过「宽限末 ＋ 2 次探测（≈30s）」的库在
-  缺省宽限下仍会被 guardian 判失败并重启——这类库须调大 `startupGraceMs` 或接受重启；预算 120s 不改变 guardian
-  行为。进程存活期间心跳与主循环不受在飞校验影响（批间让出），即「探测不再触发失权自杀」。
-- **一次性成本（如实）**：boot 时 `openLedger` 仍**同步**全量校验一次（拒开坏链的 fail-closed 面保留；task-174
-  启动时序不变，此时 API 尚未监听），无检查点时后台再全量一次——只在检查点缺失时发生；空链零让出。
+- **与 guardian**：guardian 以 `200 ∧ body.ok===true` 才判健康；全量若在启动宽限（`startupGraceMs`）内完成则不计
+  失败。**边界（如实）**：全量耗时超过「宽限末 ＋ 连续失败阈值 × 探测间隔」的库仍会被 guardian 判失败并重启；
+  宽限缺省与推导规则见 §9.4（task-177 起 240s）。预算 120s 不改变 guardian 行为。进程存活期间心跳与主循环
+  不受在飞校验影响（批间让出），即「探测不再触发失权自杀」。
+- **一次性成本（task-177 §9 起改）**：boot 时 `openLedger` **缺省模式**仍同步全量校验一次（拒开坏链的 fail-closed
+  面保留；CLI/其他调用方零变化）；常驻 serve 显式走 `chainVerification: 'checkpoint-first'`——检查点有效即只做
+  delta、全量复核转后台（§9.2/§9.3）。检查点缺失时开库同步全量后**写回检查点**，不再后台二次全量；空链零让出。
 
 ### 8.4 变异与测试口径（均已转红后复原）
 
@@ -302,3 +305,246 @@ token 20/21/22…各命自杀一次后被 guardian 拉起），同期 loop-lag �
    首批推迟一个微任务、其后每批让出。让出（`setImmediate`）与围栏心跳定时器同样要等事件循环轮转——纯微任务
    绑定的连续段里二者同等排队，不改变心跳的相对处境；启动即停这类场景里后台校验尚未推进即被 `dispose` 中止
    （无结论、不锁存、不写检查点，下次启动照常重来）。同批负载下「取围栏→post-fence」段时长与接线前无差别。
+
+## 9. 冷启动去阻塞、启动归因与 guardian／部署门禁对齐（task-177）
+
+现场证据（2026-11-30 第二次重部署，`guardian.jsonl`；本地＝UTC+8）：02:31:31 `daemon-start` → 02:32:32 首次
+`health-fail`（`probe-error:fetch failed`＝8788 尚未监听；宽限 60s 刚尽）→ 02:33:12 `health-fail-restart`
+（5 次 × 10s）→ `daemon-kill`（停机宽限 15s 超时）→ `restart-scheduled`。三次 attempt（pid 60443/61382/62141）
+同形，每次进程存活 ≈100.8s 均未监听（60s＋(5−1)×10s）。旧构建冷启动至健康 ≈79s（guardian 拉起）／81s（手动），另有 ≈160s 一次；
+其中已知最大块＝开库同步全量链校验 **40.7s**（§8，117 万行）。处置为外部 `startupGraceMs` 60s→240s——
+宽限只是止血，本单做三件事：把启动耗时**归因到阶段**、把链校验**移出启动关键路径**、让 guardian 与部署门禁
+**按同一组数字对齐**。
+
+### 9.1 归因观测：`[boot-timing]`
+
+- 常驻启动（`runServe`）在关键阶段各打一行 `[boot-timing] <阶段>=<ms>ms（累计 <ms>ms）`（ms 级；自上一阶段
+  起算，累计自进入 `runServe` 起算），源启动后打汇总行 `[boot-timing] 启动汇总：…｜至可服务=<ms>ms`。
+  实现 `apps/daemon/src/assembly/serve/lifecycle/boot-timing.ts`（时钟/日志注入）。
+- 阶段键（稳定、可机读）：
+
+| 键 | 含义 |
+|---|---|
+| `config` | 配置解析＋生命周期限值解析（取围栏之前） |
+| `restart-face` | 受权重启启动面读回 |
+| `company` | 公司目录启动装载（资产/插件同步；未挂公司目录时不出现） |
+| `taiga` | Taiga 启动探针（仅 `platform: taiga`） |
+| `anchors` | 外部锚章程装载 ＋ pre-fence 钩子 |
+| `ledger` | 一行含子项（由 store 开库计时回调上报，各子项另打自己的行）：`writer-lease`（取租约）/`ledger-open`（PRAGMA）/`ledger-migrate`/`chain-verify`；注记 `mode=full\|delta sinceSeq=N` |
+| `takeover` | 在途接管＋重启编排器＋根授予注入 |
+| `runtime` | `buildServeRuntime`（含记录族相位 0 装载）＋根授予无锚判定 |
+| `chain-kick` | 链摘要读取器创建＋boot kick（同步部分只有 kvGet＋一行日志） |
+| `api` | `api.start`（监听＋只读探活） |
+| `post-fence` | post-fence 钩子 |
+| `sources` | 唤起源启动（`sources.startAll`）——不打单独行，由汇总行收口为末项 |
+| `chain-reverify` | 开库 delta 后的后台全量复核收尾时另打一行（耗时＋距启动起点；§9.3） |
+
+- **不含**进程启动到进入 `runServe` 之前的模块装载（node 启动＋原生 type-strip；本机实测 ≈2.0s）——该段由
+  guardian `daemon-start` → API 监听的差值覆盖。
+- 隔离测量脚本 `node scripts/ops/measure-boot-chain.mjs --db <台账路径> [--json]`：源库**只读**（SQLite backup API
+  复制到临时目录再测，不碰源文件、不持写者锁），逐项计时 migrate／同步全量／checkpoint delta／后台分批全量，
+  给行数与 µs/行。基线表见 §9.1.1。
+
+#### 9.1.1 基线（隔离副本实测；`measure-boot-chain.mjs --db <生产台账> --json --read-src`）
+
+生产台账副本（1,178,216 事件／687,058,944 字节／schema v17；node v26.13.1；副本落内部盘临时目录，2026-11-30 06:52）：
+
+| 项 | 实测 | 说明 |
+|---|---|---|
+| 源库复制（只读连接＋backup API） | 7.7s | 源库零写入、零写者锁 |
+| `openLedger` 缺省（同步全量） | **22.58s**＝open 4ms＋migrate 2.5ms＋**chain-verify 22.57s** | 19µs/行；task-175 同机有负载时实测 40.7s（35µs/行）——负载相关，区间 22.6–40.7s |
+| `openLedger checkpoint-first`（检查点有效） | **45ms**＝open 1.6ms＋migrate 0.3ms＋**chain-verify 40ms（delta）** | `mode=delta sinceSeq=1178216`；比缺省快 ≈500×，且不随链长增长 |
+| `verifyEventsChain`（裸连接同步全量） | 22.55s | 与开库分段一致 |
+| `verifyEventsChainDelta`（链尾检查点，零新增行） | 39ms | 开库 delta 段即此 |
+| `verifyEventsChainAsync`（后台分批 1000 行） | 22.33s；事件循环最大停顿 **36ms** | tip 与同步一致；与同步耗时同量级（让出开销可忽略） |
+| 源库顺序读 | 655 MiB/s | 页缓存状态未知，非冷读口径——冷读主因与否须由部署后首个 `[boot-timing]` 判定 |
+| 旧构建冷启动至健康 | ≈79–81s（手动/guardian 拉起），另有 ≈160s 一次 | 减去模块装载 ≈2s 与同步全量 22.6–40.7s：`X`＋`Y` ≈ **36–56s**（尚未分段） |
+| 新构建三次 attempt | >100.8s 均未监听 | guardian 100.8s 即杀（宽限 60s＋4×10s） |
+
+> 记号：`X`＝取租约之前的启动段（`config`…`anchors`），`Y`＝开库之后至 API 监听的启动段（`takeover`…`api`）。
+> 结论：开库去阻塞稳定省下 **22.6–40.7s** 的「至可服务」时间；至健康时刻取决于 `X`/`Y`（§9.3）。
+> `X`/`Y` 的分段数字须由新构建首次部署的 `[boot-timing]` 行回填（本单不部署、不重启生产）。
+
+### 9.2 开库校验模式：`chainVerification`
+
+`openLedger(path, opts?)` 新增显式选项（`packages/store/src/ledger.ts`；`openLedgerWriter` 透传）：
+
+| 模式 | 行为 | 调用方 |
+|---|---|---|
+| `'full'`（**缺省**） | migrate → 空链补链 → **同步全量**（坏链 `CONFIG_INVALID` 拒开）——与 task-175 之前逐字同语义 | CLI／drill／其他 `openLedger` 调用方零变化 |
+| `'checkpoint-first'` | 见下表 | **仅**常驻 serve（`runServe`）显式传入 |
+
+`'checkpoint-first'` 判定（`verifyEventsChainAtOpen`，`packages/store/src/events-chain.ts`；检查点键/编解码单源
+`EVENTS_CHAIN_CHECKPOINT_KV_KEY`／`readEventsChainCheckpoint`，与 §8 读取器共用）：
+
+| 情形 | 开库做什么 | `ledger.chainVerification.mode` |
+|---|---|---|
+| 检查点结构合法 ∧ `verifyEventsChainDelta` 通过 | **只做 delta（毫秒级），不做同步全量** | `'delta'`（`sinceSeq`＝检查点 seq） |
+| 检查点缺失／JSON 损坏 | 同步全量（fail-closed 拒开语义不变）→ 用全量报告**写回检查点** | `'full'` |
+| 检查点在但 delta 抛错（seq 越界／tip 不符／计数不自洽／新增行断链／覆盖缺口） | **回落同步全量＝权威裁决**：坏链拒开；通过则重写检查点 | `'full'` |
+
+安全评估（为何「检查点缺失/失效」不降级为后台）：
+
+1. 检查点有效 ⇒ 旧前缀（seq ≤ 检查点）在**上一进程生命周期内**通过过全量或增量校验，锚点行仍在且哈希一致；
+   本次只省掉「重验未变前缀」，新增链行照常逐行验。旧前缀在本次进程内仍**未复核**——所以读取器必须接着做
+   后台全量，且复核完成前不宣 ok（§9.3）。
+2. 检查点缺失/失效 ⇒ 没有任何「已验证前缀」可依赖（首启／升级后首启／判负锁存后首启）。此时若降级为后台全量，
+   等于让从未验证过的链先服务再判——没有上界依据，不做；保留同步全量（拒开坏链），只在通过后写回检查点，
+   消除 §8「同步全量之后后台再全量一次」的双付。
+3. delta 抛错一律回落同步全量：delta 失败可能是检查点陈旧（无害）也可能是真断链（必须拒开），二者在开库时刻
+   无法区分，交给唯一权威（全量）裁决；**绝不**在 delta 失败后带病返回句柄。
+4. 任何模式下坏链＝拒开（连接关闭＋`[store] events 哈希链校验失败，拒绝打开台账（fail-closed）`），无「降级可用」形态。
+
+### 9.3 开库 delta 之后：后台全量复核与健康语义
+
+读取器（`serve/liveness/chain-snapshot.ts`）按**结构**得知开库只做了 delta（`ledger.chainVerification?.mode === 'delta'`；
+缺省/旧调用方/测试替身无此字段＝不触发，不新增调用方会忘传的选项）：
+
+| 开库结果 | boot kick | healthz（复核完成前） | 复核收尾 |
+|---|---|---|---|
+| `'delta'` | delta 通过 → 写检查点 → 起 `boot-reverify` 后台全量（复用 §8.1 单飞分批＋预算） | **503 `chain-verifying`**（`chain.ok=false`、`chain.verifying=true`；tick 照常前进） | 成功 → 200；超时 → 503 `chain-verify-timeout`（退避后重试，不判链坏）；判负 → 503 `chain-invalid` |
+| `'full'`／缺省 | 检查点已由开库写入 → delta → ok | **200**（本进程已全量校验过，无需复核） | — |
+
+- **不宣 ok**：delta 通过只证明「锚点未动＋新增行自洽」，旧前缀在本进程内尚未复算——复核完成前 `chain.ok=false`。
+  与 §8.3 三态一致（无新鲜 ok 摘要且在飞＝503 `chain-verifying`）；guardian／deploy-health 都只认
+  `200 ∧ ok===true`，故**不会把未复核的链当健康**。
+- **判负即作废检查点**（`EVENTS_CHAIN_CHECKPOINT_KV_KEY` 置空串，fenced 写；写失败只记日志）：否则旧前缀真断的库
+  每次启动都是「检查点有效 → delta 通过 → 后台判负 → 503 → guardian 重启」的死循环；作废后下次启动检查点缺失
+  → 同步全量 → **拒开**（fail-closed 跨重启，进入人工处置而不是起停循环）。delta/全量任何锁存都作废（统一口径）。
+- **收益口径（如实）**：
+  - 可服务时刻（API 监听、入拍、源启动）稳定提前 ≈ 同步全量耗时（本机 40.7s）。
+  - **至健康时刻**：旧＝`X`＋40.7s＋`Y`；新＝`X`＋后台全量与 `Y` 的重叠结果。二者在同一事件循环上交替推进
+    （批间让出）：`Y` 的 IO 等待段可重叠、纯 CPU 段只是交错——收益上限 40.7s（`Y` 足够长），下限 ≈ −让出开销
+    （`Y`≈0 时反而略慢数秒）。**冷启动至健康的真正压缩取决于 `X`/`Y` 的分段归因（§9.1）**，由后续单按
+    `[boot-timing]` 实测处理；本单不宣称至健康时刻的数字收益。
+- 预算/退避/停机语义与 §8.1 完全相同（`verifyTimeoutMs` 缺省 120s、`timedOutAt`、`dispose` 中止）。
+
+### 9.4 guardian 与部署门禁对齐（同一组数字）
+
+**推导规则**：guardian 自 `daemon-start` 起「不健康即重启」的**最早**时刻＝
+`startupGraceMs + (failuresBeforeRestart − 1) × intervalMs`（宽限末首个被计失败，再连败至阈值；探针超时只会
+推后），必须 **≥ 部署门禁 health 等待上限（240s）**——否则合法的慢启动会被 guardian 先杀（本事故：
+60s＋4×10s＝100s 即杀，三次 attempt 同形）。核心纯函数 `startupRestartDeadlineMs(health)`
+（`packages/core/src/survival/guardian.ts`）单源计算，`guardian-start` 日志带 `startupRestartDeadlineMs`，
+运维可从日志直接核对对齐。
+
+- **核心缺省** `startupGraceMs` 60_000 → **240_000**（缺省 60s＋2×15s＝90s < 240s，在 117 万行台账上必然复现
+  本事故；改后 240s＋30s＝270s ≥ 240s）。小库代价仅是「真坏的 daemon 首次重启」晚约 3 分钟，crash-loop 刹车不变。
+  示例配置 `ops/launchd/guardian.example.json`、`ops/multicompany/guardian.example.json` 同步 240000。
+- **宽限不足如实告警**：`scripts/guardian.mjs` 启动时若 `startupRestartDeadlineMs < 240_000`
+  （`STARTUP_RESTART_DEADLINE_FLOOR_MS`，与 `DEPLOY_GATE_FLOOR.healthTimeoutMs` 同值——两处由源码文本用例钉死，
+  改一处必须同改另一处）→ 追加一条 **warn** `guardian-startup-grace-short`（带 `startupRestartDeadlineMs`／`floorMs`）；
+  guardian 照常运行（外部配置不替运维拒启），但部署门禁（下）会拒绝在低于下限的口径下宣称成功。
+- **生产外部配置**（不在仓内）现为 `startupGraceMs=240000, intervalMs=10000, failuresBeforeRestart=5` →
+  280s ≥ 240s ✓；由「临时」转为**长期值**（随台账增长只调大不调小；调整后按上式核对）。
+- **部署门禁**（`scripts/ops/deploy.mjs deploy`，缺省强制；`--relax-gate <原因>` 仅供演练/测试，原因写入 deploy 日志与
+  `state.gate.relaxedReason`；`--skip-restart` 不重启时不校验）：
+  1. **新 pid health 等待上限 ≥240s**（`--health-timeout-ms`，缺省 240000）：语义修正为「等到新 pid 健康为止」的上限，
+     soak 观察窗**另计**（旧实现 soak 挤占同一预算：冷启动 >150s 即 90s soak 必不完 → 必败回滚）；总时长有界
+     ＝上限＋soak＋一个轮询。
+  2. **存活 soak ≥90s**（`--health-soak-ms`，缺省 90000，§7）；覆盖完整 TTL 窗可选 `--health-soak-ms 240000`（非缺省，多花 150s）。
+  3. **部署窗口内无写者围栏失效行**（`--daemon-log <文件|none>`；判定单源 `scanFenceStallLog`／`scanDaemonLogSince`，
+     `scripts/ops/deploy-health.mjs`）：
+     - 只扫**重启前记录的文件偏移之后新增的字节**（历史行不计）；
+     - 缺省自动探测 `~/Library/Logs/studio-next/daemon.log`：存在即扫；不存在＝如实 `fenceLog=unchecked`（不宣 clean）；
+       `none` 关闭（同样 `unchecked`）；显式路径却缺失＝`daemon-log-missing:<路径>` 计入 hits → 判失败（fail-closed）；
+     - `hits`（命中即败：回滚＋exit 4，stderr 打印命中原文）＝`STALL/writer-fence-(expired|stale|rejected|corrupt|missing)`
+       或裸 `writer-fence-(…)`——即 §6 写者围栏**失效类**；
+     - `transients`（只记录、不判败）＝`STALL/writer-lease-held`——旧 daemon drain 中仍持写者租约的**过渡态**，guardian
+       退避重试自愈（717 口径；「新 pid 健康＋soak」本身已证明自愈）；
+     - 不计：`writer-fence-released`（正常停机释放）、`STALL/write-mode-*`、业务事件词 `STALL_SILENT`／`STALL 响置/咬合/收口`。
+  - 落盘：`state.gate = {healthTimeoutMs, soakMs, relaxedReason?}`；`state.health.fenceLog = 'unchecked' | {file, clean,
+    hits: n, transients: n, scannedBytes}`；deploy 日志的失败条目（`health-failed-rollback`）同带 `fenceLog`。
+- `deploy-health.mjs --wait` 独立入口执行同一组下限校验（`validateDeployGate` 单源；低于下限须 `--relax-gate <原因>`；
+  缺省 `--timeout-ms 240000 --soak-ms 90000`）。退出码：**0** 三条全过；**2** 等待上限内新 pid 未健康（`phase=acquire`）；
+  **3** soak 未满/中断（`phase=soak`，`reason=soak-interrupted(pid=…, 原因)`）或 daemon 日志命中围栏失效；**1** 用法或门禁下限错误。
+- `stack run`（`apps/daemon/src/cli/stack/run.ts`）的 `readyTimeoutMs` 同步 240_000（同一组数字）。
+- `startupGraceMs` 是**最后一道**容忍，不替代本单的去阻塞与归因：宽限只决定「杀不杀」，不决定「多久可用」。
+
+### 9.5 慢启动 × guardian 监听模拟（部署前验证）
+
+`node scripts/ops/verify-writer-fence-slow-boot.mjs [--only fence|guardian] [--json]`：`fence`＝原 pre-fence／post-fence
+两场景（task-174）；`guardian`＝新增两场景，**真实起 guardian 子进程**（`scripts/guardian.mjs --config`，隔离临时目录、
+环回临时端口），其 `daemon.command` 指向本脚本自调用的 `--daemon-once` 进程——一个**真 `runServe`**（`apiStart`，
+pre-fence 钩子注入 `delayMs` 慢启动，`tickMs 25`；daemon TTL 固定 30s，不吃 `--ttl-ms`——场景测宽限语义不测 TTL
+竞速，300ms 级 TTL 在并行测试满载下会走与宽限无关的 fail-closed `writer-fence-expired`，§9.7-6），即 guardian 监护的是
+真进程管理＋真 `/healthz`，不是占位进程：
+
+| 场景 | 宽限 | 断言（JSON `scenarios[]`） |
+|---|---|---|
+| `guardian-watching`（宽限覆盖慢启动） | `max(delayMs + 3000ms, 2×校准实测)`（数值不是核心缺省 240s，口径相同＝宽限覆盖慢启动；见下「校准与重试」） | 全程恰 1 次 `daemon-start` 且 pid＝marker pid；**停机请求之前**零 `health-fail`（首次健康前 `healthFailBeforeHealthy` 与健康后 `healthFailWhileHealthy` 皆 0）／`health-fail-restart`／`daemon-stop`／`daemon-kill`／`spawn-error`；首次健康时刻 ≥ `delayMs`（确为慢启动）且 ≤ 宽限；健康后被 guardian 持续探活（interval 50ms）**越过宽限末 ≥400ms** 仍无失败；最后由控制面停机请求优雅收口（`stopReason=stop-request`、`ticks≥1`）；daemon.log 零围栏失效行（`scanFenceStallLog`） |
+| `guardian-too-short`（宽限 0，事故机理） | 0 | `health-fail-restart ≥ 1`、`daemon-stop reason=health-fail:*`、`daemon-start ≥ 2`（退避后重试）、无一进程曾健康（marker `healthyAt=null` 或被杀于模块装载中无 marker） |
+
+- daemon-once 进程健康后驻留到 `max(首次健康+300ms, 启动+宽限+500ms)` 再写停机请求，退出前落 marker
+  （`pid/startedAt/healthyAt/stopWrittenAt/stopReason/ticks/lastError/exitedAt`）供父进程断言。
+- 断言范围到停机请求为止：其后 API 先关、进程 drain（≈2s）期间 guardian 探活失败属预期（watching 配置
+  `failuresBeforeRestart=50`、`stopGraceMs=5000`，避免把自家停机误计为「被 guardian 杀」）；宽限语义与阈值无关。
+  探活超时取核心缺省 5000ms（本场景测宽限语义，不测探活超时；1s 会让满载机器上被饿死的 daemon 产生与宽限
+  无关的瞬态超时）。
+- **校准与重试**（宽限是场景前提，不是被测行为）：先无 guardian 起一次 daemon-once 量「`daemonOnce` 启动 → 首次
+  `/healthz ok`」（`calibratedHealthyAfterMs`＝`healthyAt−startedAt`；`startedAt` 取于 `daemonOnce` 内、静态 import 之后，
+  故只含注入延迟与 boot 各阶段，**不含** node 启动与模块装载——guardian 的宽限却从 spawn 起算，测试须给注入延迟／宽限
+  留出模块装载余量）；首次宽限＝`max(delayMs+3000, 2×校准)`。若运行时负载尖峰使**宽限末 daemon 仍在启动**（尚未健康
+  即被杀，或首次健康前已记 `health-fail`）——这正是宽限不足的真实行为（too-short 场景专门覆盖）——则宽限 ×2 重试，
+  最多 3 次，每次独立现场；最终宽限须精确等于这条链（测试按 `retriedGraces` 复算），其余失败（已健康后被杀／收口
+  异常／围栏行）不重试直接判负。10 核全饱和压测下通过（重试 1–2 次）。
+- 退出码 0＝所选场景全过；1＝任一失败或参数错误。测试 `apps/daemon/test/v2/ops/slow-boot-guardian.test.ts`
+  以 `--only guardian --json --delay-ms 10000` 跑脚本并断言（测试取 10s 注入延迟、不用脚本缺省 700ms，为模块装载
+  留余量；失败时把脚本 stdout/stderr 附在断言信息里）。
+- **耗时实测**（本机 10 核／外置盘）：脚本空载 41s、全量满载 53–58s（watching 满载 53.7s）。测试侧硬杀 200s
+  （按满载上界留 3×，只兜挂死、不是预算）、参数校验 60s、场景用例等待上限随硬杀 +15s（215s）。
+- **与 `vitest.v2.config.ts:32-33`「60s 是上限」的关系**：全局 `testTimeout` 60s 未改。但本单新增的该测试文件两条
+  场景用例带 per-test timeout 215s（`SCENARIO_TIMEOUT_MS`＝硬杀 200s＋15s，第 184／196 行；参数校验用例显式 60s、
+  与全局同值，第 202 行）——per-test 值越过「60s 是上限」口径，动机是让硬杀先于 vitest 超时触发、报错带脚本 stderr
+  而非裸「Test timed out」；**需批示**：保留此例外，或改回 60s 并相应下调硬杀。
+
+### 9.6 测试与变异口径
+
+（本单落盘时的清单；全部 vitest v2，`retry: 0`；变异均为**真实改码→对应用例转红→复原（sha256 核对）**）
+
+- store `packages/store/test/v2/chain/events-chain-open.test.ts`（8）：缺省＝`full` 且坏链拒开；有效检查点 → `delta`
+  （`chain-verify` 段 ≤ 同步全量/20，不做同步全量）且不写全量报告；缺失/损坏/字段错检查点 → 同步全量＋写回检查点
+  （再开即 delta）；陈旧检查点 → delta 覆盖新增行；delta 抛错回落全量（真断链拒开／陈旧重写）；`openLedgerWriter`
+  透传选项与四段计时各恰好一次且有序。
+- daemon `apps/daemon/test/v2/serve/liveness/chain-snapshot-boot.test.ts`（6）：开库 delta → boot kick 即起后台全量恰一次、
+  复核完成前 503 `chain-verifying`（监听壳即时应答 <2s）→ 完成后 200；复核超时 → 503 `chain-verify-timeout`、晚到成功
+  不采纳、退避后重试成功才翻绿；复核判负（旧前缀真断）→ `chain-invalid`＋检查点作废（空串）＋下次 checkpoint-first
+  **拒开**；开库后 delta 判负 → 锁存＋作废；无 `chainVerification` 字段＝task-175 语义逐字不变。
+  `apps/daemon/test/v2/serve/boot-timing.test.ts`（5）：mark 行逐字、external 子项并入、`chain-reverify` 独行、
+  `runServe` 接线（阶段键有序、ledger 行四段开库子项、汇总行）。`chain-snapshot.test.ts`（11）、`lifecycle-limits.test.ts`（11）回归不变。
+- ops `apps/daemon/test/v2/ops/`：`deploy-health.test.ts`（18：下限校验／`--relax-gate` 带原因／等待上限与 soak 分账／
+  `soak-interrupted`／日志扫描 hits 与 transients 分列、`write-mode-*` 不计／transient-only exit 0）；`deploy-window.test.ts`
+  （10：缺省下限 → exit 1 且未 kickstart、树/state 未动；`--relax-gate` 放行且 `state.gate` 落盘；STALL 命中 → exit 4
+  回滚、stderr 只含命中行；transient-only → exit 0 且 `state.health.fenceLog={hits:0, transients:1}`；显式日志缺失 →
+  `daemon-log-missing`）；`guardian.test.ts`（22：缺省 240s＋2×15s＝270s、事故配置＝100s < 下限、非法值回落缺省、
+  `guardian-start` 带 `startupRestartDeadlineMs`、短宽限 warn、三处 240000 下限同值（源码文本钉死））；`slow-boot-guardian.test.ts`（3，§9.5）；
+  `scripts/ops/deploy-multilabel.test.mjs`（`node --test`，2）。邻接回归：`acceptance-timeout.test.ts` 的启动日志源锚随
+  横幅打印点迁到 `serve/lifecycle/boot-banner.ts`（run.ts 为尺寸上限把启动横幅移出；口径不变——日志兜底常量＝gate.ts
+  真源，run.ts 接线 `printBootBanner`）。
+- 变异（9 项，全部转红后复原）：① 去 `checkpoint-first` 分支（改回同步全量）→ store 时间上界／delta／回落用例与 daemon
+  `chain-verifying` 用例红（10 失败）；② 复核期间照宣 ok（`prefixUnverified &&` 去掉）→ 503 用例红（4）；③ 跳过
+  `boot-reverify` → `boot-reverify`／超时／判负用例红（4）；④ 判负不作废检查点 → 两「下次开库拒开」用例红（2）；
+  ⑤ guardian 缺省宽限改回 60_000 → 缺省 deadline 用例红；⑥ run.ts 去掉任一 `boot.mark` → 接线用例红（阶段键缺项）；
+  ⑦ soak 重新挤占等待上限 → 「soak 另计」用例红（2）；⑧ guardian 宽限判定去掉（`if (false)`）→ `guardian-watching`
+  红（daemon 被杀、无 marker）；⑨ `validateDeployGate` 下限去掉 → 下限用例红（deploy-health 2＋deploy-window 1）。
+
+### 9.7 已登记限制
+
+1. 全量复核与开库后启动段在同一事件循环交替推进（§9.3）——真并行需把复核移入 worker 线程（只读连接），本单不做，
+   按实测归因再立项。
+2. `X`/`Y` 分段基线待新构建首次部署的 `[boot-timing]` 行回填；本单不部署、不重启生产。
+3. `chainVerification` 是 store 开库面的加法选项，不属契约/配置冻结面；`daemon.yaml` 不新增键。
+4. `--daemon-log` 缺省路径按 `ops/launchd` 约定；多 label（787）部署各 label 日志不同——未传 `--daemon-log` 且缺省
+   路径不存在时如实 `unchecked`（不宣 clean）；逐 label 显式传入才计入门禁。未提供 `--guardian-config` 联动校验
+   （guardian 外部配置的宽限对齐只由 `guardian-startup-grace-short` warn 与运维核对保证）。
+5. guardian 自身 SIGTERM 不会打断退避 sleep（`restart-scheduled` 的退避走完才退出）；§9.5 的 watching 场景为此把退避
+   设 2s 并在第二次 `daemon-start` 之前停掉 guardian。
+6. **既有负载敏感用例（非本单引入，未改）**：`writer-fence-boot.test.ts` 的 pre-fence 用例以 `writerLeaseTtlMs: 240`
+   跑真 `runServe`，满载时心跳续期晚于 TTL 几毫秒 → `STALL/writer-fence-expired`（fail-closed 语义正确）→ 用例红。
+   A/B 复现（HEAD 导出树 vs 本单工作区，6 个 CPU 占满进程＋14 个并发同参数探针，各两轮）：HEAD 3/14、10/14 失败，
+   工作区 7/14、3/14——同量级，与本单改动无关；单独跑稳定通过。定向套件并行跑 26 文件时偶发（210 用例中此 1 条）。
+   修法归 task-174 测试本身（放大 TTL 或降低并行度），本单不动该 P0 回归用例。
+   同类问题曾出现在本单 harness：全量 `test:v2`（301 文件并行）首跑时 guardian 场景沿用 fence 的 300ms TTL，校准 daemon
+   被同一机理杀死且 45s 内无诊断 → guardian 场景 TTL 改固定 30s（上），校准改为「daemon 提前退出即快速判负并带出
+   marker/输出尾」；全量并行跑偶发的其余负载敏感用例（`guardian.test.ts` 连续失败计数、`kimi-token-injection` ageMs
+   边界）与本单无关、未改。

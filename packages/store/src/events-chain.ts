@@ -36,6 +36,7 @@ import { createHash } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { configInvalid, type EventRecord } from '@studio-next/contract'
 import { rowToEvent, type SqlRow } from './row-helpers.ts'
+import { createKvFace } from './ledger/kv.ts'
 import type { Migration } from './migrations.ts'
 
 /** 链首前驱（首条链行的 prev_hash；64 位 hex 常量，与 SQL 触发器内字面量同源） */
@@ -366,6 +367,79 @@ export function anchorEventsChain(db: DatabaseSync): EventsChainReport {
   const chained = countRows(db, 'events_chain')
   if (chained === 0 && events > 0) backfillEventsChain(db)
   return verifyEventsChain(db)
+}
+
+// —— 链检查点（daemon_kv）编解码＋开库校验模式（task-177；docs/quality/writer-fencing.md §9.2）——
+// 检查点键/形状此前内联于 daemon liveness 读取器（§8）；开库 checkpoint-first 模式与读取器共用，故单源于此。
+
+/** 链检查点 kv 键（daemon_kv；liveness 读取器 §8 与开库 checkpoint-first 模式 §9.2 共用） */
+export const EVENTS_CHAIN_CHECKPOINT_KV_KEY = 'events.chain.checkpoint'
+
+/** 持久形状 `{ seq, tip, events }`（785/175 写法同形）；null/空串/JSON 损坏/字段类型不符 = 无检查点 */
+export function parseEventsChainCheckpoint(raw: string | null | undefined): EventsChainCheckpoint | undefined {
+  if (raw === null || raw === undefined || raw === '') return undefined
+  try {
+    const parsed = JSON.parse(raw) as { seq?: unknown; tip?: unknown; events?: unknown }
+    if (typeof parsed.seq !== 'number' || typeof parsed.tip !== 'string' || typeof parsed.events !== 'number') return undefined
+    return { seq: parsed.seq, tip: parsed.tip, events: parsed.events }
+  } catch {
+    return undefined
+  }
+}
+
+export function serializeEventsChainCheckpoint(checkpoint: EventsChainCheckpoint): string {
+  return JSON.stringify({ seq: checkpoint.seq, tip: checkpoint.tip, events: checkpoint.events })
+}
+
+export function readEventsChainCheckpoint(db: DatabaseSync): EventsChainCheckpoint | undefined {
+  return parseEventsChainCheckpoint(createKvFace(db).kvGet(EVENTS_CHAIN_CHECKPOINT_KV_KEY))
+}
+
+/** 检查点落盘（直写 db；调用方自持写者围栏/租约——openLedger 在 claimWriterFence 之前调用时租约互斥由 pid 保护） */
+export function writeEventsChainCheckpoint(db: DatabaseSync, checkpoint: EventsChainCheckpoint): void {
+  createKvFace(db).kvSet(EVENTS_CHAIN_CHECKPOINT_KV_KEY, serializeEventsChainCheckpoint(checkpoint))
+}
+
+/** 作废检查点（空串＝读取方视为缺失）：判负锁存后调用 → 下次启动检查点缺失 → 同步全量 → 坏链拒开（§9.3） */
+export function invalidateEventsChainCheckpoint(db: DatabaseSync): void {
+  createKvFace(db).kvSet(EVENTS_CHAIN_CHECKPOINT_KV_KEY, '')
+}
+
+/**
+ * 开库链校验模式（§9.2）：
+ *   - `'full'`（**缺省**）：migrate 后同步全量（坏链 CONFIG_INVALID 拒开）——与 task-175 之前逐字同语义；
+ *   - `'checkpoint-first'`（仅常驻 serve 显式传入）：检查点结构合法且 delta 通过 → 只做 delta（毫秒级），
+ *     不做同步全量，旧前缀交 liveness 读取器后台全量复核（复核完成前 healthz 不宣 ok）；检查点缺失/损坏、
+ *     或 delta 抛错（陈旧检查点与新增行真断在开库时刻无法区分）→ 一律回落同步全量＝权威裁决（坏链拒开），
+ *     通过后写回检查点。**任何模式下都不带病返回。**
+ */
+export type EventsChainVerificationMode = 'full' | 'checkpoint-first'
+
+/** 开库校验结论（随 Ledger 句柄返回；`mode='delta'` ⇒ 旧前缀未在本进程复核，读取器据此起后台全量） */
+export interface EventsChainOpenVerification {
+  readonly mode: 'full' | 'delta'
+  /** delta 起算的检查点 seq（full=0） */
+  readonly sinceSeq: number
+  readonly events: number
+  readonly tip: string
+}
+
+export function verifyEventsChainAtOpen(db: DatabaseSync, requested: EventsChainVerificationMode): EventsChainOpenVerification {
+  if (requested === 'checkpoint-first') {
+    const checkpoint = readEventsChainCheckpoint(db)
+    if (checkpoint !== undefined) {
+      try {
+        const report = verifyEventsChainDelta(db, checkpoint)
+        return { mode: 'delta', sinceSeq: checkpoint.seq, events: report.events, tip: report.tip }
+      } catch {
+        // checkpoint-invalid（陈旧，无害）与 uncovered-events/broken-link（真断，须拒开）都交全量裁决
+      }
+    }
+  }
+  const report = anchorEventsChain(db)
+  // checkpoint-first 回落到全量：通过即写回检查点，消除 §8「同步全量之后后台再全量一次」的双付
+  if (requested === 'checkpoint-first') writeEventsChainCheckpoint(db, report)
+  return { mode: 'full', sinceSeq: 0, events: report.events, tip: report.tip }
 }
 
 /**

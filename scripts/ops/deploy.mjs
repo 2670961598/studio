@@ -25,8 +25,8 @@
  *   node scripts/ops/deploy.mjs check  --deploy <部署树> [--state <state.json>] [--json]
  *   node scripts/ops/deploy.mjs deploy --repo <主仓> --deploy <部署树> --ref <commit|ref>
  *        [--state <state.json>] [--label io.studionext.daemon] [--health-url http://127.0.0.1:8788/healthz]
- *        [--node <node>] [--bun <bun>] [--skip-install] [--skip-restart] [--health-timeout-ms 180000]
- *        [--log <deploy.log>] [--json]
+ *        [--node <node>] [--bun <bun>] [--skip-install] [--skip-restart] [--health-timeout-ms 240000]
+ *        [--health-soak-ms 90000] [--daemon-log <daemon.log|none>] [--relax-gate <原因>] [--log <deploy.log>] [--json]
  *   node scripts/ops/deploy.mjs status --deploy <部署树> [--state <state.json>] [--json]
  *
  * 退出码：0=成功；1=用法/配置错误；2=preflight 拒绝（部署树不干净/漂移）；3=部署步骤失败；4=健康检查失败。
@@ -39,7 +39,16 @@ import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 
 import { bunLockSha, installDeps } from './deploy-deps.mjs'
-import { DEFAULT_HEALTH_SOAK_MS, probeDeployHealth, summarizeHealthWait, waitForReplacedDaemon } from './deploy-health.mjs'
+import {
+  DEPLOY_GATE_FLOOR,
+  DEFAULT_HEALTH_SOAK_MS,
+  logFileBytes,
+  probeDeployHealth,
+  scanDaemonLogSince,
+  summarizeHealthWait,
+  validateDeployGate,
+  waitForReplacedDaemon,
+} from './deploy-health.mjs'
 import { baseState, readState, rollbackDeployTree, STATE_SCHEMA, statePathOf, writeState } from './deploy-state.mjs'
 
 export const EXIT = Object.freeze({ ok: 0, usage: 1, preflight: 2, deploy: 3, health: 4 })
@@ -64,8 +73,11 @@ const USAGE = `用法：node scripts/ops/deploy.mjs <check|deploy|status|help> [
   --bun <bun 二进制>         依赖安装用（缺省 bun）
   --skip-install             跳过依赖安装（演练/离线；真实部署不建议）
   --skip-restart             跳过 launchctl 重启（演练）
-  --health-timeout-ms <ms>   等待健康超时（缺省 240000；含慢启动与持续存活观察窗）
-  --health-soak-ms <ms>      新 pid 连续健康观察窗（缺省 90000，≥2 续期周期；0=仅演练/单测跳过）
+  --health-timeout-ms <ms>   新 pid 首次健康的等待上限（缺省 240000，下限 240000；soak 另计——117 万行台账冷启动 79–160s）
+  --health-soak-ms <ms>      新 pid 连续健康观察窗（缺省 90000，下限 90000；≥2 续期周期）
+  --daemon-log <file|none>   部署窗口内扫写者围栏失效行（STALL/writer-fence-*）；缺省 ~/Library/Logs/studio-next/daemon.log
+                             （不存在=unchecked 如实报）；none=关闭
+  --relax-gate <原因>        演练/测试放宽下限（原因落盘 state/日志；生产禁用）
   --log <file>               追加结构化部署日志（JSON lines）
   --json                     stdout 输出 JSON 摘要
 
@@ -97,6 +109,14 @@ class DeployError extends Error {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const nowIso = () => new Date().toISOString()
 const sha256File = (file) => createHash('sha256').update(readFileSync(file)).digest('hex')
+
+/** 缺省 daemon 日志（guardian 把子进程 stdout/stderr 追加到 <logDir>/daemon.log）；不存在 → undefined（如实 unchecked） */
+function defaultDaemonLog() {
+  const home = process.env.HOME
+  if (home === undefined || home === '') return undefined
+  const file = path.join(home, 'Library', 'Logs', 'studio-next', 'daemon.log')
+  return existsSync(file) ? file : undefined
+}
 
 function parseArgs(argv) {
   const command = argv[0]
@@ -426,7 +446,7 @@ async function cmdDeploy(opts) {
   const labelTargets = loadLabelTargets(opts) // null=单 label 兼容路径
   const multilabel = labelTargets !== null
   const targets = multilabel ? labelTargets : [{ label, healthUrl }]
-  const healthTimeoutMs = opts['health-timeout-ms'] === undefined ? 240_000 : Number(opts['health-timeout-ms'])
+  const healthTimeoutMs = opts['health-timeout-ms'] === undefined ? DEPLOY_GATE_FLOOR.healthTimeoutMs : Number(opts['health-timeout-ms'])
   if (!Number.isFinite(healthTimeoutMs) || healthTimeoutMs <= 0) {
     throw new DeployError(EXIT.usage, '--health-timeout-ms 必须是正整数')
   }
@@ -434,6 +454,18 @@ async function cmdDeploy(opts) {
   if (!Number.isFinite(healthSoakMs) || healthSoakMs < 0) {
     throw new DeployError(EXIT.usage, '--health-soak-ms 必须是非负整数')
   }
+  // 门禁下限（task-177；docs/quality/writer-fencing.md §9.4）：fail-closed；放宽必须显式带原因并落盘
+  const relaxGate = typeof opts['relax-gate'] === 'string' && opts['relax-gate'].trim() !== '' ? opts['relax-gate'].trim() : undefined
+  if (opts['skip-restart'] !== true) {
+    const gate = validateDeployGate({ healthTimeoutMs, soakMs: healthSoakMs, ...(relaxGate !== undefined ? { relaxedReason: relaxGate } : {}) })
+    if (!gate.ok) {
+      throw new DeployError(EXIT.usage, `部署门禁下限未满足（fail-closed；task-177）：${gate.violations.join('；')}——演练/测试须显式 --relax-gate <原因>`)
+    }
+  }
+  // daemon 日志围栏失效扫描：缺省自动探测；`none` 关闭；显式路径缺失 → 扫描时判 daemon-log-missing（fail-closed）
+  const daemonLogOpt = typeof opts['daemon-log'] === 'string' && opts['daemon-log'] !== '' ? opts['daemon-log'] : undefined
+  const daemonLog = daemonLogOpt === undefined ? defaultDaemonLog() : daemonLogOpt === 'none' ? undefined : daemonLogOpt
+  const gate = { healthTimeoutMs, soakMs: healthSoakMs, ...(relaxGate !== undefined ? { relaxedReason: relaxGate } : {}) }
   const statePath = statePathOf(opts, deploy)
   const logPath = typeof opts.log === 'string' ? opts.log : ''
   const startedAt = nowIso()
@@ -507,6 +539,7 @@ async function cmdDeploy(opts) {
     depsInstall: deps,
     launchdLabel: multilabel ? null : label,
     launchdLabels: targets.map((target) => target.label),
+    gate,
   }
 
   // ⑥ **state 先写**：部署窗口内 guardian preflight 必须通过（state 已指向新 commit/tree，
@@ -525,6 +558,8 @@ async function cmdDeploy(opts) {
 
   // ⑦ 重启守护核（launchd kickstart -k → guardian 重启；此时 preflight 读到的 state 已是新值）
   //    787 多 label：逐 label kickstart + 逐 health（pid≠各 label 部署前 pid），任一失败=回滚树/state。
+  // 重启前记 daemon 日志偏移：只扫本次部署窗口内新增的行（历史 STALL 行不误判）
+  const daemonLogOffsetBytes = daemonLog !== undefined ? logFileBytes(daemonLog) : 0
   let restart
   if (multilabel) {
     const restarts = []
@@ -546,24 +581,31 @@ async function cmdDeploy(opts) {
     restart = restartGuardian(label, opts)
   }
 
-  // ⑧ 等新 daemon：healthz 200 ∧ ok=true ∧ pid ≠ 部署前 pid，且同新 pid 连续健康满 healthSoakMs
-  //    （缺省 ≥90s / ≥2 续期周期，task-174 门禁：防首探 200 后在续期窗自杀假成功）
+  // ⑧ 等新 daemon：healthz 200 ∧ ok=true ∧ pid ≠ 部署前 pid（healthTimeoutMs 只约束首次健康），且同新 pid
+  //    连续健康满 healthSoakMs（另计；缺省 ≥90s / ≥2 续期周期，task-174 门禁：防首探 200 后在续期窗自杀假成功）；
+  //    再扫 daemon 日志窗口内新增行：写者围栏失效（STALL/writer-fence-*）= 部署失败（task-177 门禁），
+  //    writer-lease-held 过渡态只记不判（guardian 退避自愈，717 口径）。
   let health = { replaced: false, skipped: true, reason: '--skip-restart' }
+  let fenceLog = 'unchecked'
   if (multilabel) {
     if (restart.restarted === true) {
       const labels = {}
       for (const target of targets) {
         const h = await waitForReplacedDaemon({ url: target.healthUrl, previousPid: previousHealthPids?.[target.label] ?? null, timeoutMs: healthTimeoutMs, soakMs: healthSoakMs })
-        labels[target.label] = { ok: h.replaced, pid: h.pid ?? null, previousPid: h.previousPid, waitedMs: h.waitedMs, soakMs: h.soakMs, probes: h.observations.length }
+        labels[target.label] = { ok: h.replaced, pid: h.pid ?? null, previousPid: h.previousPid, waitedMs: h.waitedMs, totalMs: h.totalMs, soakMs: h.soakMs, probes: h.observations.length }
         health = { replaced: false, labels, ...(h.replaced ? {} : { failedLabel: target.label, reason: h.reason }) }
         if (!h.replaced) break
       }
       if (Object.values(labels).every((item) => item.ok === true)) health.replaced = true
+      fenceLog = scanDaemonLogSince(daemonLog, daemonLogOffsetBytes)
     }
   } else if (restart.restarted === true) {
     health = await waitForReplacedDaemon({ url: healthUrl, previousPid: previousHealthPid, timeoutMs: healthTimeoutMs, soakMs: healthSoakMs })
+    fenceLog = scanDaemonLogSince(daemonLog, daemonLogOffsetBytes)
   }
-  if (restart.restarted === true && health.replaced !== true) {
+  const fenceLogSummary = fenceLog === 'unchecked' ? 'unchecked' : { file: fenceLog.file, clean: fenceLog.clean, hits: fenceLog.hits.length, transients: fenceLog.transients.length, scannedBytes: fenceLog.scannedBytes }
+  const fenceBroken = fenceLog !== 'unchecked' && fenceLog.clean !== true
+  if (restart.restarted === true && (health.replaced !== true || fenceBroken)) {
     // 失败处置：回滚部署树到上一 commit 并恢复 state（保持树=state 一致，preflight 可放行旧代码），
     // 绝不留 stale state 让 guardian 无限 fail-closed。
     const rollback = rollbackDeployTree({ repo, deploy, previousState, previousHead, inTree: checkoutCommit, verify: verifyDeployTree, clean: assertClean, entryCheck: requireEntryPoints })
@@ -589,10 +631,19 @@ async function cmdDeploy(opts) {
         )
       }
     }
-    appendDeployLog(logPath, { event: 'health-failed-rollback', summary: multilabel ? JSON.stringify(health.labels ?? {}) : summarizeHealthWait(health), rollback })
+    appendDeployLog(logPath, {
+      event: 'health-failed-rollback',
+      summary: multilabel ? JSON.stringify(health.labels ?? {}) : summarizeHealthWait(health),
+      fenceLog: fenceLog === 'unchecked' ? 'unchecked' : { ...fenceLogSummary, hits: fenceLog.hits },
+      rollback,
+    })
+    const head = fenceBroken
+      ? `部署已切换且新 daemon 已通过健康等待，但 daemon 日志在部署窗口内出现写者围栏失效行（task-177 门禁，fail-closed）：\n  ${fenceLog.hits.join('\n  ')}\n`
+      : `部署已切换但 ${String(healthTimeoutMs)}ms 内未等到「healthz 200∧ok=true∧pid≠部署前 pid」的新 daemon：\n  ${multilabel ? `labels=${JSON.stringify(health.labels ?? {})}` : summarizeHealthWait(health)}\n` +
+        (fenceLog === 'unchecked' ? '' : `  daemon 日志围栏失效扫描：${JSON.stringify(fenceLogSummary)}\n`)
     throw new DeployError(
       EXIT.health,
-      `部署已切换但 ${String(healthTimeoutMs)}ms 内未等到「healthz 200∧ok=true∧pid≠部署前 pid」的新 daemon：\n  ${multilabel ? `labels=${JSON.stringify(health.labels ?? {})}` : summarizeHealthWait(health)}\n` +
+      head +
         (rollback.ok
           ? `已回滚部署树到 ${rollback.commit}${previousState !== null ? '并恢复 state' : '（首次部署：写 failed state；树/state 一致）'}——guardian preflight 将放行旧代码启动。\n`
           : `⚠ 回滚失败（${rollback.error ?? '未知'}）：需人工把部署树/state 恢复一致后再重启守护核。\n`) +
@@ -611,7 +662,17 @@ async function cmdDeploy(opts) {
         ? { ok: false, skipped: true }
         : multilabel
           ? { ok: true, labels: health.labels, deployedCommit: verified.commit }
-          : { ok: true, pid: health.pid, previousPid: health.previousPid, waitedMs: health.waitedMs, soakMs: health.soakMs ?? 0, probes: health.observations.length, deployedCommit: verified.commit },
+          : {
+              ok: true,
+              pid: health.pid,
+              previousPid: health.previousPid,
+              waitedMs: health.waitedMs,
+              totalMs: health.totalMs,
+              soakMs: health.soakMs ?? 0,
+              probes: health.observations.length,
+              deployedCommit: verified.commit,
+              fenceLog: fenceLogSummary,
+            },
   })
   writeState(statePath, state)
   appendDeployLog(logPath, { event: 'deploy-done', ...state })

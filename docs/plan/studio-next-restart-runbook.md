@@ -38,21 +38,43 @@ node apps/daemon/src/index.ts --help
 
 ## 三、健康检查与部署门禁
 
-### 3.1 部署前慢启动验证（writer-fence TTL 门禁，task-174）
+> 依据：`docs/quality/writer-fencing.md` §7（TTL／soak）、§9（冷启动归因／去阻塞／guardian 对齐，task-177）。
+
+### 3.1 部署前慢启动验证（writer-fence TTL 门禁，task-174；guardian 监听场景，task-177）
 ```bash
-# 模拟初始化耗时 >2×TTL（pre-fence 与 post-fence 两阶段），须 ok=true 且 exit 0
+# 模拟初始化耗时 >2×TTL（pre-fence 与 post-fence 两阶段）＋ guardian 监护慢启动 daemon（宽限足够／宽限 0 对照），
+# 须 ok=true 且 exit 0；只跑 guardian 场景加 --only guardian
 node scripts/ops/verify-writer-fence-slow-boot.mjs --json
 ```
+- 场景 `guardian-watching`：真实 guardian 子进程监护真 `runServe` 慢启动 daemon（隔离临时目录／环回临时端口），
+  宽限覆盖慢启动 → 全程恰 1 次 `daemon-start`、停机请求之前零 `health-fail*`／`daemon-stop`、越过宽限末仍被
+  持续探活无失败、最后控制面优雅收口，daemon 日志零 `STALL/writer-fence-*`；
+- 场景 `guardian-too-short`（事故机理对照）：宽限 0 → `health-fail-restart ≥ 1`、`daemon-stop reason=health-fail:*`、
+  重启 ≥ 2 次、无一进程曾健康（证明模拟对宽限敏感，不是恒真断言）。
 
-### 3.2 部署后持续存活判定（≥2 个续期周期 / ≥90s）
-- `deploy.mjs deploy` 默认启用 `--health-soak-ms 90000`（`--health-timeout-ms 240000`）：**同一新 pid** 必须连续满足 `/healthz` 返回 `200` ∧ `ok=true` ∧ `pid ≠ 旧 pid` 满 **≥90s**（期间掉线、503 或重启换 pid 均重置观察窗），才可宣告部署成功；
-- 手工/独立探活校验等价命令：
+### 3.2 部署成功判据（三条同时成立；`deploy.mjs deploy` 缺省强制）
+1. **新 pid health 等待上限 ≥240s**（`--health-timeout-ms`，缺省 240000）：只管「等到 healthz `200 ∧ ok=true ∧
+   pid ≠ 旧 pid`」，soak 另计——117 万行台账冷启动实测 ≈79–160s，旧语义（soak 挤占同一预算）下冷启动 >150s 必败；
+2. **存活 soak ≥90s**（`--health-soak-ms`，缺省 90000）：**同一新 pid** 连续健康满 90s（≈2 个续期周期，task-178
+   TTL 120s）；期间掉线、503 或换 pid 均重置观察窗。覆盖完整 TTL 窗可选 `--health-soak-ms 240000`；
+3. **部署窗口内无写者围栏失效行**：`--daemon-log <文件|none>`（缺省自动探测
+   `~/Library/Logs/studio-next/daemon.log`）自重启前的文件偏移扫描**新增**日志，命中
+   `STALL/writer-fence-(expired|stale|rejected|corrupt|missing)` 即判失败（回滚，exit 4）；`STALL/writer-lease-held`
+   过渡态只记 `transients`（guardian 退避自愈，不判败）。缺省路径不存在或 `none` → `fenceLog=unchecked`（不宣
+   clean）；显式路径缺失 → `daemon-log-missing` 判失败。多 label 部署须逐 label 显式传入。
+
+- 低于下限的演练/测试须显式 `--relax-gate <原因>`（原因写入 deploy 日志与 `state.gate.relaxedReason`）；
+  生产部署**不得**带该参数。
+- 手工/独立探活校验等价命令（同一组下限校验）：
 ```bash
 node scripts/ops/deploy-health.mjs --wait \
   --url http://127.0.0.1:<port>/healthz \
   --previous-pid <oldpid|none> \
-  --soak-ms 90000 --timeout-ms 240000 --json
+  --soak-ms 90000 --timeout-ms 240000 [--daemon-log <daemon.log>] --json
 ```
+exit 0＝三条全过；2＝等待上限内新 pid 未健康（`phase=acquire`）；3＝soak 未满/中断（`phase=soak`）或 daemon 日志
+命中写者围栏失效；1＝用法/下限错误。`state.gate`（`healthTimeoutMs/soakMs/relaxedReason?`）与
+`state.health.fenceLog`（`unchecked` 或 `{file, clean, hits, transients, scannedBytes}`）落盘可核。
 
 ### 3.3 API 读面检查
 ```bash
@@ -63,6 +85,30 @@ curl -s http://127.0.0.1:<port>/api/v1/projects
 ```
 - 以上 4 面应有投影；issues/finance/reports/agentCard 当前 **503**（不得补 0/空冒充）。
 - 触发面 partner/signed 凭据未装配时 **401**；LAN 缺省未开。
+
+### 3.4 guardian 启动宽限（与门禁同一组数字）
+- 规则：`startupGraceMs + (failuresBeforeRestart − 1) × intervalMs ≥ 240s`（guardian 最早杀死慢启动 daemon 的时刻
+  不得早于部署门禁的 health 等待上限）；`guardian-start` 日志的 `startupRestartDeadlineMs` 可直接核对。
+- 核心缺省 `startupGraceMs=240000`（240s＋2×15s＝270s）；生产外部配置（`guardian.json`）240000／10000／5 → 280s ✓。
+  台账增长只调大不调小；调整后按上式核对。guardian 启动时若算得 earliest-restart < 240s，`guardian.jsonl` 追加
+  **warn** `guardian-startup-grace-short`（带 `startupRestartDeadlineMs`／`floorMs`）——guardian 照常监护，但须立即
+  校正外部配置（宽限不足时部署门禁与 guardian 口径不一致）。`stack run` 的 `readyTimeoutMs` 同为 240000。
+- 宽限只是最后一道容忍：新 daemon 在链全量后台复核完成前 `/healthz` 如实 503 `chain-verifying`（不宣 ok），
+  排障先看 daemon.log 的 `[boot-timing]` 行（阶段归因，§9.1），不要靠继续调大宽限掩盖。
+
+### 3.5 冷启动耗时归因（排障入口；基线表见 writer-fencing.md §9.1）
+- daemon.log 每次启动打一组 `[boot-timing]` 行（ms 级）：`config`／`restart-face`／`company`／`taiga`／`anchors`／
+  `ledger`／`takeover`／`runtime`／`chain-kick`／`api`／`post-fence` 各一行（耗时自上一阶段起算、末尾累计），
+  `summary` 行给出「至可服务=<累计>ms」；`ledger` 行括号内并入 store 开库子项 `writer-lease`／`ledger-open`／
+  `ledger-migrate`／`chain-verify` 与 `mode=full|delta`。**不含**进程启动到进入 runServe 的模块装载（本机 ≈2s）。
+  后台全量复核收尾另打 `[boot-timing] chain-reverify=<ms>ms` 独行（在汇总行之后）。
+- 判读：`ledger` 行 `mode=delta` 且 `chain-verify` 为毫秒级 → 检查点路径生效；`mode=full` → 检查点缺失/失效
+  （或 delta 判负回落）走了同步全量，查 `kv` 检查点为何为空；`summary` 大而 `ledger` 小 → 看各阶段行与括号内子项。
+- 只量台账开库（不起 daemon）：`node scripts/ops/measure-boot-chain.mjs --db <ledger.sqlite> [--json] [--read-src]`
+  ——源库只读、经 SQLite backup API 复制到临时隔离副本后测量（生产库可直接传入），输出缺省开库／checkpoint-first／
+  全量／delta／异步分批五行计时与事件数；exit 2＝检查点路径未走 delta（结论不成立，不得据此宣称去阻塞）。
+- 基线表（§9.1）里旧构建冷启动 79–160s 尚有 `X`（取围栏前）／`Y`（开库后至 API 监听）两段未分段：**首次部署含
+  本改动的构建后**，取该次 daemon.log 的 `[boot-timing]` 行回填，不得凭推测填数。
 
 ## 四、停机/回滚
 

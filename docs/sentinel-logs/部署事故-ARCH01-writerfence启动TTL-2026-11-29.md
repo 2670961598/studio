@@ -61,3 +61,34 @@ ARCH-01 新增 writer-fence：daemon 启动时先取得租约（token=1，TTL 30
 - **处置**（设计见 `docs/quality/writer-fencing.md` §7）：默认 TTL 30s→**120s**（周期 40s，容忍约 80s 停顿；env `STUDIO_WRITER_LEASE_TTL_MS` 30_000..600_000，非法/越界拒启）；续期**瞬时类**失败短退避重试 1 次（裁决类仍立即 fail-closed）；停机 `stop()` 加总超时 15s（env `STUDIO_SHUTDOWN_TIMEOUT_MS` 5_000..120_000）超时 `exit(3)` 强退。
 - **上文结论修正**：task-174 P0 修复说明第 1 条「保持默认 30s TTL」仅对**启动期**成立——时序修复不回退；运行期默认 TTL 由本单调为 120s，过期 fail-closed 语义不变。
 - **残余风险**：拍内（tick 自身）挂死不在停机超时范围；guardian `stopGraceMs` 15s 与停机超时竞速（托管下通常 SIGKILL 先到）；deploy soak 90s 在 120s TTL 下仅覆盖 2 个续期周期（完整窗需 ≥240s，归 task-177）。
+
+## 补注：task-177 落地（2026-11-30；代码与文档在工作区，**未部署、未重启生产**）
+设计见 `docs/quality/writer-fencing.md` §9，部署口径见 `docs/plan/studio-next-restart-runbook.md` §三。
+- **归因（隔离副本实测，生产库只读经 SQLite backup API 复制；`node scripts/ops/measure-boot-chain.mjs --db …`）**：
+  台账 687MB／1,178,216 事件／v17。`openLedger` 缺省 **22.58s**＝open 4ms＋migrate 2.5ms＋**同步全量链校验
+  22,570.9ms（19µs/行）**；`checkpoint-first` **45.4ms**（delta 40ms，`mode=delta`）≈500×；异步分批全量 22.3s，
+  最大事件循环停顿 36ms。旧构建冷启动 79–81s（一次 ≈160s）扣掉开库 ≈22s 后仍有 **36–56s 未归因**（取围栏前的 X 段、
+  开库后的 Y 段）——本单加的 `[boot-timing]` 逐阶段日志要**新构建首次部署**才有实测行，届时回填 §9.1 基线表，
+  不得推测填数。
+- **去阻塞（§9.3）**：serve 启动开库走 `chainVerification: 'checkpoint-first'`——检查点有效 → delta 毫秒级开库、
+  **不做同步全量**；随后后台全量复核（复用 task-175 读取器），复核完成前 `/healthz` 如实 **503 `chain-verifying`**，
+  完成后 200；复核判负 → `chain-invalid`＋作废检查点＋下次启动**拒开**（fail-closed 跨重启）。检查点缺失／损坏／delta
+  判负 → 回落**同步全量**（旧语义）并写回检查点。CLI 与其他 `openLedger` 调用方缺省 `full` 不变。诚实口径：
+  「可服务」提前 ≈ 同步全量耗时（本机 22s），「健康」提前有限（复核与启动段共用事件循环；worker 线程复核记 §9.7 后续）。
+- **门禁对齐（§9.4）**：`startupGraceMs + (failuresBeforeRestart−1)×intervalMs ≥ 240s`。核心缺省 240000（270s）；生产
+  外部配置 240000／10000／5 → 280s，由「临时值」转**长期值**（台账增长只调大不调小）；不足记 warn
+  `guardian-startup-grace-short`。deploy-health 下限：新 pid 等待上限 240000（soak 另计，不再挤占同一预算）＋soak
+  90000（缺省维持 90s，§7 task-177 裁定；覆盖完整 TTL 窗可显式 `--health-soak-ms 240000`）＋部署窗口 daemon 日志
+  扫描（`STALL/writer-fence-*` 命中即回滚，`writer-lease-held` 只记 transients）；低于下限须 `--relax-gate <原因>`
+  （生产禁用）。`stack run` readyTimeoutMs 240000。
+- **慢启动 × guardian 模拟（§9.5）**：`verify-writer-fence-slow-boot.mjs` 新增两场景（真 guardian 子进程监护真
+  `runServe`）：宽限覆盖慢启动 → 全程恰 1 次 daemon-start、停机前零 health-fail、越过宽限末仍被探活、控制面优雅收口；
+  宽限 0（事故机理）→ health-fail-restart、杀、退避重启、无一进程曾健康。
+- **验证**：定向＋邻接 vitest 26 文件／210 用例（本单用例全绿；`writer-fence-boot` pre-fence 1 条为既有负载敏感用例，
+  A/B 证明与本单无关、单跑稳定通过，见 §9.7-6）；全量 `test:v2` 301 文件／3484 用例：3480 过，4 败均在本单未改文件
+  （同上 pre-fence 1 条、`kimi-token-injection` ageMs 边界 1 条——并行满载敏感，单跑过；`seatbelt-company-roots` 2 条——
+  本会话文件沙箱拒写仓外临时目录 EPERM，环境因素）。变异 9 项（改回同步全量／复核期间宣 ok／跳过复核／判负不作废
+  检查点／宽限缺省回 60s／guardian 不认宽限／soak 挤占上限／去门禁下限／run.ts 去计时标记）全部转红后复原；
+  typecheck／typecheck:v2／boundaries／v0-doc-check／spec-admission／`node --check` 全过。
+- **重部署**：按 runbook §三执行——部署前 `verify-writer-fence-slow-boot.mjs --json` ok；部署后门禁三条件同时成立
+  （新 pid ≤240s 健康、同一 pid soak ≥90s、窗口内无围栏失效行）才宣告成功；用该次 `[boot-timing]` 行回填 X／Y。

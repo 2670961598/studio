@@ -153,6 +153,7 @@ export type { Migration } from './migrations.ts'
 
 // 台账句柄与读写面
 export { openLedger } from './ledger.ts'
+export type { OpenLedgerOptions, OpenLedgerTimingPhase, OpenLedgerTimingSink } from './ledger.ts'
 export type { AppendResult, BudgetListQuery, BudgetScope, CompanySyncResult, DumpResult, EventQuery, InsertCandidateResult, Ledger, PersonnelTimelineEntry } from './ledger.ts'
 
 // WriterLease + FenceToken 跨进程写围栏（PB-5 / PRB-14 + ARCH-01 / P0-07）：
@@ -481,7 +482,17 @@ export {
   verifyEventsChain,
   verifyEventsChainAsync,
   verifyEventsChainDelta,
+  // task-177：链检查点单源编解码＋开库校验模式（docs/quality/writer-fencing.md §9.2/§9.3）
+  EVENTS_CHAIN_CHECKPOINT_KV_KEY,
+  invalidateEventsChainCheckpoint,
+  parseEventsChainCheckpoint,
+  readEventsChainCheckpoint,
+  serializeEventsChainCheckpoint,
+  verifyEventsChainAtOpen,
+  writeEventsChainCheckpoint,
   type EventsChainCheckpoint,
+  type EventsChainOpenVerification,
   type EventsChainReport,
+  type EventsChainVerificationMode,
   type VerifyEventsChainAsyncOptions,
 } from './events-chain.ts'

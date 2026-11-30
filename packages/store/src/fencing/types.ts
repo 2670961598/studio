@@ -10,7 +10,8 @@
  * 版本（复用既有的 daemon_kv 表持久化单调 FenceToken，LATEST_VERSION 不变）。
  */
 import type { DatabaseSync } from 'node:sqlite'
-import type { Ledger } from '../ledger.ts'
+import type { Ledger, OpenLedgerTimingPhase } from '../ledger.ts'
+import type { EventsChainVerificationMode } from '../events-chain.ts'
 
 /** daemon_kv 保留键：持久化当前权威写者代次（禁止外部经 kvSet 直接覆盖） */
 export const WRITER_FENCE_KV_KEY = '__writer_fence__'
@@ -77,6 +78,13 @@ export interface OpenLedgerWriterOptions {
   readonly isPidAlive?: (pid: number) => boolean
   /** 写者 pid 覆盖（仅测试同进程模拟双 daemon 实例用；缺省 process.pid） */
   readonly pid?: number
+  /**
+   * 开库事件链校验模式透传（task-177；docs/quality/writer-fencing.md §9.2）：缺省 `'full'`＝同步全量（拒开坏链）；
+   * 常驻 serve 传 `'checkpoint-first'`＝检查点有效即 delta，全量复核转 liveness 后台（复核完成前不宣 ok）。
+   */
+  readonly chainVerification?: EventsChainVerificationMode
+  /** 开库分段计时回调（含 `'writer-lease'` 取租约段；缺省不调用——零输出变化） */
+  readonly onTiming?: (phase: OpenLedgerTimingPhase | 'writer-lease', ms: number) => void
 }
 
 /** 受跨进程围栏保护的台账句柄（extends Ledger：既有调用方零改动兼容） */

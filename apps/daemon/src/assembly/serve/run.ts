@@ -27,7 +27,6 @@ import { writeExitMarkOnStop } from '../../control/restart/checkpoint.ts'
 import { orphanSweepDue, type OrphanRecoveryResult } from '../../engine/recovery/orphan-recovery.ts'
 import type { TickReport } from '../../engine/tick-report/types.ts'
 import { takeOverRunningWorkRecords } from '../../engine/harvest/inflight-takeover.ts'
-import { ACCEPTANCE_GATE_TIMEOUT_MS } from '../../engine/gate.ts'
 import { holdLaneBusyLinesOf, holdQuotaLinesOf, noopAggregatedLinesOf, renderTick } from '../render/tick.ts'
 import { DEMO_SNAPSHOT } from '../demo/demo-snapshot.ts'
 import { loadCompanyAtBoot } from '../assets/boot.ts'
@@ -35,7 +34,7 @@ import { wirePlatform } from '../platform/wire.ts'
 import type { MatrixHrFace } from '../../engine/hrsync/hrsync.ts'
 import type { NotifyBroadcastFace } from '../../engine/notify/broadcast.ts'
 import type { MatrixRoomFace, MatrixRoomFaceContext } from '../../engine/rooms/room-duty.ts'
-import { parseDaemonConfig, type ServeConfig } from './config.ts'
+import { parseDaemonConfig } from './config.ts'
 import { buildServeRuntime } from './runtime.ts'
 import type { ChatdSourceFactory } from './chatd-mention-source.ts'
 import type { SecretDeclarationInput } from '../trust/wire.ts'
@@ -46,6 +45,8 @@ import { resolveRootGrantAbsenceState } from './root-grant-absence-state.ts'
 import { anchorGrantForInjection, loadRootGrantFromAnchors } from '../records/anchor-grant.ts'
 import { CHAIN_MAX_AGE_MS, createChainSnapshotReader } from './liveness/chain-snapshot.ts'
 import { createFenceRetryAudit } from './lifecycle/fence-retry-audit.ts'
+import { createBootTimer } from './lifecycle/boot-timing.ts'
+import { printBootBanner } from './lifecycle/boot-banner.ts'
 import {
   CHAIN_VERIFY_TIMEOUT_ENV,
   resolveChainVerifyTimeout,
@@ -55,11 +56,6 @@ import {
   WRITER_LEASE_TTL_ENV,
 } from './lifecycle/limits.ts'
 import { withShutdownDeadline } from './lifecycle/shutdown-deadline.ts'
-
-/** runServe 启动日志的闸门形态（buildServeRuntime 同判据：acceptance 配置给定=真单模式） */
-function realGateMode(config: ServeConfig): boolean {
-  return config.acceptance !== undefined
-}
 
 /** 常驻主循环结果（exit code 由调用方定：signal=0；error=1；restart=0；restart-failed=1） */
 export interface ServeResult {
@@ -122,6 +118,9 @@ export async function runServe(
   configPath: string,
   opts?: RunServeOpts,
 ): Promise<ServeResult> {
+  // —— 启动阶段归因（task-177；docs/quality/writer-fencing.md §9.1）：关键阶段各打一行 [boot-timing]（ms 级），
+  //    源启动后打汇总行「至可服务」——冷启动耗时可按阶段归因，不再只有「开库全量」一块有数字。
+  const boot = createBootTimer()
   const config = parseDaemonConfig(readFileSync(path.resolve(configPath), 'utf8'))
   const rootDirAbs = path.resolve(config.rootDir)
   // —— 生命周期限值（task-178；docs/quality/writer-fencing.md §7.1/§7.3/§8）：写者围栏 TTL、停机总超时与
@@ -129,10 +128,12 @@ export async function runServe(
   const writerLeaseTtl = resolveWriterLeaseTtl({ optsValue: opts?.writerLeaseTtlMs, envValue: process.env[WRITER_LEASE_TTL_ENV] })
   const shutdownTimeout = resolveShutdownTimeout({ optsValue: opts?.shutdownTimeoutMs, envValue: process.env[SHUTDOWN_TIMEOUT_ENV] })
   const chainVerifyTimeout = resolveChainVerifyTimeout({ optsValue: opts?.chainVerifyTimeoutMs, envValue: process.env[CHAIN_VERIFY_TIMEOUT_ENV] })
+  boot.mark('config')
   // —— 受权重启启动面（studio-dev-504 S3/S5；编排体=assembly/serve/restart/orchestrator.ts）：
   //    上一命 last-exit/checkpoint 读回（仅开面时）+ 部署面预登记授权装载——须在
   //    openLedgerWriter **之前**（坏授权文件在拿写者围栏前拒启，与原内联实现同序）。
   const restartStartup = readRestartStartupFace(config, rootDirAbs)
+  boot.mark('restart-face')
 
   let stopped = false
   let stopReason: ServeResult['stopReason'] = 'signal'
@@ -157,6 +158,7 @@ export async function runServe(
   try {
     if (config.companyDir !== undefined) {
       snapshot = await loadCompanyAtBoot({ companyDir: config.companyDir, rootDir: rootDirAbs, log: (line) => console.log(line), onRefuse: () => {}, ...(config.agentYaml !== undefined ? { agentYaml: config.agentYaml } : {}) })
+      boot.mark('company')
     }
     if (config.platform === 'taiga') {
       try {
@@ -168,19 +170,27 @@ export async function runServe(
           `${err instanceof Error ? err.message : String(err)}`,
         )
       }
+      boot.mark('taiga')
     }
     anchorGrant = loadRootGrantFromAnchors({
       ...(config.companyDir !== undefined ? { companyDir: config.companyDir } : {}),
       log: (line) => console.log(line),
     })
     await opts?.onBootPhase?.('pre-fence')
+    boot.mark('anchors')
     if (stopped) {
       detachSignals()
       return { ticks: 0, stopReason: 'signal' }
     }
     // 台账写者围栏（PB-5 / PRB-14 + ARCH-01 + task-174）：非台账慢初始化完成后再取
     // `<db>.writer.lock` 与单调递增 FenceToken，并立即启动后台续期心跳（每 TTL/3 续期）。
-    ledger = openLedgerWriter(path.resolve(config.db), undefined, { ttlMs: writerLeaseTtl.valueMs })
+    ledger = openLedgerWriter(path.resolve(config.db), undefined, {
+      ttlMs: writerLeaseTtl.valueMs,
+      // task-177（§9.2）：检查点有效 ⇒ 开库只做 delta（不做同步全量），旧前缀由 liveness 读取器后台全量复核
+      chainVerification: 'checkpoint-first',
+      onTiming: boot.external,
+    })
+    boot.mark('ledger', `mode=${ledger.chainVerification.mode} sinceSeq=${String(ledger.chainVerification.sinceSeq)}`)
   } catch (err) {
     detachSignals()
     throw err
@@ -218,6 +228,7 @@ export async function runServe(
         ? `[serve] 在途接管（R-B）：${takeover.takenOver} 条前命孤儿 running 工位收口 interrupted（${takeover.items.map((i) => `${i.issue}#att${i.attempt}`).join('、')}）——接管≠收割（四要件无据不判）；重派走新 attempt、预算沿用未结预留；会话归档同体收口 ${takeover.sessionsClosed} 条${takeover.sessionProblems.length > 0 ? `（问题 ${takeover.sessionProblems.length} 条：${takeover.sessionProblems[0]}）` : ''}`
         : '[serve] 在途接管（R-B）：0 条前命孤儿 running 工位（无在途账待接管）',
     )
+    boot.mark('takeover')
     restart = new RestartOrchestrator({
       config,
       ledger,
@@ -245,6 +256,7 @@ export async function runServe(
     })
     // —— 根授予无锚启动判定（studio-dev-707 段1；docs/v2/03 §3.1.1）：必须在 records 相位 0 装载后读 ——
     resolveRootGrantAbsenceState({ config, ledger, log: (line) => console.log(line) })
+    boot.mark('runtime')
   } catch (err) {
     fenceHeartbeat.stop()
     ledger.close()
@@ -256,8 +268,13 @@ export async function runServe(
   //    全量校验后台单飞分批（store verifyEventsChainAsync，批间让出），不压 /healthz 处理链与围栏心跳。
   //    boot 主动 kick：无检查点的全量在 guardian 启动宽限内起跑，不等首个被计失败的探测。kick 的同步部分
   //    只有检查点 kvGet 与一行日志（校验首批推迟一个微任务；让出与心跳定时器同等等事件循环轮转——§8.5-4）。
-  const readChainSnapshot = createChainSnapshotReader(ledger, { verifyTimeoutMs: chainVerifyTimeout.valueMs })
+  const readChainSnapshot = createChainSnapshotReader(ledger, {
+    verifyTimeoutMs: chainVerifyTimeout.valueMs,
+    // task-177：开库 delta 后的后台全量复核收尾 → [boot-timing] chain-reverify（启动归因）
+    onReverifySettled: (outcome, ms) => boot.external('chain-reverify', ms, `boot-reverify=${outcome}`),
+  })
   readChainSnapshot()
+  boot.mark('chain-kick')
   // 停机总超时强退（task-178，docs/quality/writer-fencing.md §7.3）：stop 整体包裹预算——期限内返回=原路径
   // 逐字不变；超时=打日志+强退（exit 3），不走「已优雅关闭」/回执。编排器经 bindRuntime 拿到同一包裹。
   const stop = withShutdownDeadline(async () => {
@@ -290,27 +307,15 @@ export async function runServe(
     console.log(`[serve] 残留停机请求已去重（id=${residualStop.id}，daemon_kv 读回——DEV-41）：不当新请求消费，正常起拍`)
   }
 
-  console.log(`[serve] studio-next daemon 启动（company=${config.company} platform=${config.platform} db=${path.resolve(config.db)} tickMs=${config.tickMs}${config.jobs ? ` jobs=on pollMs=${config.jobPollMs}` : ''}）`)
-  const stackMode =
-    config.platform === 'localfile'
-      ? `LocalFile 平台（${path.resolve(config.platformDir ?? path.join(config.rootDir, 'platform'))}）`
-      : config.platform === 'taiga'
-        ? `Taiga 平台（${config.taigaUrl ?? '?'} 项目=${config.taigaProject ?? '?'} 实体=${config.taigaEntity ?? 'userstory'}）`
-        : 'fake 平台（demo）'
-  const execMode = config.agentYaml !== undefined ? `真 executor（agent.yaml=${config.agentYaml}）` : 'fake executor（demo）'
-  const gateMode = realGateMode(config) ? '真验收闸门（冻结验收命令真执行）' : '占位闸门（exit0 模拟）'
-  console.log(`[serve] 栈形态：${stackMode} + ${execMode} + ${gateMode}（边界见 src/assembly/serve.ts 头注）`)
-  // 验收闸门超时（task-138）：公司级生效值一行可核对——值面单源（缺省=engine/gate.ts 常量，
-  // 配置=daemon.yaml acceptanceTimeoutMs；装配面 runtime.ts 双消费，见 docs/quality/验收超时配置与调优.md）
-  console.log(
-    `[serve] 验收闸门超时=${config.acceptanceTimeoutMs ?? ACCEPTANCE_GATE_TIMEOUT_MS}ms（来源=${config.acceptanceTimeoutMs !== undefined ? 'daemon.yaml' : '缺省'}）`,
-  )
-  // 生命周期限值（task-178／175）：生效值与来源一行可核对（TTL：opts>env STUDIO_WRITER_LEASE_TTL_MS>缺省；
-  // 停机总超时：opts>env STUDIO_SHUTDOWN_TIMEOUT_MS>缺省 15s；链全量校验预算：opts>env
-  // STUDIO_CHAIN_VERIFY_TIMEOUT_MS>缺省 120s；docs/quality/writer-fencing.md §7/§8）
-  console.log(
-    `[serve] 生命周期限值：写者围栏 TTL=${String(writerLeaseTtl.valueMs)}ms（来源=${writerLeaseTtl.source}；续期周期=${String(fenceHeartbeat.intervalMs)}ms）｜停机总超时=${String(shutdownTimeout.valueMs)}ms（来源=${shutdownTimeout.source}；超时强退 exit=3）｜链全量校验预算=${String(chainVerifyTimeout.valueMs)}ms（来源=${chainVerifyTimeout.source}；后台分批，超时不判链坏）`,
-  )
+  printBootBanner({
+    config,
+    dbPath: path.resolve(config.db),
+    chainOpenMode: ledger.chainVerification.mode,
+    writerLeaseTtl,
+    renewIntervalMs: fenceHeartbeat.intervalMs,
+    shutdownTimeout,
+    chainVerifyTimeout,
+  })
   let ticks = 0
   let lastReport: TickReport | undefined
   let lastTickAt: number | null = null
@@ -399,6 +404,7 @@ export async function runServe(
       `CONFIG_INVALID：对外 API 启动/探活失败（apiPort=${String(config.apiPort ?? 0)}）：${err instanceof Error ? err.message : String(err)}`,
     )
   }
+  boot.mark('api')
   try {
     await opts?.onBootPhase?.('post-fence')
   } catch (err) {
@@ -407,11 +413,13 @@ export async function runServe(
     detachSignals()
     throw err
   }
+  boot.mark('post-fence')
   // 唤起源统一启动（22-§一）：各源 start(emit)——emit 统一进引擎 ingest 队列，
   // 下一拍 state-diff 前消费；单源启动异常由注册表隔离（捕获+计数+继续，src/engine/sources.ts）
   sources.startAll((intent) => {
     engine.ingest([intent])
   })
+  boot.summary()
 
   // 孤儿扫描观测（boot 838 + 运行期周期扫描共用）：回退明细与失败明细都可见，不静默。
   const reportOrphanSweep = (label: string, orphan: OrphanRecoveryResult): void => {

@@ -8,7 +8,10 @@
  *   ② health 失败（旧 pid 一直挡/永不换新）→ 回滚部署树到上一 commit + 恢复 state（树/state
  *      一致，preflight 可放行旧代码），exit 4 且报错含「daemon 可能已停」恢复步骤；
  *   ③ 部署树与 state 漂移（事故后的残留态）→ 拒绝重启（fail-closed）并给恢复指令；
- *   ④ `invokedDirectly` 在 /tmp（macOS=/private/tmp 符号链接）下仍能执行（realpath 归一）。
+ *   ④ `invokedDirectly` 在 /tmp（macOS=/private/tmp 符号链接）下仍能执行（realpath 归一）；
+ *   ⑤ 部署门禁（task-177；docs/quality/writer-fencing.md §9.4）：下限 fail-closed（health 等待上限 ≥240s、soak ≥90s，
+ *      放宽须 --relax-gate <原因> 且落盘 state.gate）；--daemon-log 扫部署窗口内新增行——写者围栏失效
+ *      （STALL/writer-fence-*）→ exit 4 回滚并打印命中行；writer-lease-held 过渡态只记不判；显式路径缺失 → exit 4。
  *
  * 说明：真机重启由 Lead 部署窗口执行（717 流程要求）；本测试用 fake launchctl + 假 healthz
  * 服务器复现窗口时序，不触 live daemon。
@@ -16,7 +19,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -155,12 +158,13 @@ exit 0
   return { binDir, markerDir }
 }
 
-/** 假 healthz：前 switchAfter 次返回 oldPid，之后返回 newPid（neverSwitch=true 恒旧） */
-function startHealthServer(options: { oldPid: number; newPid: number; switchAfter?: number; neverSwitch?: boolean }): Promise<string> {
+/** 假 healthz：前 switchAfter 次返回 oldPid，之后返回 newPid（neverSwitch=true 恒旧）；onHit：第 n 次请求时的注入钩子 */
+function startHealthServer(options: { oldPid: number; newPid: number; switchAfter?: number; neverSwitch?: boolean; onHit?: (hit: number) => void }): Promise<string> {
   let hits = 0
   const switchAfter = options.switchAfter ?? 1
   const server = createServer((_req, res) => {
     hits += 1
+    options.onHit?.(hits)
     const pid = options.neverSwitch === true || hits <= switchAfter ? options.oldPid : options.newPid
     res.setHeader('content-type', 'application/json')
     res.end(JSON.stringify({ ok: true, pid }))
@@ -172,6 +176,7 @@ function startHealthServer(options: { oldPid: number; newPid: number; switchAfte
 }
 
 interface DeployEnv {
+  root: string
   repo: string
   deploy: string
   statePath: string
@@ -188,7 +193,10 @@ interface DeployEnvWithHealth extends DeployEnv {
   healthUrl: string
 }
 
-async function buildEnv(label: string, health: { oldPid: number; newPid: number; switchAfter?: number; neverSwitch?: boolean }): Promise<DeployEnvWithHealth> {
+async function buildEnv(
+  label: string,
+  health: { oldPid: number; newPid: number; switchAfter?: number; neverSwitch?: boolean; onHit?: (hit: number) => void },
+): Promise<DeployEnvWithHealth> {
   const root = tempRoot()
   const { repo, base } = initRepo(root)
   const baseTree = git(repo, 'rev-parse', `${base}^{tree}`)
@@ -199,10 +207,14 @@ async function buildEnv(label: string, health: { oldPid: number; newPid: number;
   seedState(statePath, deploy, base, baseTree)
   const { binDir, markerDir } = installFakeLaunchctl(root, deploy, statePath)
   const healthUrl = await startHealthServer(health)
-  return { repo, deploy, statePath, binDir, markerDir, base, baseTree, next: nextInfo.commit, nextTree: nextInfo.tree, healthUrl }
+  return { root, repo, deploy, statePath, binDir, markerDir, base, baseTree, next: nextInfo.commit, nextTree: nextInfo.tree, healthUrl }
 }
 
-function runDeploy(env: DeployEnvWithHealth, timeoutMs = '5000') {
+/**
+ * 测试用小窗口：显式 --relax-gate test（原因落盘）、--daemon-log none（不触本机生产 daemon 日志）；
+ * extra 追加在后（可覆盖 --daemon-log）；relax=false 用于下限用例。
+ */
+function runDeploy(env: DeployEnvWithHealth, timeoutMs = '5000', extra: string[] = [], options: { relax?: boolean } = {}) {
   return runAsync(
     process.execPath,
     [
@@ -223,6 +235,10 @@ function runDeploy(env: DeployEnvWithHealth, timeoutMs = '5000') {
       timeoutMs,
       '--health-soak-ms',
       '0',
+      ...(options.relax === false ? [] : ['--relax-gate', 'test']),
+      '--daemon-log',
+      'none',
+      ...extra,
       '--json',
     ],
     REPO_ROOT,
@@ -289,6 +305,85 @@ describe('部署窗口顺序（717 事故回归：state-first）', () => {
     expect(git(env.deploy, 'rev-parse', 'HEAD')).toBe(env.next)
     expect(readJson(env.statePath).targetCommit).toBe(env.base)
   }, 30_000)
+
+describe('部署门禁（task-177：下限 fail-closed、daemon 日志围栏失效扫描）', () => {
+  it('下限：--health-timeout-ms 5000 / --health-soak-ms 0 且无 --relax-gate → exit 1 明报两项；未 kickstart、树/state 未动', async () => {
+    const env = await buildEnv('gate-floor', { oldPid: 51001, newPid: 51002 })
+    const result = await runDeploy(env, '5000', [], { relax: false })
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('部署门禁下限未满足')
+    expect(result.stderr).toContain('5000ms < 240000ms')
+    expect(result.stderr).toContain('0ms < 90000ms')
+    expect(result.stderr).toContain('--relax-gate')
+    // fail-closed 发生在任何 mutation 之前：无 kickstart 标记、树仍 base、state 仍 active/base
+    expect(existsSync(path.join(env.markerDir, 'tree.head'))).toBe(false)
+    expect(git(env.deploy, 'rev-parse', 'HEAD')).toBe(env.base)
+    const state = readJson(env.statePath)
+    expect(state.status).toBe('active')
+    expect(state.targetCommit).toBe(env.base)
+  }, 30_000)
+
+  it('--relax-gate <原因> 放行且原因落盘 state.gate（relaxedReason=test）', async () => {
+    const env = await buildEnv('gate-relaxed', { oldPid: 52001, newPid: 52002, switchAfter: 1 })
+    const result = await runDeploy(env)
+    expect(result.status).toBe(0)
+    expect(readJson(env.statePath).gate).toEqual({ healthTimeoutMs: 5000, soakMs: 0, relaxedReason: 'test' })
+  }, 30_000)
+
+  it('--daemon-log：部署窗口内出现 STALL/writer-fence-expired → exit 4、回滚树/state、报错含命中原文（即使新 pid 已健康）', async () => {
+    const logFile = path.join(tempRoot(), 'daemon.log')
+    // 历史行（部署前）：不得计入
+    writeFileSync(logFile, '[serve] 历史部署 STALL/writer-fence-expired（窗口前，不计）\n', 'utf8')
+    const env = await buildEnv('gate-fence', {
+      oldPid: 53001,
+      newPid: 53002,
+      switchAfter: 3,
+      onHit: (hit) => {
+        // 第 2 次探测（kickstart 之后、健康通过之前）＝部署窗口内：注入围栏失效行
+        if (hit === 2) {
+          appendFileSync(logFile, '[engine] STALL_SILENT 候选（业务事件词，不计）\n[serve] 停机（error：STALL/writer-fence-expired：写者租约 TTL 已过期（token=1 op=renew），fail-closed 拒绝写入）\n', 'utf8')
+        }
+      },
+    })
+    const result = await runDeploy(env, '5000', ['--daemon-log', logFile])
+    expect(result.status).toBe(4)
+    expect(result.stderr).toContain('写者围栏失效行')
+    expect(result.stderr).toContain('STALL/writer-fence-expired：写者租约 TTL 已过期（token=1 op=renew）')
+    expect(result.stderr).not.toContain('历史部署')
+    expect(result.stderr).toContain('回滚')
+    expect(git(env.deploy, 'rev-parse', 'HEAD')).toBe(env.base)
+    const state = readJson(env.statePath)
+    expect(state.targetCommit).toBe(env.base)
+    expect(state.status).toBe('active')
+  }, 30_000)
+
+  it('--daemon-log：仅 writer-lease-held 过渡态且新 pid 健康 → exit 0，state.health.fenceLog 记 transients=1、clean=true', async () => {
+    const logFile = path.join(tempRoot(), 'daemon.log')
+    writeFileSync(logFile, '', 'utf8')
+    const env = await buildEnv('gate-transient', {
+      oldPid: 54001,
+      newPid: 54002,
+      switchAfter: 3,
+      onHit: (hit) => {
+        if (hit === 2) appendFileSync(logFile, '[serve] 首启 STALL/writer-lease-held：旧 daemon drain 中\n', 'utf8')
+      },
+    })
+    // runDeploy 缺省 --daemon-log none；本用例显式覆盖为文件
+    const result = await runDeploy(env, '5000', ['--daemon-log', logFile])
+    expect(result.status).toBe(0)
+    const health = readJson(env.statePath).health as Record<string, unknown>
+    expect(health.fenceLog).toMatchObject({ file: logFile, clean: true, hits: 0, transients: 1 })
+  }, 60_000)
+
+  it('--daemon-log 显式路径但文件缺失 → exit 4（fail-closed，报 daemon-log-missing）', async () => {
+    const env = await buildEnv('gate-log-missing', { oldPid: 55001, newPid: 55002, switchAfter: 1 })
+    const missing = path.join(env.root, 'no-such-daemon.log')
+    const result = await runDeploy(env, '5000', ['--daemon-log', missing])
+    expect(result.status).toBe(4)
+    expect(result.stderr).toContain('daemon-log-missing')
+    expect(git(env.deploy, 'rev-parse', 'HEAD')).toBe(env.base)
+  }, 30_000)
+})
 
   it('invokedDirectly 在 /tmp 符号链接路径下仍执行（realpath 归一；717 坑）', () => {
     const dir = path.join(tempRoot(), 'tmp-cli-link')

@@ -99,7 +99,11 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { ClassifiedError } from '@studio-next/contract'
 import { openSqlite } from './driver.ts'
-import { anchorEventsChain } from './events-chain.ts'
+import {
+  verifyEventsChainAtOpen,
+  type EventsChainOpenVerification,
+  type EventsChainVerificationMode,
+} from './events-chain.ts'
 import { currentVersion, migrate } from './migrations.ts'
 import { backupLedgerTo, pruneTicketMirrors } from './mirror-gc.ts'
 import type { LedgerBackupResult, PruneTicketMirrorsOptions, PruneTicketMirrorsResult } from './mirror-gc.ts'
@@ -156,6 +160,12 @@ export interface Ledger
   pruneTicketMirrors(company: string, activeIssues: Iterable<string>, opts?: PruneTicketMirrorsOptions): PruneTicketMirrorsResult
   /** 一致性备份（VACUUM INTO；目标须不存在）——GC 前调用，失败即不得删 */
   backupTo(outPath: string): LedgerBackupResult
+  /**
+   * 本次开库的链校验结论（task-177；docs/quality/writer-fencing.md §9.2）：`mode='full'`＝本进程已同步全量；
+   * `mode='delta'`＝只验了 `sinceSeq` 之后的新增链行，旧前缀**未在本进程复核**——liveness 读取器据此起后台
+   * 全量复核、复核完成前 healthz 不宣 ok（§9.3）。
+   */
+  readonly chainVerification: EventsChainOpenVerification
 }
 
 // —— 导出面（零漂移）：以下类型原定义于本文件，拆件后由各 face 模块单一源定义、此处再出口 ——
@@ -171,17 +181,43 @@ export type {
 }
 export { renderDumpReport } from './backup.ts'
 
+/** 开库分段计时阶段（task-177 启动归因；`writer-lease` 段由 openLedgerWriter 另报） */
+export type OpenLedgerTimingPhase = 'ledger-open' | 'ledger-migrate' | 'chain-verify'
+/** 开库分段计时回调（各阶段耗时 ms；缺省不调用——CLI/其他调用方零输出变化） */
+export type OpenLedgerTimingSink = (phase: OpenLedgerTimingPhase, ms: number) => void
+
+/** 打开台账的可选参数（缺省＝task-177 之前的语义，调用方零变化） */
+export interface OpenLedgerOptions {
+  /**
+   * 事件链校验模式（docs/quality/writer-fencing.md §9.2）：缺省 `'full'`＝同步全量（坏链拒开）；
+   * `'checkpoint-first'`＝检查点有效即只做 delta、不做同步全量——**仅常驻 serve 显式传入**，旧前缀由
+   * liveness 读取器后台全量复核（复核完成前 healthz 不宣 ok）。CLI/其他调用方不得隐式放宽。
+   */
+  readonly chainVerification?: EventsChainVerificationMode
+  /** 开库分段计时回调（可选；缺省不调用） */
+  readonly onTiming?: OpenLedgerTimingSink
+}
+
 /**
  * 打开（或创建）台账库：建库 → PRAGMA 对齐 → migrate()（幂等）→ 锚定/校验事件链 → 返回句柄。
- * 事件链校验=启动期**同步**全量（fail-closed：坏链拒开，调用方拿不到句柄）；运行期 liveness 探针的
- * 全量回退不走本面（`verifyEventsChainAsync` 后台分批让出——task-175）。
+ * 事件链校验缺省=启动期**同步**全量（fail-closed：坏链拒开，调用方拿不到句柄）；常驻 serve 显式传
+ * `chainVerification: 'checkpoint-first'`（task-177 §9.2：检查点有效即 delta，全量复核转后台——任何模式下
+ * 坏链仍拒开）。运行期 liveness 探针的全量回退不走本面（`verifyEventsChainAsync` 后台分批让出——task-175）。
  */
-export function openLedger(path: string): Ledger {
+export function openLedger(path: string, opts: OpenLedgerOptions = {}): Ledger {
+  const timing = opts.onTiming
+  let phaseStartedAt = performance.now()
   const db = openSqlite(path)
+  timing?.('ledger-open', performance.now() - phaseStartedAt)
+  let chainVerification: EventsChainOpenVerification
   try {
+    phaseStartedAt = performance.now()
     migrate(db)
-    // v16：空链+存量事件=首次锚定；随后全量重算校验——链断/不符/未覆盖即抛错（fail-closed）
-    anchorEventsChain(db)
+    timing?.('ledger-migrate', performance.now() - phaseStartedAt)
+    phaseStartedAt = performance.now()
+    // v16：空链+存量事件=首次锚定；随后校验——链断/不符/未覆盖即抛错（fail-closed；模式见 OpenLedgerOptions）
+    chainVerification = verifyEventsChainAtOpen(db, opts.chainVerification ?? 'full')
+    timing?.('chain-verify', performance.now() - phaseStartedAt)
   } catch (err) {
     db.close()
     // 告警面（拒读）：daemon 启动即校验；失败不返回句柄，调用方只能走人工处置
@@ -206,6 +242,7 @@ export function openLedger(path: string): Ledger {
     ...createReportsFace(db),
     pruneTicketMirrors: (company, activeIssues, opts) => pruneTicketMirrors(db, company, activeIssues, opts),
     backupTo: (outPath) => backupLedgerTo(db, outPath),
+    chainVerification,
     // probes_runs 面（BC-S2 拆分：probes.ts——studio-dev-177 增 v11 usage 面时清偿）
     ...createProbesFace(db),
     ...createHrSyncQueue(db),

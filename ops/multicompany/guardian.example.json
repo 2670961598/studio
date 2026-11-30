@@ -28,7 +28,7 @@
     "intervalMs": 10000,
     "timeoutMs": 5000,
     "failuresBeforeRestart": 3,
-    "startupGraceMs": 60000
+    "startupGraceMs": 240000
   },
   "restart": {
     "initialBackoffMs": 2000,

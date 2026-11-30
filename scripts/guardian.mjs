@@ -28,7 +28,16 @@ import {
   probeHealth,
   probeFailureKind,
   shouldBrake,
+  startupRestartDeadlineMs,
 } from '../packages/core/src/survival/guardian.ts'
+
+/**
+ * 启动期最早重启时刻的下限（task-177）：须 ≥ 部署门禁 health 等待上限，否则合法慢启动先被 guardian 杀。
+ * 与 `scripts/ops/deploy-health.mjs` 的 `DEPLOY_GATE_FLOOR.healthTimeoutMs` 同值——guardian 零业务依赖、不 import
+ * ops 件，两处相等由 apps/daemon/test/v2/ops/deploy-health.test.ts 钉死（docs/quality/writer-fencing.md §9.4）。
+ * 低于下限只告警不拒启（guardian 拒启＝daemon 无人拉起，比宽限短更坏）。
+ */
+const STARTUP_RESTART_DEADLINE_FLOOR_MS = 240_000
 
 const USAGE =
   '用法：node scripts/guardian.mjs --config <guardian.json>\n' +
@@ -228,7 +237,23 @@ export async function runGuardian(config, overrides = {}) {
   }
   process.once('SIGTERM', onSignal)
   process.once('SIGINT', onSignal)
-  log('guardian-start', { pid: process.pid, healthUrl: config.health.url, daemonArgv: config.daemon.command.length, envFile: config.daemon.envFile ?? null })
+  const startupRestartDeadlineMsValue = startupRestartDeadlineMs(config.health)
+  log('guardian-start', {
+    pid: process.pid,
+    healthUrl: config.health.url,
+    daemonArgv: config.daemon.command.length,
+    envFile: config.daemon.envFile ?? null,
+    startupRestartDeadlineMs: startupRestartDeadlineMsValue,
+  })
+  if (startupRestartDeadlineMsValue < STARTUP_RESTART_DEADLINE_FLOOR_MS) {
+    log('guardian-startup-grace-short', {
+      startupRestartDeadlineMs: startupRestartDeadlineMsValue,
+      floorMs: STARTUP_RESTART_DEADLINE_FLOOR_MS,
+      startupGraceMs: config.health.startupGraceMs,
+      intervalMs: config.health.intervalMs,
+      failuresBeforeRestart: config.health.failuresBeforeRestart,
+    })
+  }
 
   try {
     while (!stopping) {

@@ -12,12 +12,13 @@
  *   3. runServe 接线：env 越界在取围栏**之前**拒启（不进 pre-fence、不建库、无 .writer.lock）；
  *   4. runServe 接线：env 合法值生效（启动日志「生命周期限值」行 + 持久围栏 ttlMs）；
  *   5. 正常停机路径不受停机超时影响（stop 期限内返回 → 不触发强退、无超时日志）；
- *   6. runServe boot kick（task-175，§8.1）：无检查点库启动即「转入后台」恰好一次（不等首个探针），
- *      行内预算=解析值（读取器真的拿到了 opts 值）；全程无「失败/超时」；
- *   7. runServe boot kick 遇有效检查点：只走同步 delta，不起后台全量（无「转入后台/完成」行）、无失败行。
+ *   6. runServe 开库（task-177，§9.2/§9.3）——无检查点库：开库**同步全量**并写回检查点（`[boot-timing] ledger`
+ *      行 `mode=full`；横幅 `mode=full`）；boot kick 只走 delta、零后台全量（无「转入后台」行）；全程无「失败/超时」；
+ *   7. runServe 开库遇有效检查点：开库只做 delta（`[boot-timing] ledger` 行 `mode=delta sinceSeq=N`；横幅 `mode=delta`），
+ *      boot kick 起**后台全量复核恰好一次**（`转入后台（boot-reverify；预算=120000ms…`）、无失败行。
  *
  * 变异口径：去掉 env 范围校验 → 用例 2/3 转红；去掉 runServe 接线 → 用例 3/4 转红；
- * 去掉 boot kick 或 kick 不传预算 → 用例 6 转红；读取器无视检查点 → 用例 7 转红。
+ * 开库改回缺省同步全量（不写检查点）→ 用例 6 转红；读取器不起 boot-reverify → 用例 7 转红。
  */
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -30,7 +31,9 @@ import {
   openLedger,
   readPersistedFence,
   verifyEventsChain,
+  verifyEventsChainDelta,
   writerLeasePath,
+  type EventsChainCheckpoint,
 } from '@studio-next/store'
 import { runServe } from '../../../src/assembly/serve.ts'
 import {
@@ -309,30 +312,43 @@ describe('生命周期限值解析（task-178／175；docs/quality/writer-fencin
     }
   })
 
-  it('runServe：boot kick（task-175）——无检查点库启动即「转入后台」恰好一次（不等首个探针），行内预算=解析值，无失败/超时', async () => {
-    const { varDir, configPath } = await makeWorkspace()
+  it('runServe：无检查点库——开库同步全量并写回检查点（[boot-timing] ledger mode=full）；boot kick 只走 delta、零后台全量，无失败/超时', async () => {
+    const { varDir, dbPath, configPath } = await makeWorkspace()
     writeStopRequest(varDir, { id: 'chain-kick-1', requestedAt: Date.now(), reason: 'chain-kick' })
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
-      // apiStart=false：全程没有任何 /healthz 探针——「转入后台」只能来自 boot kick
+      // apiStart=false：全程没有任何 /healthz 探针——任何后台全量只能来自 boot kick
       const res = await runServe(configPath, { apiStart: false, chainVerifyTimeoutMs: 77 })
       expect(res.stopReason).toBe('stop-request')
       expect(res.lastError).toBeUndefined()
       const out = logSpy.mock.calls.map((c) => String(c[0]))
       const err = errSpy.mock.calls.map((c) => String(c[0]))
-      const kicked = out.filter((l) => l.includes('链全量校验转入后台'))
-      expect(kicked).toHaveLength(1)
-      expect(kicked[0]).toMatch(/\[serve\] 链全量校验转入后台（checkpoint-missing；预算=77ms，每批 1000 行、批间让出事件循环）/)
-      // 校验是否在停机前跑完取决于事件循环是否轮转（本场景启动即停），不作断言；只钉不变量：绝不判坏、绝不超时
+      // 开库分段计时行（task-177 §9.1）：四段齐全、mode=full（检查点缺失 → 同步全量，fail-closed 语义不变）
+      const subLines = out.filter((l) => /^\[boot-timing\] (writer-lease|ledger-open|ledger-migrate|chain-verify)=\d+ms（累计 \d+ms）$/.test(l))
+      expect(subLines.map((l) => l.slice('[boot-timing] '.length).split('=')[0])).toEqual(['writer-lease', 'ledger-open', 'ledger-migrate', 'chain-verify'])
+      expect(out.filter((l) => /^\[boot-timing\] ledger=\d+ms（writer-lease=\d+ms；ledger-open=\d+ms；ledger-migrate=\d+ms；chain-verify=\d+ms；mode=full sinceSeq=0；累计 \d+ms）$/.test(l))).toHaveLength(1)
+      expect(out.filter((l) => l === '[serve] 启动链校验：mode=full（开库同步全量已通过）')).toHaveLength(1)
+      // 检查点缺失的一次性全量在**开库**里做完并写回——不再有后台二次全量
+      expect(out.filter((l) => l.includes('链全量校验转入后台'))).toEqual([])
+      // 校验绝不判坏、绝不超时
       expect([...out, ...err].filter((l) => /链全量校验(失败|超时|晚到失败)|链检查点写入失败|链增量校验失败/.test(l))).toEqual([])
+      const inspect = openLedger(dbPath)
+      try {
+        const checkpoint = JSON.parse(String(inspect.kvGet(CHAIN_CHECKPOINT_KV))) as EventsChainCheckpoint
+        expect(checkpoint.events).toBeGreaterThanOrEqual(1)
+        // 检查点锚点与落盘链一致（开库时点的链尾；之后追加的事件归 delta）：自检查点起的 delta 校验通过
+        expect(() => verifyEventsChainDelta(inspect.db, checkpoint)).not.toThrow()
+      } finally {
+        inspect.close()
+      }
     } finally {
       logSpy.mockRestore()
       errSpy.mockRestore()
     }
   })
 
-  it('runServe：boot kick 遇有效检查点——只走同步 delta，不起后台全量（无「转入后台/完成」行），无失败行', async () => {
+  it('runServe：遇有效检查点——开库只做 delta（[boot-timing] ledger mode=delta sinceSeq=N）；boot kick 起后台全量复核恰好一次（boot-reverify，预算=缺省），无失败行', async () => {
     const { varDir, dbPath, configPath } = await makeWorkspace()
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -355,7 +371,15 @@ describe('生命周期限值解析（task-178／175；docs/quality/writer-fencin
       expect(res.lastError).toBeUndefined()
       const out = logSpy.mock.calls.map((c) => String(c[0]))
       const err = errSpy.mock.calls.map((c) => String(c[0]))
-      expect(out.filter((l) => /链全量校验(转入后台|完成)/.test(l))).toEqual([])
+      // 开库 delta 快路径（task-177 §9.2）：chain-verify 段存在、mode=delta、sinceSeq=检查点 seq
+      const ledgerLine = out.find((l) => l.startsWith('[boot-timing] ledger='))
+      expect(ledgerLine).toMatch(/^\[boot-timing\] ledger=\d+ms（writer-lease=\d+ms；ledger-open=\d+ms；ledger-migrate=\d+ms；chain-verify=\d+ms；mode=delta sinceSeq=[1-9]\d*；累计 \d+ms）$/)
+      expect(out.filter((l) => l === '[serve] 启动链校验：mode=delta（检查点有效，开库未做同步全量；旧前缀后台全量复核中，完成前 /healthz 503 chain-verifying）')).toHaveLength(1)
+      // 旧前缀未在开库时复核 → boot kick 恰好起一次后台全量（apiStart=false：无探针，只能来自 boot kick）
+      const kicked = out.filter((l) => l.includes('链全量校验转入后台'))
+      expect(kicked).toHaveLength(1)
+      expect(kicked[0]).toMatch(/^\[serve\] 链全量校验转入后台（boot-reverify；预算=120000ms，每批 1000 行、批间让出事件循环）/)
+      // 复核是否在停机前跑完取决于事件循环是否轮转（本场景启动即停），不作断言；只钉不变量：绝不判坏、绝不超时
       expect([...out, ...err].filter((l) => /链全量校验(失败|超时|晚到失败)|链检查点写入失败|链增量校验失败/.test(l))).toEqual([])
     } finally {
       logSpy.mockRestore()

@@ -214,10 +214,15 @@ describe('装配链路：daemon.yaml → buildServeRuntime → 引擎收割闸�
     // 两处消费同读 config.acceptanceTimeoutMs（收割闸门+合并跑门禁）——少一处=透传断链
     const hits = runtimeSrc.match(/timeoutMs: config\.acceptanceTimeoutMs/g) ?? []
     expect(hits.length).toBe(2)
-    // 启动日志值面单源：run.ts 兜底常量=gate.ts 真源（不在日志处复制 60_000）
+    // 启动日志值面单源：兜底常量=gate.ts 真源（不在日志处复制 60_000）。横幅行由 serve/lifecycle/boot-banner.ts
+    // 打印（task-177 为 run.ts 尺寸上限把启动横幅移出 run.ts；锚随打印点走，口径不变）
+    const bannerSrc = readFileSync(fileURLToPath(new URL('../../../src/assembly/serve/lifecycle/boot-banner.ts', import.meta.url)), 'utf8')
+    expect(bannerSrc).toContain('[serve] 验收闸门超时=${config.acceptanceTimeoutMs ?? ACCEPTANCE_GATE_TIMEOUT_MS}ms（来源=${config.acceptanceTimeoutMs !== undefined ? \'daemon.yaml\' : \'缺省\'}）')
+    expect(bannerSrc).toContain("import { ACCEPTANCE_GATE_TIMEOUT_MS } from '../../../engine/gate.ts'")
+    // 该行仍由常驻启动（run.ts）打印：runServe 把同一份 config 交给横幅
     const runSrc = readFileSync(fileURLToPath(new URL('../../../src/assembly/serve/run.ts', import.meta.url)), 'utf8')
-    expect(runSrc).toContain('[serve] 验收闸门超时=${config.acceptanceTimeoutMs ?? ACCEPTANCE_GATE_TIMEOUT_MS}ms（来源=${config.acceptanceTimeoutMs !== undefined ? \'daemon.yaml\' : \'缺省\'}）')
-    expect(runSrc).toContain("import { ACCEPTANCE_GATE_TIMEOUT_MS } from '../../engine/gate.ts'")
+    expect(runSrc).toContain("import { printBootBanner } from './lifecycle/boot-banner.ts'")
+    expect(runSrc).toMatch(/printBootBanner\(\{\s*config,/)
   })
 })
 

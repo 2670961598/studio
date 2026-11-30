@@ -9,9 +9,14 @@
  * （落在 guardian.mjs，fail-fast 由脚本负责）。
  */
 
-/** 缺省退避/刹车策略（guardian.mjs 亦引用同一份，避免双源漂移） */
+/**
+ * 缺省退避/刹车策略（guardian.mjs 亦引用同一份，避免双源漂移）。
+ * `startupGraceMs=240_000`（task-177）：启动期最早重启时刻（startupRestartDeadlineMs）必须 ≥ 部署门禁
+ * health 等待上限 240s——旧缺省 60s 时 60＋2×15＝90s 即杀，百万行台账的合法冷启动（22–41s 同步全量＋
+ * 开库前后启动段）必然被杀（docs/quality/writer-fencing.md §9.4、docs/sentinel-logs 部署事故 2026-11-29）。
+ */
 export const GUARDIAN_DEFAULTS = Object.freeze({
-  health: { intervalMs: 15_000, timeoutMs: 5_000, failuresBeforeRestart: 3, startupGraceMs: 60_000 },
+  health: { intervalMs: 15_000, timeoutMs: 5_000, failuresBeforeRestart: 3, startupGraceMs: 240_000 },
   restart: { initialBackoffMs: 2_000, maxBackoffMs: 60_000, multiplier: 2, stopGraceMs: 15_000 },
   crashLoop: { windowMs: 10 * 60_000, maxRestarts: 5, brakeMs: 15 * 60_000 },
 })
@@ -26,6 +31,28 @@ export interface GuardianCrashLoopConfig {
   readonly windowMs?: number
   readonly maxRestarts?: number
   readonly brakeMs?: number
+}
+
+export interface GuardianHealthConfig {
+  readonly intervalMs?: number
+  readonly timeoutMs?: number
+  readonly failuresBeforeRestart?: number
+  readonly startupGraceMs?: number
+}
+
+/**
+ * 启动期「不健康即重启」的**最早**时刻（自 daemon-start 起；task-177，docs/quality/writer-fencing.md §9.4）：
+ * 宽限末首个被计失败，再连败至阈值——`startupGraceMs + (failuresBeforeRestart − 1) × intervalMs`
+ * （探针超时与间隔相位只会推后，不会更早）。部署门禁的 health 等待上限必须 ≤ 该值，否则合法的慢启动
+ * 会被 guardian 先杀。缺省＝240s＋2×15s＝270s。
+ */
+export function startupRestartDeadlineMs(health: GuardianHealthConfig = GUARDIAN_DEFAULTS.health): number {
+  const intervalMs = Math.max(1, Math.floor(Number(health.intervalMs ?? GUARDIAN_DEFAULTS.health.intervalMs) || GUARDIAN_DEFAULTS.health.intervalMs))
+  const rawFailures = Number(health.failuresBeforeRestart ?? GUARDIAN_DEFAULTS.health.failuresBeforeRestart)
+  const failures = Math.max(1, Math.floor(Number.isFinite(rawFailures) && rawFailures > 0 ? rawFailures : GUARDIAN_DEFAULTS.health.failuresBeforeRestart))
+  const rawGrace = Number(health.startupGraceMs ?? GUARDIAN_DEFAULTS.health.startupGraceMs)
+  const graceMs = Math.max(0, Number.isFinite(rawGrace) ? rawGrace : GUARDIAN_DEFAULTS.health.startupGraceMs)
+  return graceMs + (failures - 1) * intervalMs
 }
 
 /** 指数退避（attempt 从 1 起；封顶 maxBackoffMs；非负整数 ms） */
@@ -131,6 +158,7 @@ const GUARDIAN_INFO_EVENTS: ReadonlySet<string> = new Set([
 ])
 const GUARDIAN_WARN_EVENTS: ReadonlySet<string> = new Set([
   'health-fail',
+  'guardian-startup-grace-short',
   'preflight-failed',
   'daemon-stop',
   'restart-scheduled',

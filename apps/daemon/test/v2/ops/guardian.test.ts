@@ -3,7 +3,10 @@
  *
  * 覆盖：指数退避封顶、crash-loop 判定、健康响应判据、探测失败不抛（结构化）、告警形状、
  * 参数解析（core 纯件单点）；guardian 脚本 CLI fail-fast（--help/缺配置/坏配置 exit 码；
- * 脚本本体不 import 业务包——用子进程从外部验，避免跨包相对引用）。
+ * 脚本本体不 import 业务包——用子进程从外部验，避免跨包相对引用）；
+ * 启动宽限与部署门禁对齐（task-177；docs/quality/writer-fencing.md §9.4）：`startupRestartDeadlineMs` 单源、
+ * 核心缺省 240s、`guardian-start` 带最早重启时刻、宽限不足记 `guardian-startup-grace-short`；下限 240000 在
+ * guardian.mjs／deploy-health.mjs／stack run 三处同值（源码文本钉死）。
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
@@ -21,6 +24,7 @@ import {
   parseGuardianArgs,
   probeHealth,
   shouldBrake,
+  startupRestartDeadlineMs,
 } from '@studio-next/core'
 
 const dirs: string[] = []
@@ -206,6 +210,93 @@ describe('guardian bad-command（spawn ENOENT；F1 回归）', () => {
     // 不崩溃的旁证：launchd 视角下进程存活到 SIGTERM（未提前以非 0 退出），且无 pidFile 伪造
     expect(existsSync(path.join(dir, 'daemon.pid'))).toBe(false)
   }, 10_000)
+})
+
+describe('启动宽限与部署门禁对齐（task-177；docs/quality/writer-fencing.md §9.4）', () => {
+  type GuardianEvent = { event: string } & Record<string, unknown>
+
+  function readEvents(logPath: string): GuardianEvent[] {
+    return readFileSync(logPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as GuardianEvent)
+  }
+
+  async function bootGuardian(health: Record<string, unknown>): Promise<{ events: GuardianEvent[]; code: number | null }> {
+    const dir = tempDir()
+    const configPath = path.join(dir, 'guardian-grace.json')
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        daemon: { command: [path.join(dir, 'no-such-daemon-binary-xyz')], cwd: dir },
+        health: { url: 'http://127.0.0.1:9/healthz', timeoutMs: 50, ...health },
+        restart: { initialBackoffMs: 50, maxBackoffMs: 100, multiplier: 2, stopGraceMs: 100 },
+        crashLoop: { windowMs: 5_000, maxRestarts: 3, brakeMs: 200 },
+        paths: { logDir: dir },
+      }),
+      'utf8',
+    )
+    const child = spawn(process.execPath, [GUARDIAN, '--config', configPath], { stdio: 'ignore' })
+    await waitForGuardianEvent(path.join(dir, 'guardian.jsonl'), 'guardian-start')
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    child.kill('SIGTERM')
+    const code = await new Promise<number | null>((resolve) => child.once('exit', (value) => resolve(value)))
+    return { events: readEvents(path.join(dir, 'guardian.jsonl')), code }
+  }
+
+  it('startupRestartDeadlineMs：缺省 240s＋2×15s＝270s（核心缺省 startupGraceMs=240000）；事故配置 60s＋4×10s＝100s < 240s 下限；阈值 1＝宽限本身；非法值回落缺省', () => {
+    expect(GUARDIAN_DEFAULTS.health.startupGraceMs).toBe(240_000)
+    expect(startupRestartDeadlineMs()).toBe(270_000)
+    // 本事故的外部配置：60s 宽限 + 5 次连败（间隔 10s）→ 最早 100s 即杀（三次 attempt 同形）
+    expect(startupRestartDeadlineMs({ startupGraceMs: 60_000, intervalMs: 10_000, failuresBeforeRestart: 5 })).toBe(100_000)
+    // 现生产外部配置：240s + 4×10s = 280s ≥ 240s
+    expect(startupRestartDeadlineMs({ startupGraceMs: 240_000, intervalMs: 10_000, failuresBeforeRestart: 5 })).toBe(280_000)
+    expect(startupRestartDeadlineMs({ startupGraceMs: 30_000, failuresBeforeRestart: 1 })).toBe(30_000)
+    // 非法值回落缺省（与 guardian.mjs 的宽松合并同口径，不抛）
+    expect(startupRestartDeadlineMs({ intervalMs: 0, failuresBeforeRestart: Number.NaN, startupGraceMs: Number.NaN })).toBe(270_000)
+    expect(startupRestartDeadlineMs({ intervalMs: 250.9, failuresBeforeRestart: 0, startupGraceMs: -5 })).toBe(0 + 2 * 250)
+  })
+
+  it('guardian-startup-grace-short：warn 级（配置告警；不是 error——guardian 仍在监护）', () => {
+    expect(guardianEventLevel('guardian-startup-grace-short')).toBe('warn')
+  })
+
+  it('guardian 脚本：guardian-start 带 startupRestartDeadlineMs；宽限不足（<240000）记 guardian-startup-grace-short（带 floorMs 与配置明细）', async () => {
+    const { events, code } = await bootGuardian({ intervalMs: 50, failuresBeforeRestart: 2, startupGraceMs: 1_000 })
+    expect(code).toBe(0)
+    const start = events.find((e) => e.event === 'guardian-start')
+    expect(start).toMatchObject({ startupRestartDeadlineMs: 1_050 })
+    const short = events.filter((e) => e.event === 'guardian-startup-grace-short')
+    expect(short).toHaveLength(1)
+    expect(short[0]).toMatchObject({ level: 'warn', startupRestartDeadlineMs: 1_050, floorMs: 240_000, startupGraceMs: 1_000, intervalMs: 50, failuresBeforeRestart: 2 })
+  }, 10_000)
+
+  it('guardian 脚本：宽限足够（240000 + 2×15s）→ guardian-start=270000 且零 guardian-startup-grace-short', async () => {
+    const { events, code } = await bootGuardian({ startupGraceMs: 240_000 })
+    expect(code).toBe(0)
+    expect(events.find((e) => e.event === 'guardian-start')).toMatchObject({ startupRestartDeadlineMs: 270_000 })
+    expect(events.filter((e) => e.event === 'guardian-startup-grace-short')).toEqual([])
+  }, 10_000)
+
+  it('同一组数字钉死（源码文本）：guardian.mjs 下限 === deploy-health.mjs DEPLOY_GATE_FLOOR.healthTimeoutMs === stack run readyTimeoutMs === 240000', () => {
+    // 三处是同一规则「guardian 最早重启时刻 ≥ 部署 health 等待上限」的三个落点；数值分散、改动必须同步，
+    // 这里按源码文本钉死（脚本不可 import——按路径读）。soak 下限 90000 只在 deploy-health 单源。
+    const literal = (match: RegExpMatchArray | null, what: string): number => {
+      expect(match, what).not.toBeNull()
+      return Number(String(match?.[1]).replaceAll('_', ''))
+    }
+    const guardianSrc = readFileSync(GUARDIAN, 'utf8')
+    const healthSrc = readFileSync(path.join(process.cwd(), 'scripts', 'ops', 'deploy-health.mjs'), 'utf8')
+    const stackSrc = readFileSync(path.join(process.cwd(), 'apps', 'daemon', 'src', 'cli', 'stack', 'run.ts'), 'utf8')
+    const guardianFloor = literal(/^const STARTUP_RESTART_DEADLINE_FLOOR_MS = ([\d_]+)$/m.exec(guardianSrc), 'guardian.mjs STARTUP_RESTART_DEADLINE_FLOOR_MS')
+    const healthFloor = literal(/export const DEPLOY_GATE_FLOOR = Object\.freeze\(\{ healthTimeoutMs: ([\d_]+),/.exec(healthSrc), 'deploy-health.mjs DEPLOY_GATE_FLOOR.healthTimeoutMs')
+    const soakFloor = literal(/export const DEPLOY_GATE_FLOOR = Object\.freeze\(\{ healthTimeoutMs: [\d_]+, soakMs: ([\d_]+) \}\)/.exec(healthSrc), 'deploy-health.mjs DEPLOY_GATE_FLOOR.soakMs')
+    const readyTimeout = literal(/readyTimeoutMs: ([\d_]+),/.exec(stackSrc), 'stack/run.ts RUN_CONVENTIONS.readyTimeoutMs')
+    expect(guardianFloor).toBe(240_000)
+    expect(healthFloor).toBe(guardianFloor)
+    expect(readyTimeout).toBe(guardianFloor)
+    expect(soakFloor).toBe(90_000)
+  })
 })
 
 describe('部署隔离 preflight（ref=708：部署树不干净/漂移则拒绝起 daemon）', () => {
