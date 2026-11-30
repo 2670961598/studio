@@ -92,3 +92,12 @@ ARCH-01 新增 writer-fence：daemon 启动时先取得租约（token=1，TTL 30
   typecheck／typecheck:v2／boundaries／v0-doc-check／spec-admission／`node --check` 全过。
 - **重部署**：按 runbook §三执行——部署前 `verify-writer-fence-slow-boot.mjs --json` ok；部署后门禁三条件同时成立
   （新 pid ≤240s 健康、同一 pid soak ≥90s、窗口内无围栏失效行）才宣告成功；用该次 `[boot-timing]` 行回填 X／Y。
+
+## 补充：2026-11-30 15:11 第三次重部署尝试（失败回滚；根因＝后台链复核阻塞事件循环）
+- 目标 `fc7a3c4b`（含 ARCH-01/R3/S6/TTL/链异步/boot 优化）；门禁全过（checkpoint seq=1,187,156=events/mode=delta；慢启动脚本 exit 0；in-flight=0）。
+- **启动已大幅优化**：`[boot-timing]` 累计 **1.245s**（ledger 64ms，chain-verify=41ms delta；runtime=332ms；api=221ms），验证 checkpoint-first 生效；healthz 200 在 98s（含后台复核期 503）。
+- **失败**：后台全量复核 `chain-reverify=77068ms`（1,187,184 事件，外置盘）期间 `[loop-lag] lagMs=28701`（事件循环阻塞 28.7s）→ 15:13:55 一次 soak 探活 curl -m3 无响应 → 门禁判 SOAK_FAIL → 部署脚本回滚部署树到 `db42eef1`；15:14:50 TERM 新 pid 49082，guardian 启动旧构建 pid **50197**，15:18:04 health ok（chain 1,187,200、tick 前进）。
+- **可用性**：health 端点 15:13:55–15:18:04 不可用（约 4 分钟）+ 新构建启动期 98s；15:00 批已完成（687/688 CLOSE）、16:00 批未受影响；无数据丢失。
+- **根因**：task-175 异步校验（1000 行/批 + setImmediate）在 1.18M 事件/外置盘下仍出现单次 28.7s 阻塞（具体阻塞源待 task-179 定位：批查询/哈希/GC/checkpoint/锁竞争）。
+- **处置**：P0 **task-179** 已开工（定位+停顿上界修复+大链 loop-lag 测试+runbook 观测）；修复+独立验证前不再部署；生产保持 `db42eef1`（旧构建）。
+- **门禁复盘**：soak 探活失败硬回滚判定正确；需区分 healthz `chain-verifying`(503) 与「无响应挂死」，并在部署冒烟采集 `[loop-lag]`（纳入 task-179）。
