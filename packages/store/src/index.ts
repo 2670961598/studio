@@ -155,6 +155,20 @@ export type { Migration } from './migrations.ts'
 export { openLedger } from './ledger.ts'
 export type { OpenLedgerOptions, OpenLedgerTimingPhase, OpenLedgerTimingSink } from './ledger.ts'
 export type { AppendResult, BudgetListQuery, BudgetScope, CompanySyncResult, DumpResult, EventQuery, InsertCandidateResult, Ledger, PersonnelTimelineEntry } from './ledger.ts'
+// task-179：events 分批流式读面（docs/quality/event-loop-stall-bound.md §3.1）
+export type { EventStream, EventStreamFilter, EventStreamOptions, EventStreamResult, EventStreamVisit } from './ledger/events-stream.ts'
+export {
+  EVENT_STREAM_ADAPTIVE_FLOOR_ROWS,
+  EVENT_STREAM_START_DIVISOR,
+  EVENT_STREAM_BATCH_ROWS,
+  EVENT_STREAM_FAST_BATCH_MS,
+  EVENT_STREAM_FAST_STREAK,
+  EVENT_STREAM_KEY_BATCH_ROWS,
+  EVENT_STREAM_MAX_BATCH_ROWS,
+  EVENT_STREAM_MIN_BATCH_ROWS,
+  EVENT_STREAM_SLOW_BATCH_MS,
+  clampEventStreamBatchRows,
+} from './ledger/events-stream.ts'
 
 // WriterLease + FenceToken 跨进程写围栏（PB-5 / PRB-14 + ARCH-01 / P0-07）：
 // 在既有 `<db>.writer.lock`（O_EXCL 排他 + 死 pid/TTL 过期接管）之上持久化单调递增

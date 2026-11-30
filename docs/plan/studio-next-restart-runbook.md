@@ -75,6 +75,13 @@ node scripts/ops/deploy-health.mjs --wait \
 exit 0＝三条全过；2＝等待上限内新 pid 未健康（`phase=acquire`）；3＝soak 未满/中断（`phase=soak`）或 daemon 日志
 命中写者围栏失效；1＝用法/下限错误。`state.gate`（`healthTimeoutMs/soakMs/relaxedReason?`）与
 `state.health.fenceLog`（`unchecked` 或 `{file, clean, hits, transients, scannedBytes}`）落盘可核。
+- **两种 not-ready 必须分得清**（task-179；`docs/quality/event-loop-stall-bound.md` §7）：`observations[]` 每探落
+  `http`／`reasons`（healthz `reasons` 原文）／`lagMs`（`loop.lagMs`），`summary` 的 `transitions` 把 `not-ready` 细分为
+  `503[chain-verifying]`（**进程在应答**、后台链复核在飞——等待上限内的预期态，不是失败；但要看 `loop-lag-max`）
+  与 `unreachable`（**无应答**：事件循环被冻或进程挂死——15:11 事故 soak 探活的形态）。判据不变：soak 窗内出现任一
+  not-ready（含 `unreachable`）仍重置观察窗、过了等待上限即硬回滚；`loop-lag-max`／`unreachable` 计数只是观测，不放宽门禁。
+  落盘：`deploy-health --json` 与 deploy 成功态 `state.health` 多带 `loopLagMaxMs`／`unreachableProbes`，失败回滚的 deploy
+  日志 `summary` 同口径——复盘时先看 `transitions` 里有没有 `unreachable`，再对照同窗 `[loop-lag]`。
 
 ### 3.3 API 读面检查
 ```bash
@@ -109,6 +116,14 @@ curl -s http://127.0.0.1:<port>/api/v1/projects
   全量／delta／异步分批五行计时与事件数；exit 2＝检查点路径未走 delta（结论不成立，不得据此宣称去阻塞）。
 - 基线表（§9.1）里旧构建冷启动 79–160s 尚有 `X`（取围栏前）／`Y`（开库后至 API 监听）两段未分段：**首次部署含
   本改动的构建后**，取该次 daemon.log 的 `[boot-timing]` 行回填，不得凭推测填数。
+- **事件循环停顿观测**（task-179；机理与实测见 `docs/quality/event-loop-stall-bound.md`）：
+  - `[loop-lag] lagMs=<ms> seq=<n>`：60s 滑窗内最大循环漂移，仅 >1000ms 才打一行。boot 期出现**多秒级**＝有同步全表
+    物化冻住循环（15:11 事故的 28.7s／44s 即此类：哨兵事件索引冷重建与首拍落位对账全量重建，现已改分批流式）；修后
+    预期 boot 窗不再出现该行，出现即按 §3.5 调用面清单归因，**不要靠调 TTL／宽限掩盖**。
+  - `[event-index] 全量重建 events=<n> tipSeq=<s> yields=<y> 耗时=<ms>ms（分批让出）`／`[harvest-recon] 索引全量重建 …`：
+    两个派生索引的全量重建收尾行；`yields>0` 证明走了流式面，`耗时` 是含让出的墙钟（不等于停顿）。
+  - `chain-reverify=…（boot-reverify=timed-out）`：后台链复核撞 120s 墙钟预算。复核本体单批 ≤40ms（实测），超时几乎
+    总是**循环被别处冻住**的受害者——先查同窗 `[loop-lag]`，不要把超时当成链校验本身慢。
 
 ## 四、停机/回滚
 

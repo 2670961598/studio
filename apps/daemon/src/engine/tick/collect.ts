@@ -37,61 +37,91 @@ interface EventIndexCursor {
   readonly lastId: string
 }
 const eventIndexCache = new WeakMap<object, { acc: EventIndexAccumulator; cursor: EventIndexCursor }>()
+/** 冷路径全量重建在飞去重：同 ledger 并发调用共享一次重建（完成即清） */
+const eventIndexRebuilds = new WeakMap<object, Promise<{ acc: EventIndexAccumulator; cursor: EventIndexCursor }>>()
 
 function writeEventIndexCursor(ledger: EngineRuntime['ledger'], cursor: EventIndexCursor): void {
   ledger.kvSet(EVENT_INDEX_CURSOR_KEY, JSON.stringify(cursor))
 }
 
-/** 全量重建（启动/回退路径）：queryEvents(company) 按 ts,id 序喂累积器（与 buildEventIndex 全量同源） */
-function rebuildEventIndex(
+/**
+ * 全量重建（启动/回退路径）：`streamEvents({company})` 按 (ts,id) 升序**分批**喂累积器——与
+ * `queryEvents(company)` 同集同序，逐字段等价于 buildEventIndex 全量；游标 seq=已交付集合的链尾（流式面在键扫描
+ * 末尾同步取 `MAX(seq)`：对任何 append-only 库成立——逐行入账库与 v15 补链库（链序≠rowid 序）都不漏不重，
+ * 见 store `events-stream.ts` 头注）。批间让出事件循环——同步物化 118 万行是 boot 期
+ * 28.7s 停顿源（task-179；docs/quality/event-loop-stall-bound.md §3.2、docs/17-§2 相位 1）。
+ */
+async function rebuildEventIndex(
   ledger: EngineRuntime['ledger'],
   company: string,
-): { acc: EventIndexAccumulator; cursor: EventIndexCursor } {
-  const events = ledger.queryEvents({ company })
+): Promise<{ acc: EventIndexAccumulator; cursor: EventIndexCursor }> {
+  const startedAt = performance.now()
   const acc = createEventIndexAccumulator()
-  acc.applyEvents(events)
-  const last = events[events.length - 1]
-  const cursor: EventIndexCursor = {
-    seq: ledger.eventsChainTipSeq(),
-    ts: last?.ts ?? 0,
-    lastId: last?.id ?? '',
-  }
+  const r = await ledger.streamEvents({ company }, (batch) => {
+    acc.applyEvents(batch)
+  })
+  const cursor: EventIndexCursor = { seq: r.tipSeq, ts: r.last?.ts ?? 0, lastId: r.last?.id ?? '' }
   writeEventIndexCursor(ledger, cursor)
+  console.log(`[event-index] 全量重建 events=${r.count} tipSeq=${r.tipSeq} yields=${r.yields} 耗时=${Math.round(performance.now() - startedAt)}ms（分批让出）`)
   return { acc, cursor }
+}
+
+function rebuildEventIndexDeduped(
+  ledger: EngineRuntime['ledger'],
+  company: string,
+): Promise<{ acc: EventIndexAccumulator; cursor: EventIndexCursor }> {
+  const inflight = eventIndexRebuilds.get(ledger)
+  if (inflight !== undefined) return inflight
+  const pending = rebuildEventIndex(ledger, company).finally(() => eventIndexRebuilds.delete(ledger))
+  eventIndexRebuilds.set(ledger, pending)
+  return pending
+}
+
+/**
+ * 稳态增量段（studio-dev-785 原逻辑）：`queryEventsAfterChainSeq(cursor.seq)` 只取链序新增事件（链 seq 是
+ * 唯一权威顺序：追加 ts 回填事件也可见）；新增事件 ts < cursor.ts（检测到乱序/回填）或任何异常/失败
+ * → 返回 undefined＝「增量不可信」，调用面全量重建；全量仍失败如实上抛（不吞）。
+ */
+function incrementalEventIndex(ledger: EngineRuntime['ledger'], cached: { acc: EventIndexAccumulator; cursor: EventIndexCursor }): EventIndex | undefined {
+  try {
+    const rows = ledger.queryEventsAfterChainSeq(cached.cursor.seq)
+    if (rows.length === 0) return cached.acc.index()
+    if (rows.some((row) => row.event.ts < cached.cursor.ts)) {
+      // 回填/乱序 ts：链序增量会与全量（ts,id 序）状态不一致——全量重建（fail-safe）
+      return undefined
+    }
+    cached.acc.applyEvents(rows.map((row) => row.event))
+    const lastRow = rows[rows.length - 1]
+    if (lastRow === undefined) return cached.acc.index()
+    const nextCursor: EventIndexCursor = { seq: lastRow.seq, ts: lastRow.event.ts, lastId: lastRow.event.id }
+    writeEventIndexCursor(ledger, nextCursor)
+    const entry = { acc: cached.acc, cursor: nextCursor }
+    eventIndexCache.set(ledger, entry)
+    return entry.acc.index()
+  } catch {
+    return undefined // 增量不可信（查询/写游标失败）→ 调用面全量重建
+  }
 }
 
 /**
  * 事件索引读面（studio-dev-785）：进程内累积器 + 链序游标。
- * - 缓存缺失（进程重启/新 ledger 对象）→ **无条件全量重建**（F1：持久游标不用于回灌历史）；
- * - 稳态：`queryEventsAfterChainSeq(cursor.seq)` 只取链序新增事件（链 seq 是唯一权威顺序，F2：
- *   追加 ts 回填事件也可见）；若新增事件 ts < cursor.ts（检测到乱序/回填）→ 本拍全量重建；
- * - 链序异常/查询失败 → 全量重建；全量仍失败如实上抛（不吞）。
+ * - 缓存缺失（进程重启/新 ledger 对象）→ **无条件全量重建**（F1：持久游标不用于回灌历史）——分批流式、
+ *   批间让出（task-179），await 后再走一次增量段追平重建期间追加的事件（等价于同步全量的「取用时完整」）；
+ * - 稳态：增量段；不可信 → 本拍全量重建；
+ * - 全量仍失败如实上抛（不吞）。
  */
-export function eventIndexOf(ledger: EngineRuntime['ledger'], company: string): EventIndex {
+export async function eventIndexOf(ledger: EngineRuntime['ledger'], company: string): Promise<EventIndex> {
   const cached = eventIndexCache.get(ledger)
   if (cached !== undefined) {
-    try {
-      const rows = ledger.queryEventsAfterChainSeq(cached.cursor.seq)
-      if (rows.length === 0) return cached.acc.index()
-      if (rows.some((row) => row.event.ts < cached.cursor.ts)) {
-        // 回填/乱序 ts：链序增量会与全量（ts,id 序）状态不一致——全量重建（fail-safe）
-        throw new Error('事件 ts 回填/乱序（新增事件 ts < cursor.ts）——本拍全量重建')
-      }
-      cached.acc.applyEvents(rows.map((row) => row.event))
-      const lastRow = rows[rows.length - 1]
-      if (lastRow === undefined) return cached.acc.index()
-      const nextCursor: EventIndexCursor = { seq: lastRow.seq, ts: lastRow.event.ts, lastId: lastRow.event.id }
-      writeEventIndexCursor(ledger, nextCursor)
-      const entry = { acc: cached.acc, cursor: nextCursor }
-      eventIndexCache.set(ledger, entry)
-      return entry.acc.index()
-    } catch {
-      eventIndexCache.delete(ledger) // 增量不可信→本拍全量重建
-    }
+    const index = incrementalEventIndex(ledger, cached)
+    if (index !== undefined) return index
+    eventIndexCache.delete(ledger) // 增量不可信→本拍全量重建
   }
-  const rebuilt = rebuildEventIndex(ledger, company)
+  const rebuilt = await rebuildEventIndexDeduped(ledger, company)
   eventIndexCache.set(ledger, rebuilt)
-  return rebuilt.acc.index()
+  // 追平：快照之后追加的事件；若其间出现 ts 回填（增量前提不满足）则保留全量态，下次调用按稳态规则重建
+  // （不丢事件：游标=已交付集合的链尾）
+  return incrementalEventIndex(ledger, rebuilt) ?? rebuilt.acc.index()
 }
 
 export async function collectPhase(rt: EngineRuntime, ctx: TickCtx): Promise<CollectOutcome> {
@@ -265,7 +295,8 @@ export async function collectPhase(rt: EngineRuntime, ctx: TickCtx): Promise<Col
     // —— 相位 1 尾：DEV-49 A4 双哨（未知态哨+状态集巡逻核，docs/52-§十；体=sentinels.ts，
     // 键派生=events-index.ts）——流外态单/出厂态回流不再只走 NOOP 静默观测链：ESCALATE
     // 落账（词表既有名）；哨计 mutations（RESUME 同口径）——有哨账的拍不落心跳。
-    const index = eventIndexOf(ledger, config.company)
+    // 索引冷启动全量重建分批让出（task-179）：冷启第一拍此处 await 数秒至十余秒，期间循环保持应答。
+    const index = await eventIndexOf(ledger, config.company)
     const { alarmed: unknownStateAlarmed, foreignKnown, drift: statusSetDrift, declaredMissing: declaredStatusMissing, declaredExtra: platformStatusExtra } = await runDev49Sentinels({
       issues,
       flowOf,

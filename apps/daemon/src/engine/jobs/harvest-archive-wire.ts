@@ -70,8 +70,8 @@ export interface HarvestReconStepArgs {
   makeEvent: HarvestMakeEvent
 }
 
-/** 相位 4 尾 P3 对账步：构造入参并执行（guard 缺省=既有直拷，旧调用零行为变化） */
-export function runHarvestReconStep(args: HarvestReconStepArgs): HarvestReconResult | undefined {
+/** 相位 4 尾 P3 对账步：构造入参并执行（guard 缺省=既有直拷，旧调用零行为变化；索引全量重建分批让出→async） */
+export async function runHarvestReconStep(args: HarvestReconStepArgs): Promise<HarvestReconResult | undefined> {
   const deps: HarvestReconDeps = {
     ledger: args.ledger,
     companyDir: args.companyDir,

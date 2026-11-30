@@ -31,7 +31,8 @@
  *     业务事件词（STALL_SILENT／STALL 响置/咬合/收口）、`writer-fence-released`、`STALL/write-mode-*` 不计。
  *
  * 类型（JSDoc；本文件是 .mjs，不依赖 TS 语法）：
- * @typedef {{kind: 'ok'|'previous-pid'|'not-ready', http: number|null, pid: number|null, okBody: boolean, reason?: string, atMs: number}} HealthProbe
+ * @typedef {{kind: 'ok'|'previous-pid'|'not-ready', http: number|null, pid: number|null, okBody: boolean, reason?: string, atMs: number,
+ *            reasons?: string[], lagMs?: number|null}} HealthProbe
  * @typedef {'acquire'|'soak'} HealthWaitPhase
  * @typedef {{replaced: boolean, pid: number|null, previousPid: number|null, waitedMs: number, totalMs: number, soakMs: number, observations: HealthProbe[], phase: HealthWaitPhase, reason?: string}} HealthWaitResult
  * @typedef {{clean: boolean, hits: string[], transients: string[]}} FenceStallScan
@@ -155,16 +156,20 @@ export async function probeDeployHealth(url, previousPid, options = {}) {
     const body = await response.json().catch(() => null)
     const pid = body !== null && typeof body.pid === 'number' && Number.isFinite(body.pid) ? body.pid : null
     const okBody = body !== null && body.ok === true
+    // task-179 观测字段（不是放行条件）：healthz `reasons` 原文（如 chain-verifying）与 `loop.lagMs`——
+    // 「进程在应答的 503」与「无应答（unreachable）」必须在落盘记录里分得清（docs/quality/event-loop-stall-bound.md §7）
+    const seen = classifyProbeBody(body)
+    const extra = { reasons: seen.reasons, lagMs: seen.lagMs }
     if (response.status !== 200) {
-      return { kind: 'not-ready', http: response.status, pid, okBody, reason: `http-${String(response.status)}`, atMs }
+      return { kind: 'not-ready', http: response.status, pid, okBody, reason: `http-${String(response.status)}`, atMs, ...extra }
     }
-    if (!okBody) return { kind: 'not-ready', http: response.status, pid, okBody, reason: 'body-not-ok', atMs }
-    if (pid === null) return { kind: 'not-ready', http: response.status, pid, okBody, reason: 'body-pid-missing', atMs }
+    if (!okBody) return { kind: 'not-ready', http: response.status, pid, okBody, reason: 'body-not-ok', atMs, ...extra }
+    if (pid === null) return { kind: 'not-ready', http: response.status, pid, okBody, reason: 'body-pid-missing', atMs, ...extra }
     if (previousPid !== null && pid === previousPid) {
       // 假成功窗口：旧 daemon 尚未停完仍在应答——不得判成功
-      return { kind: 'previous-pid', http: response.status, pid, okBody, reason: 'still-previous-pid', atMs }
+      return { kind: 'previous-pid', http: response.status, pid, okBody, reason: 'still-previous-pid', atMs, ...extra }
     }
-    return { kind: 'ok', http: response.status, pid, okBody, atMs }
+    return { kind: 'ok', http: response.status, pid, okBody, atMs, ...extra }
   } catch (err) {
     // 过渡态（连接拒绝/超时）=旧 daemon 已停、新 daemon 尚未起（含 writer-lease 首启失败重试窗）
     return {
@@ -172,10 +177,54 @@ export async function probeDeployHealth(url, previousPid, options = {}) {
       http: null,
       pid: null,
       okBody: false,
+      reasons: [],
+      lagMs: null,
       reason: `unreachable:${err instanceof Error ? err.message : String(err)}`,
       atMs,
     }
   }
+}
+
+/**
+ * 从 healthz 体取观测字段：`reasons`（字符串数组原文）与 `loop.lagMs`（有限数字，否则 null）。体坏/缺字段＝空值。
+ * @param {unknown} body
+ * @returns {{reasons: string[], lagMs: number|null}}
+ */
+export function classifyProbeBody(body) {
+  const reasons = body !== null && typeof body === 'object' && Array.isArray(/** @type {any} */ (body).reasons)
+    ? /** @type {unknown[]} */ (/** @type {any} */ (body).reasons).filter((r) => typeof r === 'string')
+    : []
+  const loop = body !== null && typeof body === 'object' ? /** @type {any} */ (body).loop : undefined
+  const lag = loop !== null && typeof loop === 'object' ? /** @type {any} */ (loop).lagMs : undefined
+  return { reasons, lagMs: typeof lag === 'number' && Number.isFinite(lag) ? lag : null }
+}
+
+/**
+ * 探测归类（摘要用）：`ok`／`previous-pid`／`unreachable`（无应答）／`<http>[<reasons 用 + 连接>]`（进程在应答的 not-ready，
+ * 如 `503[chain-verifying]`）。只影响可读摘要，不影响判定。
+ * @param {HealthProbe} probe
+ * @returns {string}
+ */
+export function probeClass(probe) {
+  if (probe.kind !== 'not-ready') return probe.kind
+  if (probe.http === null) return 'unreachable'
+  const reasons = Array.isArray(probe.reasons) ? probe.reasons : []
+  return `${String(probe.http)}${reasons.length > 0 ? `[${reasons.join('+')}]` : ''}`
+}
+
+/**
+ * 观测汇总（task-179；只观测不判）：`unreachableProbes`＝无应答探数；`loopLagMaxMs`＝各探 `loop.lagMs` 的最大值（都无＝null）。
+ * @param {HealthWaitResult} result
+ * @returns {{unreachableProbes: number, loopLagMaxMs: number|null}}
+ */
+export function healthObservations(result) {
+  let loopLagMaxMs = null
+  let unreachableProbes = 0
+  for (const probe of result.observations) {
+    if (probe.kind === 'not-ready' && probe.http === null) unreachableProbes += 1
+    if (typeof probe.lagMs === 'number' && (loopLagMaxMs === null || probe.lagMs > loopLagMaxMs)) loopLagMaxMs = probe.lagMs
+  }
+  return { unreachableProbes, loopLagMaxMs }
 }
 
 /**
@@ -267,13 +316,17 @@ export async function waitForReplacedDaemon(options) {
  */
 export function summarizeHealthWait(result) {
   /** @type {string[]} */
+  // task-179：not-ready 细分为「进程在应答的 503[reasons]」与「unreachable（无应答）」——15:11 事故里前者是预期、后者才是停顿现场
   const transitions = []
   for (const probe of result.observations) {
-    if (transitions.length === 0 || transitions[transitions.length - 1] !== probe.kind) transitions.push(probe.kind)
+    const cls = probeClass(probe)
+    if (transitions.length === 0 || transitions[transitions.length - 1] !== cls) transitions.push(cls)
   }
   const lastPid = result.pid !== null ? `last-pid=${String(result.pid)}` : 'last-pid=none'
   const soakPart = typeof result.soakMs === 'number' && result.soakMs > 0 ? `；soak=${String(result.soakMs)}ms` : ''
-  return `previous-pid=${result.previousPid === null ? 'none' : String(result.previousPid)}；${lastPid}；probes=${String(result.observations.length)}；transitions=${transitions.join('→')}；phase=${result.phase}；waited=${String(result.waitedMs)}ms${soakPart}；total=${String(result.totalMs)}ms；reason=${result.reason ?? 'ok'}`
+  const observed = healthObservations(result)
+  const lagPart = observed.loopLagMaxMs === null ? '' : `；loop-lag-max=${String(observed.loopLagMaxMs)}ms`
+  return `previous-pid=${result.previousPid === null ? 'none' : String(result.previousPid)}；${lastPid}；probes=${String(result.observations.length)}；transitions=${transitions.join('→')}；phase=${result.phase}；waited=${String(result.waitedMs)}ms${soakPart}；total=${String(result.totalMs)}ms；unreachable=${String(observed.unreachableProbes)}${lagPart}；reason=${result.reason ?? 'ok'}`
 }
 
 // ————————————————————————— CLI（717 演练/测试用；与 deploy.mjs 共用同一实现） —————————————————————————
@@ -358,6 +411,7 @@ async function main(argv) {
     ...result,
     gate: { healthTimeoutMs: timeoutMs, soakMs, ...(gate.relaxed ? { relaxed: true, relaxedReason: gate.relaxedReason, violations: gate.violations } : { relaxed: false }) },
     fenceLog,
+    ...healthObservations(result),
     summary: summarizeHealthWait(result),
   }
   emit(payload)

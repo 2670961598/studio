@@ -13,6 +13,9 @@
  *      放宽须显式 --relax-gate <原因> 并落盘）；soak 另计（首健康用时 vs 总时长）；候选在上限后失守 exit 3；
  *      --daemon-log 只扫本次新增行、只计写者租约/围栏失效类（业务事件词不计）；未指定 → fenceLog=unchecked。
  *      与 scripts/guardian.mjs 的 STARTUP_RESTART_DEADLINE_FLOOR_MS 同值由本文件钉死（读源码文本比对）。
+ *   8) 两种 not-ready 可辨（task-179；docs/quality/event-loop-stall-bound.md §7）：进程在应答的 503[chain-verifying]
+ *      （预期冷启动）与 unreachable（无应答＝循环被冻/挂死，15:11 事故 soak 形态）在 observations/summary/落盘里分得清，
+ *      并记 loop-lag-max；只加观测——soak 窗内失守仍硬回滚（exit 3）。
  */
 import { spawn } from 'node:child_process'
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -60,12 +63,16 @@ interface CliResult {
   stderr: string
 }
 
-/** 起一个按顺序返回健康响应的假 daemon（用尽后重复最后一步） */
-function startFakeDaemon(steps: Array<{ status?: number; body?: unknown }>): Promise<{ url: string; hits: () => number }> {
+/** 起一个按顺序返回健康响应的假 daemon（用尽后重复最后一步；`drop`＝掐断连接模拟「无应答」） */
+function startFakeDaemon(steps: Array<{ status?: number; body?: unknown; drop?: boolean }>): Promise<{ url: string; hits: () => number }> {
   let index = 0
   const server = createServer((_req, res) => {
     const step = steps[Math.min(index, steps.length - 1)] ?? { body: { ok: true, pid: 1 } }
     index += 1
+    if (step.drop) {
+      res.destroy()
+      return
+    }
     res.statusCode = step.status ?? 200
     res.setHeader('content-type', 'application/json')
     res.end(JSON.stringify(step.body ?? {}))
@@ -412,6 +419,47 @@ describe('部署门禁（task-177：下限 fail-closed、soak 另计、daemon �
     expect(missingLog.clean).toBe(false)
     expect(missingLog.hits).toHaveLength(1)
     expect(missingLog.hits[0]).toContain('daemon-log-missing:')
+  })
+
+  it('两种 not-ready 可辨（task-179）：503 chain-verifying（进程在应答）→ 每探落 http/reasons/lagMs、summary 细分 503[chain-verifying]、loop-lag-max 落盘；等待上限内转 ok → exit 0（预期冷启动不是失败）', async () => {
+    const daemon = await startFakeDaemon([
+      { status: 503, body: { ok: false, pid: 73001, uptimeMs: 4321, reasons: ['chain-verifying'], chain: { ok: false, verifying: true }, loop: { lagMs: 1832, windowMs: 60_000 } } },
+      { status: 503, body: { ok: false, pid: 73001, reasons: ['chain-verifying'], loop: { lagMs: 95, windowMs: 60_000 } } },
+      { body: { ok: true, pid: 73001, reasons: [], loop: { lagMs: 12, windowMs: 60_000 } } },
+    ])
+    const result = await runHealthCli([
+      '--wait', '--json', ...RELAX, '--url', daemon.url, '--previous-pid', 'none', '--soak-ms', '0', '--timeout-ms', '4000', '--interval-ms', '60',
+    ])
+    expect(result.status).toBe(0)
+    const payload = parseJson(result.stdout)
+    expect(payload).toMatchObject({ replaced: true, pid: 73001, unreachableProbes: 0, loopLagMaxMs: 1832 })
+    const observations = payload.observations as Array<{ kind: string; http: number | null; reasons?: string[]; lagMs?: number | null }>
+    expect(observations[0]).toMatchObject({ kind: 'not-ready', http: 503, reasons: ['chain-verifying'], lagMs: 1832 })
+    expect(observations[observations.length - 1]).toMatchObject({ kind: 'ok', http: 200, reasons: [], lagMs: 12 })
+    const summary = String(payload.summary)
+    expect(summary).toContain('transitions=503[chain-verifying]→ok')
+    expect(summary).toContain('unreachable=0')
+    expect(summary).toContain('loop-lag-max=1832ms')
+  })
+
+  it('soak 窗内无应答（假 daemon 掐断连接）→ 归类 unreachable（不是 503）、unreachable 计数落盘、reason=soak-interrupted(…, unreachable:…)；过了等待上限即硬回滚 exit 3（15:11 事故形态；观测不放宽门禁）', async () => {
+    const daemon = await startFakeDaemon([
+      ...Array.from({ length: 10 }, () => ({ body: { ok: true, pid: 84001, reasons: [], loop: { lagMs: 8 } } })),
+      { drop: true },
+    ])
+    const result = await runHealthCli([
+      '--wait', '--json', ...RELAX, '--url', daemon.url, '--previous-pid', 'none', '--soak-ms', '2000', '--timeout-ms', '200', '--interval-ms', '50',
+    ])
+    expect(result.status).toBe(3)
+    const payload = parseJson(result.stdout)
+    expect(payload.replaced).toBe(false)
+    expect(payload.phase).toBe('soak')
+    expect(String(payload.reason)).toMatch(/^soak-interrupted\(pid=84001, unreachable:/)
+    expect(Number(payload.unreachableProbes)).toBe(1)
+    expect(payload.loopLagMaxMs).toBe(8)
+    expect(String(payload.summary)).toContain('transitions=ok→unreachable')
+    expect(String(payload.summary)).toContain('unreachable=1')
+    expect(Number(payload.totalMs)).toBeLessThan(3_000)
   })
 
   it('同一组数字：deploy-health 门禁下限（240000/90000）与 guardian 启动期最早重启时刻下限同值（源码文本比对，防双源漂移）', () => {

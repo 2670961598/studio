@@ -101,3 +101,20 @@ ARCH-01 新增 writer-fence：daemon 启动时先取得租约（token=1，TTL 30
 - **根因**：task-175 异步校验（1000 行/批 + setImmediate）在 1.18M 事件/外置盘下仍出现单次 28.7s 阻塞（具体阻塞源待 task-179 定位：批查询/哈希/GC/checkpoint/锁竞争）。
 - **处置**：P0 **task-179** 已开工（定位+停顿上界修复+大链 loop-lag 测试+runbook 观测）；修复+独立验证前不再部署；生产保持 `db42eef1`（旧构建）。
 - **门禁复盘**：soak 探活失败硬回滚判定正确；需区分 healthz `chain-verifying`(503) 与「无响应挂死」，并在部署冒烟采集 `[loop-lag]`（纳入 task-179）。
+
+### 补遗（task-179，2026-11-30）：根因更正、修复与验证
+- **根因更正**：上条把 28.7s 归给 task-175 异步链复核，定位结论相反——**复核是被饿死的受害者，不是阻塞源**：隔离副本
+  （1,187,644 行）CPU profile 与分批计时显示 `verifyEventsChainAsync` 自身最大同步段 40.3ms（外置盘 35.3ms）、>100ms 批 0 个。
+  28.7s 是**首拍哨兵事件索引重建的同步全表 `queryEvents`＋GC**；日志里紧随的 ≈33s 窗（`seq=1180601`／`1180627`）是
+  **首个对账拍的同类全量重建**。生产那次复核其实在 77.1s 以 `verified` 收尾（`boot-reverify=verified`）——打断 soak 的是
+  第二次停顿；`timed-out` 只出现在隔离复现（重载）里。
+- **修复**（设计与证据：`docs/quality/event-loop-stall-bound.md`；不改契约／yaml／事件词，不调 TTL／宽限／拍龄判据）：
+  store 新增 `streamEvents` 分批流式读面（与 `queryEvents` 同集同序，每条语句后让出），哨兵／对账两个索引的全量重建改走它。
+  修复后隔离实测又暴露两处残余，一并处理：① 首个对账拍**内联等**流式重建 31.8–41.9s，超过 healthz 拍龄判据
+  （`tick-stalled` 503 持续 11–16s，正落在健康转绿后的 soak 窗内）→ 全量重建移出拍：首拍 collect 后由拍入口起**后台预热**（只建不提交），
+  预热在飞则该拍跳过本轮；② 对账**扫描段**逐锚点同步读盘／哈希 5–8s（重载；生产未过载 1.2–3.9s，每 30 拍一次）→
+  25ms／400 锚点时间片让出。
+- **门禁观测**：`deploy-health --json` 与部署成功态 `state.health` 多带 `loopLagMaxMs`／`unreachableProbes`；healthz
+  `503 chain-verifying`＝预期（有响应、复核在飞），`unreachable`＝挂死；soak 探活失败仍硬回滚（判据不变）。runbook
+  §3.2／§3.5 已记「chain-verifying 不是失败，但要观测」及复盘顺序（先看 `transitions` 有无 `unreachable`，再对照同窗
+  `[loop-lag]`）。

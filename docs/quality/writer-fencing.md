@@ -197,6 +197,9 @@ token 20/21/22…各命自杀一次后被 guardian 拉起），同期 loop-lag �
   `loop.lagMs`（healthz）与 `[loop-lag] lagMs=…` 行（>1000ms 每分钟一行）仍是需要归因的告警面。
 - 新增阻塞作业应移入子进程 / worker，或拆成拍间可让出的异步片段；单次同步工作预算应远小于 `TTL − 周期`（80s），
   并以 loop-lag 观测验证。
+- **台账全表工作单个同步段 ≤100ms（目标）／≤500ms（硬界）**（task-179，`docs/quality/event-loop-stall-bound.md` §2）：
+  链校验各批与事件派生索引重建各批同受此约束。15:11 事故的 `lagMs=28701` 归因＝boot 期**同步**全表 `queryEvents`
+  物化（哨兵事件索引／落位对账索引冷启动重建）＋GC，不是 §8 的异步校验（它单批 ≤40ms，是被冻住的一方）。
 - 台账在外部盘上时：`busy_timeout=5000` 意味着写锁争用会让续期**同步阻塞最多 5s**（计入 loop-lag）；续期遇 BUSY/IO 现走
   §7.2 重试，而非直接 fail-closed。
 - 排障口径：`STALL/writer-fence-expired`（`op=renew`）出现 ⇒ 先看同期 `[loop-lag]` 尖峰归因同步阻塞，再看盘；
@@ -236,6 +239,8 @@ token 20/21/22…各命自杀一次后被 guardian 拉起），同期 loop-lag �
   seq（校验期间新追加的链行归下一次 delta）。单批停顿 ≈25–100ms（随盘速）；本机 6000 行实测：同步 749ms →
   异步最大停顿 < 同步的 1/3，心跳续期照常。覆盖反向核对步长=批×4；**诚实边界**：`UNIQUE(event_id)` 完好时逐区间
   反向核对不可达（计数相等 ∧ 前向链通过 ⟹ 一一对应），它只是 schema 被篡改时的兜底，不伪造命中。
+  **118 万行实测（task-179，隔离副本，外置盘）**：批 p50 15ms／最大 40ms、>100ms 批 0 个、总时长 ≈21s——本面
+  无超界同步段（`docs/quality/event-loop-stall-bound.md` §1）。
 - **读取器**（`apps/daemon/src/assembly/serve/liveness/chain-snapshot.ts`；run.ts 装配处 boot 主动 kick——
   无检查点的全量在 guardian 启动宽限内起跑，不等首个被计失败的探测）：
   - 检查点在库 → delta（同步、毫秒级：6000 行 ≈3ms），成功即写回检查点；TTL 120s 内直接复用摘要。
@@ -532,6 +537,10 @@ pre-fence 钩子注入 `delayMs` 慢启动，`tickMs 25`；daemon TTL 固定 30s
 
 1. 全量复核与开库后启动段在同一事件循环交替推进（§9.3）——真并行需把复核移入 worker 线程（只读连接），本单不做，
    按实测归因再立项。
+   **生产实测（2026-11-30 15:11 第三次重部署）**：`[boot-timing]` 至可服务 1.245s、`chain-reverify=77068ms`（118.7 万行，
+   外置盘）——复核期间同窗另有 boot 期同步全表索引重建（28.7s 停顿源，task-179 改流式，见
+   `docs/quality/event-loop-stall-bound.md`）；外置盘冷页 I/O 会放大单批耗时（同页冷 226ms／暖 26ms），故事件派生
+   索引重建带慢批自适应。
 2. `X`/`Y` 分段基线待新构建首次部署的 `[boot-timing]` 行回填；本单不部署、不重启生产。
 3. `chainVerification` 是 store 开库面的加法选项，不属契约/配置冻结面；`daemon.yaml` 不新增键。
 4. `--daemon-log` 缺省路径按 `ops/launchd` 约定；多 label（787）部署各 label 日志不同——未传 `--daemon-log` 且缺省

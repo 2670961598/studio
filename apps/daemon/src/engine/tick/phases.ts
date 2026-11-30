@@ -132,13 +132,14 @@ export async function runPhases(
     // —— 相位 4 收割尾·落位对账步（P3，studio-dev-100 提案 §4.3-1；docs/17-§2 相位内
     //    步骤——不增删相位）：PATROL job= 锚的收割成功单 × jobs[].output 声明落点 ×
     //    公司目录实际文件——缺归档=REPORT_MISSING 事件+内容哈希幂等补收（先事件后搬运；
-    //    异哈希转人工绝不覆盖）。节流 N 拍一扫（全量事件扫描，量级口径同 mirrorRescan）；
+    //    异哈希转人工绝不覆盖）。节流 N 拍一扫（事件索引增量；全量重建分批让出——task-179，
+    //    docs/quality/event-loop-stall-bound.md §3.3；量级口径同 mirrorRescan）；
     //    companyDir 未注入=面未开零行为；对账只补漏不改判（四要件/GATE 语义冻结）——
     let recon: HarvestReconResult | undefined
     const reconEvery = config.harvestReconEveryTicks ?? 30
     if (config.companyDir !== undefined && reconEvery > 0 && seq % reconEvery === 0) {
       const at = now()
-      recon = runHarvestReconStep({ ledger, companyDir: config.companyDir, at, config, tickEvents, errors, makeEvent })
+      recon = await runHarvestReconStep({ ledger, companyDir: config.companyDir, at, config, tickEvents, errors, makeEvent })
       if (recon !== undefined) harvest.recon = recon
     }
 

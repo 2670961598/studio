@@ -13,6 +13,7 @@ import { excludedDomainRefs, type ExcludedDomainRef } from '../backup.ts'
 import { GENESIS_HASH, computeEventHash, verifyEventsChain, type EventsChainReport } from '../events-chain.ts'
 import { sameEvent } from '../event-compare.ts'
 import { rowToEvent, type SqlRow } from '../row-helpers.ts'
+import { createEventStream, type EventStreamFilter, type EventStreamOptions, type EventStreamResult } from './events-stream.ts'
 import { errorMessage, type AppendResult } from './shared.ts'
 
 /**
@@ -53,6 +54,12 @@ export interface EventsFace {
    * append-only 不保证 ts 单调，链 seq 是唯一权威顺序）。返回 seq+event 对，供事件索引增量累积器用。
    */
   queryEventsAfterChainSeq(seq: number): Array<{ readonly seq: number; readonly event: EventRecord }>
+  /**
+   * 分批流式读面（task-179；docs/quality/event-loop-stall-bound.md §3.1）：与 `queryEvents(filter)` 升序同集同序，
+   * 逐批交付、批间让出事件循环——供事件派生索引全量重建（boot 期不得同步物化整表）。面向全量／近全量；
+   * 选择性查询仍用 queryEvents。返回 count／已交付集合的链尾 seq／末条／让出次数。
+   */
+  streamEvents(filter: EventStreamFilter, visit: (events: readonly EventRecord[]) => void, opts?: EventStreamOptions): Promise<EventStreamResult>
   /** 链尾 seq（=事件数；链无空洞自增）；用于增量游标/回退判定 */
   eventsChainTipSeq(): number
   /**
@@ -222,6 +229,7 @@ export function createEventsFace(db: DatabaseSync): EventsFace {
     queryEvents,
     queryEventsAfterChainSeq,
     eventsChainTipSeq,
+    streamEvents: createEventStream(db),
     verifyEventsChain: () => verifyEventsChain(db),
     dumpEvents,
   }

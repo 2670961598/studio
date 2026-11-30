@@ -46,7 +46,7 @@ import { isSafeRelativeOutputPath, parseJobOps } from '@studio-next/company'
 import type { IssueRecord, TicketId } from '@studio-next/contract'
 import type { Ledger } from '@studio-next/store'
 import { reportFileName } from './output-account.ts'
-import { commitReconIndex, invalidateReconIndex, reconIndexOf } from './harvest-recon-index.ts'
+import { commitReconIndex, invalidateReconIndex, reconIndexForTick } from './harvest-recon-index.ts'
 import { expectedSentinel, verifySidecarSentinelAtPath } from './sentinel.ts'
 
 /**
@@ -178,7 +178,20 @@ export interface HarvestReconDeps {
    * 事件与 onProblem 如实留痕）。缺省不注入=既有直拷（旧调用零行为变化）。
    */
   guardEvidenceExport?: (text: string) => string
+  /**
+   * 让出原语（task-179 扫描段时间片；缺省 setImmediate）——测试注入以计让出点/量片长，不影响判定。
+   */
+  yieldControl?: () => Promise<void>
 }
+
+/**
+ * 扫描段时间片（task-179，docs/quality/event-loop-stall-bound.md §3.3）：逐锚点同步读盘/哈希/内容门累计到片长
+ * 或锚点数即让出事件循环——单个同步段 ≤ SCAN_SLICE_MS＋一个锚点的费用（生产 118 万行库整段 1.2–3.9s、
+ * 重载 5–8s，是 soak 探活超时的残余源）。两阈值任一命中即让出：时间片治慢盘/大文件，锚点数治快而多。
+ */
+const SCAN_SLICE_MS = 25
+const SCAN_SLICE_ANCHORS = 400
+const yieldToEventLoop = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve))
 
 /** 对账步结果（tick 汇报面；phase 4 尾计入 harvest.recon） */
 export interface HarvestReconResult {
@@ -204,6 +217,8 @@ export interface HarvestReconResult {
   scanMode?: 'full' | 'delta'
   /** 本次扫描事件数（full=全量行数，delta=新增行数） */
   newEvents?: number
+  /** task-179：索引预热在飞，本拍跳过未对账（零事件、游标不动；下一轮取用） */
+  skipped?: 'index-warming'
 }
 
 /** 单文件 sha256（内容哈希幂等的判定基元；读失败=undefined——调用面转人工） */
@@ -239,9 +254,9 @@ function reportPathOfGatePass(note: string | undefined): string | undefined {
  *   3. 非岗单/未声明落点/未收割成功 → 不扫（对账只治「写错位/漏收」，不治「没写」——
  *      94 号工况由收割面 HARVEST_INCOMPLETE 事件化，不在此补收不代写，R7）。
  *
- * throws 永不——一切异常折进 manual/onProblem（对账步不牵动拍语义）。
+ * throws 永不（async 后＝reject 永不）——一切异常折进 manual/onProblem（对账步不牵动拍语义）。
  */
-export function runHarvestRecon(deps: HarvestReconDeps): HarvestReconResult {
+export async function runHarvestRecon(deps: HarvestReconDeps): Promise<HarvestReconResult> {
   const { ledger, companyDir, emit } = deps
   const result: HarvestReconResult = {
     scanned: 0,
@@ -267,7 +282,18 @@ export function runHarvestRecon(deps: HarvestReconDeps): HarvestReconResult {
   try {
     // 事件派生索引（studio-dev-812 后续：增量——缓存+kv chain-seq 游标命中只扫新增；
     // 缺失/超前/空洞/ts 乱序回退全量并修复游标；失败抛出由本函数 catch 明报，不漏事件）。
-    const indexOutcome = reconIndexOf(ledger)
+    // 全量重建分批让出（task-179）：首拍此处 await 数秒至十余秒，期间事件循环保持应答。
+    const indexStartedAt = performance.now()
+    // 预热在飞 ⇒ 本拍不等重建（拍长不越过 healthz 拍龄判据），跳过本轮；下一轮取用（task-179）
+    const indexOutcome = await reconIndexForTick(ledger)
+    if (indexOutcome === undefined) {
+      console.log('[harvest-recon] 索引预热在飞：本轮跳过（拍不等重建；下一轮取用）')
+      result.skipped = 'index-warming'
+      return result
+    }
+    if (indexOutcome.mode === 'full') {
+      console.log(`[harvest-recon] 索引全量重建 newEvents=${indexOutcome.newEvents} cursor=${indexOutcome.state.cursor} 耗时=${Math.round(performance.now() - indexStartedAt)}ms（分批让出）`)
+    }
     result.scanMode = indexOutcome.mode
     result.newEvents = indexOutcome.newEvents
     const { anchorOf, gatePass, reported } = indexOutcome.state
@@ -354,7 +380,16 @@ export function runHarvestRecon(deps: HarvestReconDeps): HarvestReconResult {
       }
       result.sentinelMissing += 1
     }
+    let sliceStartedAt = performance.now()
+    let anchorsInSlice = 0
     for (const [ticket, anchor] of anchorOf) {
+      // 扫描段时间片让出（task-179）：片长/锚点数任一到界即让出；判定与事件语义不变
+      if (anchorsInSlice >= SCAN_SLICE_ANCHORS || performance.now() - sliceStartedAt >= SCAN_SLICE_MS) {
+        await (deps.yieldControl ?? yieldToEventLoop)()
+        sliceStartedAt = performance.now()
+        anchorsInSlice = 0
+      }
+      anchorsInSlice += 1
       const job = ledger.getJob(anchor.jobId)
       if (job === undefined) continue // job 失联（热更移除？）——无落点声明可对
       // 127-A R4⑥/R3 丁案：巡查物化单零收割语义——计观测数即止（不事件化；诚实性由

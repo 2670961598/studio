@@ -1,6 +1,7 @@
 /**
  * 785：事件索引增量累积器与全量重建逐字段等价；collect eventIndexOf 游标增量/重启 bootstrap/
- * 游标缺口回退全量（fail-safe）。
+ * 游标缺口回退全量（fail-safe）。全量重建自 task-179 起走 store streamEvents 分批让出（eventIndexOf 为 async；
+ * 停顿上界用例见同目录 event-index-stream-lag.test.ts）。
  */
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -77,7 +78,7 @@ describe('createEventIndexAccumulator：增量与全量逐字段等价', () => {
 })
 
 describe('collect.eventIndexOf：F1 重启全量重建 / F2 乱序 ts 回填', () => {
-  it('F1：新 ledger 对象（模拟重启）+ 既有持久游标 → 无条件全量重建，index ≡ 全量', () => {
+  it('F1：新 ledger 对象（模拟重启）+ 既有持久游标 → 无条件全量重建，index ≡ 全量', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'event-index-restart-'))
     dirs.push(dir)
     const dbPath = path.join(dir, 'l.sqlite')
@@ -85,7 +86,7 @@ describe('collect.eventIndexOf：F1 重启全量重建 / F2 乱序 ts 回填', (
     try {
       for (const item of SAMPLE.slice(0, 7)) first.appendEvent(item.record)
       // 首进程：建索引（写游标）
-      const before = snapshotOf(eventIndexOf(first, COMPANY))
+      const before = snapshotOf(await eventIndexOf(first, COMPANY))
       expect(ledger_kvHasCursor(first)).toBe(true)
       expect(before).toEqual(snapshotOf(buildEventIndex(SAMPLE.slice(0, 7).map((x) => x.record))))
     } finally {
@@ -95,7 +96,7 @@ describe('collect.eventIndexOf：F1 重启全量重建 / F2 乱序 ts 回填', (
     const second = openLedger(dbPath)
     try {
       expect(ledger_kvHasCursor(second)).toBe(true)
-      const restarted = snapshotOf(eventIndexOf(second, COMPANY))
+      const restarted = snapshotOf(await eventIndexOf(second, COMPANY))
       const full = snapshotOf(buildEventIndex(SAMPLE.slice(0, 7).map((x) => x.record)))
       expect(restarted).toEqual(full) // F1 阻断项：不得为空索引
       expect(restarted.seenKeys).toEqual(full.seenKeys)
@@ -105,20 +106,20 @@ describe('collect.eventIndexOf：F1 重启全量重建 / F2 乱序 ts 回填', (
     }
   })
 
-  it('F2：进程内缓存存在时追加 ts 小于 cursor.ts 的事件 → 检测回填并全量重建（不丢事件）', () => {
+  it('F2：进程内缓存存在时追加 ts 小于 cursor.ts 的事件 → 检测回填并全量重建（不丢事件）', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'event-index-backfill-'))
     dirs.push(dir)
     const ledger = openLedger(path.join(dir, 'l.sqlite'))
     try {
       const base = SAMPLE.slice(0, 6)
       for (const item of base) ledger.appendEvent(item.record)
-      const first = snapshotOf(eventIndexOf(ledger, COMPANY))
+      const first = snapshotOf(await eventIndexOf(ledger, COMPANY))
       expect(first).toEqual(snapshotOf(buildEventIndex(base.map((x) => x.record))))
       // 追加一个 ts 比 cursor.ts 更早的“迟到回填”事件（append-only 允许，链 seq 更大）
       const late = ev(0, 'T-7', 'DISPATCH', 'intent=late')
       const lateRecord = { ...late.record, ts: 1_700_000_000_000 - 10 }
       ledger.appendEvent(lateRecord)
-      const after = snapshotOf(eventIndexOf(ledger, COMPANY))
+      const after = snapshotOf(await eventIndexOf(ledger, COMPANY))
       // T-1 两条 DISPATCH → attempt=3；其余单 attempt=1（DISPATCH 计数+1）
       expect(after.attempts).toEqual([3, 1, 1, 1])
       expect(after.seenKeys).toEqual([...buildEventIndex([...base.map((x) => x.record), lateRecord]).seenKeys].sort())
@@ -129,7 +130,7 @@ describe('collect.eventIndexOf：F1 重启全量重建 / F2 乱序 ts 回填', (
     }
   })
 
-  it('同 ts 多 id：链序增量不重不漏（seq 权威顺序）', () => {
+  it('同 ts 多 id：链序增量不重不漏（seq 权威顺序）', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'event-index-samets-'))
     dirs.push(dir)
     const ledger = openLedger(path.join(dir, 'l.sqlite'))
@@ -139,7 +140,7 @@ describe('collect.eventIndexOf：F1 重启全量重建 / F2 乱序 ts 回填', (
       const b = { id: `${'0'.repeat(25)}B`, ts, company: COMPANY, issue: 'T-B', event: 'DISPATCH' as const, actor: 'daemon', attempt: 1, level: 1, dept: 'departments/工程部', tokens: { input: 0 }, note: 'intent=kb' }
       ledger.appendEvent(a)
       ledger.appendEvent(b)
-      const index = eventIndexOf(ledger, COMPANY)
+      const index = await eventIndexOf(ledger, COMPANY)
       expect(index.attemptOf('T-A' as never)).toBe(2)
       expect(index.attemptOf('T-B' as never)).toBe(2)
       expect([...index.seenKeys].sort()).toEqual(['ka', 'kb'])

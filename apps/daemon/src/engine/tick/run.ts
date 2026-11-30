@@ -10,6 +10,7 @@
  */
 import type { TickReport } from '../tick-report/types.ts'
 import { renewLaneLeases } from '../lanes/registry.ts'
+import { warmReconIndex } from '../jobs/harvest-recon-index.ts'
 import { mergeQueueFace } from '../merge/merge-lease.ts'
 import type { EngineRuntime } from '../runtime/types.ts'
 import { accountPhase } from './account.ts'
@@ -41,6 +42,9 @@ export async function runTick(rt: EngineRuntime): Promise<TickReport> {
   renewLaneLeases(rt, startedAt)
 
   const collected = await collectPhase(rt, ctx)
+  // 对账索引预热（task-179，docs/quality/event-loop-stall-bound.md §3.3）：首拍 collect 的索引重建完成后才起——不与
+  // 首拍抢循环（首拍挡着 healthz tick-never-ran）。幂等：缓存/预热成果已在或在飞 ⇒ 零行为；无公司目录＝无对账，不预热。
+  if (rt.config.companyDir !== undefined) warmReconIndex(rt.ledger)
   const sd = await stateDiffPhase(rt, ctx, collected)
   const run = await runPhases(rt, ctx, collected, sd)
   const account = await accountPhase(rt, ctx, collected, sd)

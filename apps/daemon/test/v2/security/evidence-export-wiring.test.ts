@@ -258,7 +258,7 @@ function readdirCount(dir: string): number {
 }
 
 describe('生产接线②：相位 4 尾 P3 对账补收（harvest-recon）归档前过闸', () => {
-  it('缺归档补收：干净证据 → repaired=1 且归档与工位副本一致', () => {
+  it('缺归档补收：干净证据 → repaired=1 且归档与工位副本一致', async () => {
     const ledger = openLedger(path.join(root, 'recon-ok.sqlite'))
     try {
       const companyDir = path.join(root, 'recon-ok-company')
@@ -269,7 +269,7 @@ describe('生产接线②：相位 4 尾 P3 对账补收（harvest-recon）归�
       writeFileSync(reportPath, text, 'utf8')
       seedJobTicket(ledger, 'T-4', 'report-job', 'reports/研发部/', reportPath)
       const gate = gateOf()
-      const r = runHarvestRecon({
+      const r = await runHarvestRecon({
         ledger,
         companyDir,
         emit: (): void => {},
@@ -286,7 +286,7 @@ describe('生产接线②：相位 4 尾 P3 对账补收（harvest-recon）归�
     }
   })
 
-  it('缺归档补收：命中探针秘密 → 拒发（manual++、目标零落盘、REPORT_MISSING 事件在案）', () => {
+  it('缺归档补收：命中探针秘密 → 拒发（manual++、目标零落盘、REPORT_MISSING 事件在案）', async () => {
     const ledger = openLedger(path.join(root, 'recon-blocked.sqlite'))
     try {
       const companyDir = path.join(root, 'recon-blocked-company')
@@ -298,7 +298,7 @@ describe('生产接线②：相位 4 尾 P3 对账补收（harvest-recon）归�
       const gate = gateOf()
       const emitted: string[] = []
       const problems: string[] = []
-      const r = runHarvestRecon({
+      const r = await runHarvestRecon({
         ledger,
         companyDir,
         emit: (name, ticket): void => {
@@ -319,7 +319,7 @@ describe('生产接线②：相位 4 尾 P3 对账补收（harvest-recon）归�
     }
   })
 
-  it('确定性拒发：同单同 srcHash 只过闸一次（跨拍跳过、不刷事件）；内容变化/new 单正常补收', () => {
+  it('确定性拒发：同单同 srcHash 只过闸一次（跨拍跳过、不刷事件）；内容变化/new 单正常补收', async () => {
     const ledger = openLedger(path.join(root, 'recon-blocked-retry.sqlite'))
     try {
       const companyDir = path.join(root, 'recon-blocked-retry-company')
@@ -338,26 +338,26 @@ describe('生产接线②：相位 4 尾 P3 对账补收（harvest-recon）归�
       const problems: string[] = []
       const run = (): ReturnType<typeof runHarvestRecon> =>
         runHarvestRecon({ ledger, companyDir, emit: (name, ticket): void => { emitted.push(`${name}:${ticket}`) }, onProblem: (m) => problems.push(m), guardEvidenceExport: guard })
-      const first = run()
+      const first = await run()
       expect(first.repaired).toBe(0)
       expect(guardCalls).toBe(1)
       expect(emitted.filter((line) => line === 'HARVEST_INVALID:T-5R')).toHaveLength(1)
       // 第二拍（模拟下一轮 recon）：同内容——不再过闸、不再落事件
-      const second = run()
+      const second = await run()
       expect(second.repaired).toBe(0)
       expect(guardCalls).toBe(1)
       expect(emitted.filter((line) => line === 'HARVEST_INVALID:T-5R')).toHaveLength(1)
       expect(gate.failures()).toHaveLength(1) // 出站闸只记首次阻断
       // 内容修好（hash 变）→ 自动重试并放行
       writeFileSync(blockedPath, `# REPORT\n证据已清理\n结论：通过\n`, 'utf8')
-      const third = run()
+      const third = await run()
       expect(third.repaired).toBe(1)
       expect(guardCalls).toBe(2)
       // 新增单（新 ticket）正常补收，不受旧单跳过表影响
       const cleanPath = path.join(ws, 'REPORT-clean.md')
       writeFileSync(cleanPath, '# REPORT\n结论：通过\n', 'utf8')
       seedJobTicket(ledger, 'T-6R', 'report-job', 'reports/研发部/', cleanPath)
-      const fourth = run()
+      const fourth = await run()
       expect(fourth.repaired).toBe(1)
     } finally {
       ledger.close()

@@ -233,7 +233,7 @@ describe('R4 读回门：工单型岗归档件 内容门④＋哨兵门⑤（127
     stack.ledger.close()
   })
 
-  it('清账路径（存量面·212 真数据回放）：归档侧车缺＋工位副本三元组 ok → 回填归档＋复核不再误报（幂等）', () => {
+  it('清账路径（存量面·212 真数据回放）：归档侧车缺＋工位副本三元组 ok → 回填归档＋复核不再误报（幂等）', async () => {
     // 复刻 live ledger 的 212 真形状（修复前已收割：GATE_PASS note 无 summary 段、
     // 无归档侧车；工位 deliverables/summary.json 携真三元组——nonce 亲复算一致）：
     // PATROL dedup=pln-daily-review-研发部@1792717202702 → expected nonce=3cf0e51d…c4cc。
@@ -289,18 +289,18 @@ describe('R4 读回门：工单型岗归档件 内容门④＋哨兵门⑤（127
       emitted.push({ name, ticket, note })
     }
     // 第一扫：回填归档侧车＋sentinelOk（误报欠账清账——零新事件）
-    const first = runHarvestRecon({ ledger, companyDir: companyRoot, emit })
+    const first = await runHarvestRecon({ ledger, companyDir: companyRoot, emit })
     expect(first).toMatchObject({ sentinelOk: 1, sentinelBackfilled: 1, sentinelMissing: 0 })
     expect(existsSync(`${target}.summary.json`)).toBe(true)
     expect(emitted.filter((e) => e.name === 'SENTINEL_MISSING')).toHaveLength(0) // 复核不再误报
     // 第二扫（幂等）：侧车已归档 → 直读 ok，不再计回填、零事件
-    const second = runHarvestRecon({ ledger, companyDir: companyRoot, emit })
+    const second = await runHarvestRecon({ ledger, companyDir: companyRoot, emit })
     expect(second).toMatchObject({ sentinelOk: 1, sentinelBackfilled: 0, sentinelMissing: 0 })
     expect(emitted).toHaveLength(0)
     ledger.close()
   })
 
-  it('清账路径负对照（pre-R1 存量）：工位副本无三元组 → 不回填不代写，照旧 fail-closed 欠账', () => {
+  it('清账路径负对照（pre-R1 存量）：工位副本无三元组 → 不回填不代写，照旧 fail-closed 欠账', async () => {
     // 机制前历史岗单（194 型：summary.json 在正位但无 sentinel 字段）＝真欠账非误报——
     // 回填门只治「写错位」，不治「没写」：SENTINEL_MISSING 照落（recon-key 幂等）。
     const id = 'r4-216-prer1'
@@ -349,7 +349,7 @@ describe('R4 读回门：工单型岗归档件 内容门④＋哨兵门⑤（127
         attempt: 1, level: 2, dept: 'departments/综合部', tokens: { input: 0 }, note,
       } satisfies EventRecord)
     }
-    const first = runHarvestRecon({ ledger, companyDir: companyRoot, emit })
+    const first = await runHarvestRecon({ ledger, companyDir: companyRoot, emit })
     expect(first).toMatchObject({ sentinelOk: 0, sentinelBackfilled: 0, sentinelMissing: 1 })
     expect(first.manual).toBe(0) // 归档在位哈希同——非转人工面
     expect(emitted).toHaveLength(1)
@@ -357,7 +357,7 @@ describe('R4 读回门：工单型岗归档件 内容门④＋哨兵门⑤（127
     expect(emitted[0]?.note).toContain('状态=unreadable') // 归档侧车缺＝不可读（如实暴露）
     expect(emitted[0]?.note).toContain('欠账不重派')
     expect(existsSync(`${target}.summary.json`)).toBe(false) // 不代写归档侧车
-    const second = runHarvestRecon({ ledger, companyDir: companyRoot, emit })
+    const second = await runHarvestRecon({ ledger, companyDir: companyRoot, emit })
     expect(second.sentinelMissing).toBe(1)
     expect(emitted).toHaveLength(1) // recon-key 幂等去重
     ledger.close()

@@ -1,0 +1,227 @@
+# 事件循环停顿上界：boot 期全表事件扫描分批流式化（task-179 / P0）
+
+> 依据：`docs/17-§2`（相位 1 事件派生索引 studio-dev-785；相位 4 尾落位对账步）、
+> `docs/quality/writer-fencing.md` §7.4（同一事件循环上的同步阻塞）、§8（task-175 异步链校验）、§9（task-177
+> checkpoint-first 启动）、`docs/20-§十三`（验证不过＝不应用）。
+> 上游事实：`docs/sentinel-logs/部署事故-ARCH01-writerfence启动TTL-2026-11-29.md`「2026-11-30 15:11 第三次重部署尝试」。
+
+## 1. 现场与归因（证据）
+
+现场（2026-11-30 15:11 第三次重部署，新构建；daemon.log 同一段启动的行序）：`[boot-timing]` 累计 1.245s（checkpoint-first
+生效）；`[loop-lag] lagMs=28701 seq=1180580`（boot 首拍哨兵索引重建）→ `[boot-timing] chain-reverify=77068ms（boot-reverify=
+verified）` → `[loop-lag] lagMs≈44000 seq=1180601`（uptime≈121s；首次落位对账拍）→ soak 探活 `curl -m3` 无响应 → 门禁
+SOAK_FAIL 回滚。即生产那次后台复核本身 77.1s 跑完并 verified；直接打破 soak 的是第二处停顿。
+
+**归因方法**：隔离副本（生产台账 SQLite backup，1,187,644 行事件；独立公司目录副本；环回口 18788；PATH 不含执行器；
+一次性随机网关密钥）以 `--inspect` 起真 daemon，2ms CPU profile 采样 302s，2s 间隔探 `/healthz`。
+
+- profile（5704 样本）self time：`(garbage collector)` 139.9s；`queryEvents@ledger/events.ts` 85.3s；idle 36.4s；
+  链校验 `countRows` 4.5s＋`canonicalJson` 0.8s（**可忽略**）。
+- 时间线：10–105s 循环 ≈100% 落在 `queryEvents`＋GC——调用链 `collectPhase → eventIndexOf → rebuildEventIndex
+  （ledger.queryEvents({company}) 同步物化 118 万行）→ applyEvents`；181s 起再次同形——调用链
+  `runHarvestReconStep → reconIndexOf → fullRebuild（ledger.queryEvents() 无过滤）`，即 `harvestReconEveryTicks`=30 的
+  首次落位对账拍。两段之间循环正常（125–130s 异步链校验跑完 ≈5s）。
+- 探针：端口 +6.4s 可达；+8.4s 起 `unreachable:timeout`；首个应答 +129.8s＝`503 lag=117149 uptime=122689`；
+  `[boot-timing] chain-reverify=120067ms（boot-reverify=timed-out）`。
+- 异步链校验本体单独测量（同副本，内/外置盘）：批 p50 15ms、最大 40.3ms（外置盘 35.3ms），>100ms 批 0 个，loop-lag
+  最大 83ms，GC 最大 11.8ms，总时长 ≈21s——**无 >100ms 同步段**。
+
+**结论（更正 15:11 事故的初步归因）**：
+
+1. 28.7s／44s 停顿源＝**boot 期两处同步全表 `queryEvents` 物化＋由此触发的 GC**（哨兵事件索引冷启动重建；落位对账索引
+   首拍全量重建），不是 task-175 的异步链校验。异步校验是**受害者**：副本复现里停顿更长（下条），复核被冻到墙钟预算
+   （120s）耗尽 → `timed-out`；生产 15:11 那次复核 77.1s 已 verified。
+2. 历史上的启动期 lag 尖峰与旧构建的两次 33s 停顿＝task-175 之前**同步** healthz 全量校验；新构建已无此项。
+3. 副本停顿（≈95–120s）比生产（28.7s）长：冷页缓存＋profiler＋内存紧张下的 GC；生产暖缓存口径 20–30s。
+
+## 2. 判据：事件循环停顿上界
+
+- **上界**：boot 期（含后台链复核在飞窗口）任何台账全表工作的**单个同步段 ≤100ms（目标）／≤500ms（硬界）**——覆盖
+  `verifyEventsChainAsync` 各批与事件派生索引全量重建的各批；以 loop-lag 与「批间让出点间隔」两种观测验证。
+- **拍长上界（修复后隔离实测补立）**：循环应答还不够——healthz 以「上次拍完成 ≤ `maxTickAgeMsOf`＝max(30s, 5×tickMs)」
+  判 `tick-stalled`，**内联等待全量重建的拍**（流式重建 118 万行 32–42s）会把新进程在 soak 窗内打回 503。故含全表工作的
+  拍不得等待全量重建：重建移出拍（首拍后的后台预热；在飞则该拍跳过本轮），拍内只余增量与可让出的扫描段。
+- **不得**：改回同步、降低链判据、只调 TTL／宽限／预算／拍龄判据掩盖；`daemon.yaml`／契约／事件词零变化。
+- 总时长须合理：重建总耗时与同步版同量级（暖缓存 ≈10–25s 量级，见 §5 实测）。
+
+## 3. 方案
+
+### 3.1 store：`streamEvents`——与 `queryEvents` 同集同序的分批流式读面
+
+`ledger.streamEvents(filter, visit, opts)`（`packages/store/src/ledger/events-stream.ts`，摊入 `EventsFace`）：
+
+- **语义 ≡ `queryEvents(filter)` 升序**：WHERE 同源（`company`／`issue`／`since`／`until`），行序 `(ts, id)` 升序；
+  差别只在「分批交付、批间让出」——顺序敏感的累积器（哨兵索引 last-write-wins；对账索引「首条 PATROL／GATE_PASS」）
+  逐字段等价于同步全量。`visit(batch)` 同步回调；返回 `{count, tipSeq, last, yields}`。
+- **机制**（不新增主库索引、不改 schema、不写 WAL）：
+  - 阶段 A 键扫描：按 **rowid 区间**（`NOT INDEXED` 强制 rowid 路径——无 `(ts,id)` 索引，键集翻页会整表重排）每批取
+    窄键 `(ts,id)` 写入**连接级 TEMP 键表**（`WITHOUT ROWID`，主键 `(ts,id)`）。批界＝**扫描行数**（`rowid ≤ hi`），
+    非命中行数——选择率再低单批也有界。
+  - 阶段 B 有序取行：对键表做 `(ts, id) > (?, ?)` 行值键集翻页（走主键），JOIN events 取整行，经 `rowToEvent` 交付。
+  - **快照＝链序前缀**：阶段 A 末次 `hi` 查询返回空（表内已无 `rowid > 前沿` 的行）到取链尾之间是同步段、无让出——此刻
+    表内全部行都已入键表（键扫描不过滤），故取**此刻 `MAX(seq)` 为 `tipSeq`**：「seq ≤ tipSeq 的事件（匹配过滤者）全部已
+    交付」对任何 append-only 库成立——既含逐行入账库（生产副本实测 `seq ≡ rowid` 全 1,187,644 行、零倒序），也含 v15
+    补链库（链序=(ts,id) 序 ≠ rowid 序；若改取前沿行的链 seq 会偏小，重建后的增量段重复套用）。增量游标
+    （`queryEventsAfterChainSeq`）不漏不重；阶段 B 期间新追加事件 seq 更大，归下次增量。空表 → `count=0、tipSeq=0`。
+  - **让出**：每条语句后 `await yieldControl()`（缺省 `setImmediate`，与 `verifyEventsChainAsync` 同）；`signal` 已中止
+    → 抛 `CONFIG_INVALID/store/events:stream-aborted`（未完成，不是结论）；`finally` 删键表（中止/异常不残留）。
+  - **慢批自适应**：名义批 `EVENT_STREAM_BATCH_ROWS=1000`（钳位 100..5000）；**起步＝名义/4**（冷页缓存首批小读）；
+    某批墙钟 >50ms → 批减半（下限 200）；连续 8 批 <10ms → 批翻倍（回到名义值）。时钟可注入（`now`），只影响批量
+    不影响语义。单段上界＝名义批量的单批费用（§5）。
+- 面向全量／近全量重建；选择性查询仍用 `queryEvents`（索引路径）。`dumpEvents`／`verifyEventsChain` 同步面不动。
+
+### 3.2 哨兵事件索引（docs/17-§2 相位 1；studio-dev-785）
+
+- `rebuildEventIndex` 改 async：`streamEvents({company}, (batch) => acc.applyEvents(batch))`；游标
+  `{seq: tipSeq, ts: last.ts, lastId: last.id}`（空库 `0`／`''`）——与同步版「全量后取链尾」同义。
+- `eventIndexOf` 改 async（缓存命中增量路径逐字不变；冷路径重建在飞时同 ledger 去重为一个 Promise）；`collectPhase`
+  第五步 `await`。「重启/缓存缺失无条件全量重建、不信任持久游标回灌」（docs/17-§2）不变——只换读取机制。
+
+### 3.3 落位对账索引（docs/17-§2 相位 4 尾；studio-dev-812 后续单）
+
+- `fullRebuild` 改 async：`streamEvents({}, …)`；`cursor = tipSeq`、`lastTs` = 已交付最大 ts、`newEvents = count`。
+- 调用链改 async 并逐级 `await`：`reconIndexOf` → `runHarvestRecon` → `runHarvestReconStep` → `runPhases`。delta 路径不变。
+- **重建移出拍（预热）**——修复后隔离实测发现：首个对账拍内联等待流式重建 41.9s（run5）／31.8s（run6），循环虽应答，
+  拍龄越过 30s → healthz `503 tick-stalled` 持续 11–16s，正落在健康转绿后的 soak 窗内（§5.1）。改法：
+  - `warmReconIndex(ledger)`：拍入口 `runTick` 在 collect 相位之后调用（`companyDir` 已配时）——**幂等**（缓存／预热成果
+    已在或在飞 ⇒ 零行为），冷启首拍的哨兵索引重建一完成才起一次**单飞**后台全量重建，结果只存进程内「预热成果」
+    （**只建不提交**：游标／缓存仍只由对账主体成功后的 `commitReconIndex` 落盘）。不在 `runServe`（boot）起：boot 期链复核
+    与哨兵重建已在同一循环上跑，预热再抢会把首拍拖长（run8 负载 20：首拍重建 196s、复核 120s 超时、预热 200s；
+    run7 负载 7–10：62s／59s／64s），而首拍挡着 healthz `tick-never-ran`。
+  - 对账拍取用走 `reconIndexForTick`：预热**在飞 ⇒ 返回 undefined，本轮跳过**（结果 `skipped='index-warming'`、零事件、
+    游标不动，下一轮再对账——拍不等重建）；预热完成 ⇒ 取用并**追平其后追加的事件**（同内联全量的「取用时完整」）；
+    无预热成果（直接调用面、预热失败后）⇒ 原路径不变（拍内流式重建并如实明报——此路径仍可能超拍龄，见 §6）。
+  - 预热失败只记一行日志并让位（下一对账拍按原路径自行重建、`onProblem` 明报）——不吞：对账步仍是唯一明报口。
+  - **槽键＝底层连接**（`ledger.db`）：serve 装配在交给拍之前把台账整体换成写口守卫 `Proxy`（`runtime.ts`
+    `ledger = outbound.createStoreWriteGuard(ledger)`），故拍入口 `runTick` 的预热（`warmReconIndex(rt.ledger)`）与对账步
+    拿到的**同为守卫句柄**；预热起在 `runServe`（boot）那一版手里才是守卫前原件，与拍手里的守卫句柄按 `Ledger` 对象作键会
+    错身而过（run7 实测：预热 63.7s 完成后，首个对账拍仍自行重建 10.6s）。原件也仍被其它调用面持有（出站闸失败落账
+    sink 持原件），直接调用面（`reconIndexOf`）两种句柄皆可——缓存／在飞／预热成果三槽一律按 `ledger.db` 作键：同一连接
+    的任意句柄共享一份索引与预热状态，不依赖调用面拿到哪个句柄（语义不变——索引本就只属于那个库）。
+- **扫描段时间片**：对账主体逐锚点同步做 `getJob`／目标与工位副本 `sha256`／内容门（`readFileSync`＋Unicode 计数正则）／
+  侧车哨兵核验。118 万行库的锚点集一轮 1.2–3.9s（生产 daemon.log 旧构建每 30 拍一次 `[loop-lag]`，同周期；隔离副本
+  负载 8–15 下 5.0–7.8s：run5 窗最大 5145／7841ms，run6 CPU profile 自 @224.1s 起 7.8s 连续无空闲样本）。改法：循环头按
+  **时间片（25ms）或锚点数（400）**让出（`await yieldControl()`，缺省 `setImmediate`）——单个同步段 ≤ 25ms＋一个锚点的
+  读盘/哈希/内容门。判定序、去重键、「先事件后搬运」「绝不覆盖」逐字不变；让出点之间只插入同进程其它异步面的工作，
+  台账写入者唯一。
+
+### 3.4 链快照 `checkedAt`（核查后不改）
+
+后台全量完成态以校验**开始**时刻盖 `checkedAt`（chain-snapshot.ts 头注「保守」）——核查：报告只覆盖校验开始时计数到的事件集
+（校验期间追加的事件不入本次报告），开始时刻才是「已验证前缀」的准确时间；改用完成时刻会高估新鲜度并拉长 TTL 复用窗。
+判定为有意设计，**不改**。
+
+### 3.5 同类全表调用面（登记，不在本单改）
+
+`freshness`／`cost-guard/source`／`jobs-sources`／`pricing`／`gray`／`selfcheck-run` 仍有同步 `queryEvents({company})`。
+副本 profile 的 131–181s 正常窗内未见其 >100ms 段（触发条件各异，非 boot 复核窗内必发）；同类机理，若 `[loop-lag]`
+归因到它们则按 §3.1 同法改造（后续单）。平台镜像全量重扫（同步读 2454 个 JSONL）是另一类 fs 同步段，另行归因。
+- **逐拍同步读盘（修复后 profile 新归因，未改）**：`recentDispatchWaitsMs → listTicketMirrors` 每拍同步逐单读工单镜像
+  （run6 @111s／@235s 各 ≈2.1s 连续段，负载 8–12）；首拍后第 2–3 拍另有 `hist.ts selectRows`＋`readFileUtf8` 混合段
+  ≈4.4s（含让出，非单块）。未过载生产量级未知（生产只读探针窗内单探 rtt 最大 2976ms，可能来自此处），另行立项。
+- **整点批次窗（run7 新观察，未改）**：定时岗整点到点（`[scheduler] … 到点` 4 条 @10:00:01）及其后 ≈90s 的 capability
+  `executor detect` 探测（`[capability] cap-gap … exit=refuse`）窗内，探活 rtt 逐拍 0.7–2.7s、窗最大 `[loop-lag]` 2690／
+  3613ms，一次 3s 探活超时（+252.7s）。与对账拍（1181220／30／…）不同拍、不在链复核窗；未取 profile，不归因到具体帧。
+  属既有拍内同步工作，不在本单改动面；部署窗若跨整点，soak 探活可能因此失败（§7）。
+
+## 4. 测试与变异口径
+
+- store `packages/store/test/v2/chain/events-stream.test.ts`（17 例）：流式 ≡ `queryEvents`（逐事件 deep-equal，含同 ts
+  多 id、ts 回填、company/issue/since/until 过滤、空库）；快照前缀（流式期间追加的事件不进入本次、`tipSeq` 后增量可见；
+  v15 补链序库 `tipSeq=链尾`、增量段零重复）；批界＝扫描行数（零命中过滤照常让出、键扫描批数与选择性无关——恒定时钟下
+  等式＋与时钟无关的下界）；让出次数与次序（`yields`＝注入让出点计数＝键扫描批＋非空整行批；每个让出点外部回调先于
+  下一批）；**默认让出路径**（不注入 `yieldControl`）：setImmediate 哨兵观测每个整行批前真实回环；中止（抛出、键表清理、
+  余下批次不交付）；`batchRows` 钳位；慢批自适应（注入时钟：批长序列 `250,200,200,200×8,400×8,余数`）。
+- daemon `apps/daemon/test/v2/sentinel/event-index-stream-lag.test.ts`「大链异步校验期间最大 loop-lag 上界」（3 例；
+  合成链 28,837 行／5 千单，含 company 过滤行、同 ts 多 id、ts 回填——链序≠rowid 序≠(ts,id) 序）：并发跑
+  `verifyEventsChainAsync`＋`eventIndexOf` 冷启动重建＋`reconIndexOf` 全量重建，**注入计时模型**按段内行数计费
+  （整行批 50µs/行、键扫描批 5µs/行，各取实测 ≥5× 余量）→ 最大同步段 ≤100ms 目标、单批 ≤ 名义批量、每个整行批后
+  必有让出；**真实时钟旁证**：最大 loop 间隙 < 同步全表参照的 1/3（与机器负载无关）且 <500ms 硬线。索引结果与同步
+  `buildEventIndex(queryEvents)`／`reconIndexFromEvents(queryEvents)`（保留的同步参照面）逐字段等价；重建完成即写游标、
+  完成前读不到本路游标；重建期间追加的事件在 `await` 返回前被增量追平（等价于同步全量的「取用时完整」）。
+- 同文件追加（§3.3 两处）：**对账扫描段时间片**——合成锚点集跑 `runHarvestRecon`，流式那次**不注入** `yieldControl`
+  （直接覆盖生产默认让出路径），`getJob` 内埋 setImmediate 哨兵计片界真实回环：回环数 ≥ ⌈锚点数/400⌉−1（结构下界，
+  与负载无关）；同步参照＝显式注入空让出，回环 0 次自证。片内锚点 ≤400（结构上界）、真实最大 loop 间隙 < 同步参照的 1/3
+  且 <500ms；**预热**——预热成果被对账拍取用后与「拍内重建」逐字段等价且游标追平、取用前 kv 游标不落；预热在飞时该拍
+  `skipped='index-warming'`、零事件、游标不动，完成后下一轮取用；预热期间（键扫描已过之后）追加的事件被追平；
+  预热经 `Proxy` 句柄起、拍用原件取（镜像 serve 装配的写口守卫）。
+- 回归：task-175／177 全部用例（`events-chain-async`、`chain-snapshot*`、`healthz-175`、`lifecycle-limits`、
+  `boot-timing`）；既有索引测试（`events-index-incremental`、`harvest-recon-incremental`、`harvest-recon-r4`、
+  `evidence-export-wiring`）改 `await` 后语义不变。
+- 变异（真实改码 → 转红 → 复原）：① 去掉批间让出 → 让出/上界用例红；② 批量上限放大（名义与钳位 100000）→ 上界用例红；
+  ③ 冷启动重建改回同步 `queryEvents`（哨兵、对账各一处）→ 上界用例红（未走流式面；真实间隙 ≥ 同步参照）；
+  ④ 游标不写／提前写／对账游标不落盘 → 游标用例红；另 store 面：`tipSeq` 改取前沿行链 seq → v15 补链序用例红；
+  ⑤（§3.3）去掉扫描段让出／放大片长与锚点上限 → 扫描段用例红；预热在飞不跳过（拍内照等）→ 跳过用例红；预热成果取用
+  不追平 → 追平用例红；槽键改回 `Ledger` 对象 → 跨句柄取用用例红（预热经守卫句柄起、拍用原件取不到 → 拍内重建）；
+  ⑥ 默认让出改成只走微任务（`await Promise.resolve()`；对账扫描段 `harvest-recon.ts`／store `events-stream.ts` 各一处）
+  → 扫描段用例红（片界回环 0 次）／store「默认让出路径」用例红（哨兵 0 次）——独立 verifier 曾判此变异逃逸，返工后钉住。
+- 隔离实测：`scripts/ops/measure-chain-lag.mjs`（异步校验＋流式重建的单批分布／loop-lag）与隔离副本 daemon 重跑
+  （修复前后 `[loop-lag]`、`boot-reverify` 结果）。
+
+## 5. 实测（隔离副本，1,187,644 行；外置盘；SQLite 3.54.1）
+
+（task-179 落盘值；生产口径以部署后 `[loop-lag]`／`[boot-timing]` 行为准。）
+
+| 项 | 冷（首轮） | 暖（后续轮） |
+|---|---|---|
+| 阶段 A 键扫描 2000 行/批（594 批） | p50 — ／ max 85.8ms ／ 总 10.1s | p50 1.7ms ／ max 8.1ms ／ 总 1.2s |
+| 阶段 B 取行 1000 行/批（1188 批，不含 rowToEvent/apply） | avg 13.9ms ／ max 226.5ms ／ 总 16.5s | p50 4.3ms ／ p99 8ms ／ max 26ms ／ 总 5.5s |
+| 阶段 B 取行 500 行/批 | — | p50 2.0ms ／ p99 4ms ／ max 10ms ／ 总 5.2s |
+| 同步 `queryEvents({company})`（修复前重建读取） | 副本单段 ≈95s（含 GC）；生产 28.7s | — |
+
+修复后整进程实测见 §5.1。
+
+### 5.1 整进程实测（隔离副本 daemon 重跑，run5–run8）
+
+各 run 的负载与原始行散见 §3.3／§3.5／§7，此处只汇整进程级读数（生产口径以部署后 `[loop-lag]`／`[boot-timing]` 行为准）：
+
+| 项 | 读数 | 出处 |
+|---|---|---|
+| 首拍哨兵索引流式重建（healthz `tick-never-ran` 窗） | 隔离实测 60–78s；负载 7–10（run7）62s、负载 20（run8）196s | §3.3、§7 |
+| 后台链复核（`boot-reverify`） | run7 59s；run8 120s 超时（预热起在 boot 期抢同一循环时） | §3.3 |
+| 对账索引全量重建 | 拍内联等待：run5 41.9s／run6 31.8s → `503 tick-stalled` 持续 11–16s；预热：run7 63.7s／run8 200s | §2、§3.3 |
+| 槽键错身（预热起在 boot、按 `Ledger` 对象作键） | run7：预热 63.7s 完成后，首个对账拍仍自行重建 10.6s | §3.3 |
+| healthz 过渡形态 | run7：+0.1s 拒连 → +10.2s 首应答 → +72.8s 转 200，全程 `unreachable=0` | §7 |
+| 对账扫描段（时间片之前） | 生产旧构建 1.2–3.9s／轮；隔离负载 8–15 下 5.0–7.8s | §3.3 |
+
+读法：run5／run6 证明「循环应答不够、拍长越界」（§2 拍长上界的由来）；run7／run8 证明预热不能起在 boot、槽键不能按
+`Ledger` 对象（§3.3 两条改法的依据）。预热移到拍入口 `runTick`＋槽键改按连接**之后**的整进程读数本单未再跑隔离重跑，
+以部署冒烟 deploy 日志的 `summary`／`state.health`（§7）为准，不在本表编数。
+
+## 6. 已登记限制
+
+1. 流式重建与异步链校验、拍循环仍在同一事件循环交替推进（§9.7-1 同边界）；真并行需 worker 线程只读连接，本单不做。
+2. TEMP 键表落 SQLite 临时库（`temp_store` 缺省文件，系统临时目录，≈50MB/百万行），随连接关闭消失；批间让出使
+   单条语句外的同步段为零，但单条语句内的冷页 I/O 仍受盘速影响——由慢批自适应收敛，上界以 loop-lag 实测为准。
+3. §3.5 的同类全表调用面未改；平台镜像重扫的同步 fs 段未改。
+4. `eventIndexOf` 的 company 过滤重建＋无过滤增量这一既有不对称（多公司同库时）不在本单范围。
+5. 对账索引只保证「有预热成果（或预热在飞）时拍不等全量重建」：预热失败、或 `companyDir` 未配而未预热时，对账拍回退到
+   拍内流式重建（run7 实测 10.6s；重载 31.8–41.9s）——仍可能越过 healthz 拍龄判据，届时如实 `tick-stalled`。
+6. 拍内其余同步工作（§3.5：逐拍同步读盘、整点批次窗）未改：探活 rtt 尖峰 0.3–2.7s 与偶发 3s 超时仍可能出现（run7
+   一次，落在整点批次窗）；soak 探活失败仍硬回滚——部署窗避开整点前后（runbook §3.5）。
+
+## 7. 部署门禁复盘：两种 not-ready 必须分得清（判据不变）
+
+15:11 回滚的直接触发是 soak 探活 `curl -m3` **无响应**；而同一启动窗内 healthz 另有大量 `503 chain-verifying`（后台复核
+在飞、进程在应答）。两者在旧摘要里都压成 `not-ready`，事后只看门禁日志分不清「预期的在飞 503」与「循环被冻」。
+
+| 探测形态 | healthz | 含义 | 门禁处置（不变） |
+|---|---|---|---|
+| 进程在应答 | `503`，`reasons` 含 `chain-verifying` | checkpoint-first 生效，旧前缀后台复核中 | 等待上限（≥240s）内继续等；soak 窗内出现仍重置观察窗 |
+| 无应答 | 连接拒绝／超时（`http=null`） | 新进程未起（过渡态）或**事件循环被冻／进程挂死** | 过渡态继续等；上限内未健康 → exit 2；soak 内失守 → exit 3 硬回滚 |
+| 进程在应答 | `503`，`reasons` 含 `tick-never-ran` | 首拍未完成（冷启动索引重建，分批让出，循环应答；隔离实测 60–78s） | 预期过渡态：等待上限内继续等；不计入「循环被冻」 |
+| 进程在应答 | `503`，`reasons` 含 `tick-stalled` | 拍已跑过而拍龄越过判据——拍内有长同步段（修复前首个对账拍 31.8–41.9s） | **要查**：同窗 `[loop-lag]` 与 §3.5；soak 窗内出现多半伴随探活失败 |
+
+`scripts/ops/deploy-health.mjs`（`deploy.mjs` 共用）改动只加观测、不动判据：
+
+- `probeDeployHealth`：每探多记 `reasons`（healthz `reasons` 原文）与 `lagMs`（`loop.lagMs`，无则 `null`）。
+- `summarizeHealthWait`：`transitions` 把 `not-ready` 细分为 `503[<reasons>]`／`unreachable`／其它；尾部带
+  `loop-lag-max=<ms>ms` 与 `unreachable=<n>`（观测，不是放行条件）。
+- 落盘：`deploy-health --json` 输出与 deploy 成功态 `state.health` 多带 `loopLagMaxMs`、`unreachableProbes`（deploy-health 的
+  `observations[]` 原样落盘，可逐探复核）；失败路径的 deploy 日志 `summary` 同口径。
+
+判读（runbook §3.2／§3.5）：冷启动正常形态是 `unreachable:refused → 503[tick-never-ran(+chain-verifying)] → ok`（run7：+0.1s 拒连、
++10.2s 首应答、+72.8s 转 200，全程 `unreachable=0`）；`503[chain-verifying]→ok` 且 `unreachable=0`＝预期冷启动；出现 `unreachable` 且其前 daemon 已
+在应答＝循环停顿现场，查同窗 `[loop-lag]` 与本文 §3.5 调用面清单。`chain-verifying` 不是失败，但**要看**
+`loop-lag-max`——它就是「复核期间循环有没有被冻」的直接读数。收集方式：部署冒烟的 deploy 日志已含 `summary` 与
+`state.health`，不另加探针。

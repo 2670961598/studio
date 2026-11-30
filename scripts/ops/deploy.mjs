@@ -42,6 +42,7 @@ import { bunLockSha, installDeps } from './deploy-deps.mjs'
 import {
   DEPLOY_GATE_FLOOR,
   DEFAULT_HEALTH_SOAK_MS,
+  healthObservations,
   logFileBytes,
   probeDeployHealth,
   scanDaemonLogSince,
@@ -670,6 +671,7 @@ async function cmdDeploy(opts) {
               totalMs: health.totalMs,
               soakMs: health.soakMs ?? 0,
               probes: health.observations.length,
+              ...healthObservations(health), // task-179 观测：loopLagMaxMs／unreachableProbes（部署成功态落盘可核；非放行条件）
               deployedCommit: verified.commit,
               fenceLog: fenceLogSummary,
             },
