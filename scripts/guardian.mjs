@@ -32,12 +32,14 @@ import {
 } from '../packages/core/src/survival/guardian.ts'
 
 /**
- * 启动期最早重启时刻的下限（task-177）：须 ≥ 部署门禁 health 等待上限，否则合法慢启动先被 guardian 杀。
- * 与 `scripts/ops/deploy-health.mjs` 的 `DEPLOY_GATE_FLOOR.healthTimeoutMs` 同值——guardian 零业务依赖、不 import
- * ops 件，两处相等由 apps/daemon/test/v2/ops/deploy-health.test.ts 钉死（docs/quality/writer-fencing.md §9.4）。
- * 低于下限只告警不拒启（guardian 拒启＝daemon 无人拉起，比宽限短更坏）。
+ * 启动期最早重启时刻的下限（task-177；数值 task-182 上调 240s→300s）：须 ≥ 部署门禁 health 等待**缺省**上限，
+ * 否则合法慢启动先被 guardian 杀。与 `scripts/ops/deploy-health.mjs` 的 `DEPLOY_GATE_DEFAULT_HEALTH_TIMEOUT_MS`
+ * 同值——guardian 零业务依赖、不 import ops 件，两处相等由 apps/daemon/test/v2/ops/deploy-health.test.ts 钉死
+ * （docs/quality/writer-fencing.md §9.4/§9.8）。低于下限只告警不拒启（guardian 拒启＝daemon 无人拉起，比宽限短更坏）。
+ * 计数口径：启动宽限内**不探测**（守护循环只等宽限结束；子进程退出仍会捕获）→ 不记 `health-fail`、不计连败；
+ * 宽限满后按**连续失败**计数：每次探测失败（含 `chain-verifying` 的 503）各计 1 次。
  */
-const STARTUP_RESTART_DEADLINE_FLOOR_MS = 240_000
+const STARTUP_RESTART_DEADLINE_FLOOR_MS = 300_000
 
 const USAGE =
   '用法：node scripts/guardian.mjs --config <guardian.json>\n' +

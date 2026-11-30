@@ -5,7 +5,8 @@
  * 参数解析（core 纯件单点）；guardian 脚本 CLI fail-fast（--help/缺配置/坏配置 exit 码；
  * 脚本本体不 import 业务包——用子进程从外部验，避免跨包相对引用）；
  * 启动宽限与部署门禁对齐（task-177；docs/quality/writer-fencing.md §9.4）：`startupRestartDeadlineMs` 单源、
- * 核心缺省 240s、`guardian-start` 带最早重启时刻、宽限不足记 `guardian-startup-grace-short`；下限 240000 在
+ * 核心缺省 300s（task-182：实测 288s「复核超时→退避→重试成功」整路径）、`guardian-start` 带最早重启时刻、宽限不足记
+ * `guardian-startup-grace-short`；下限 300000 在
  * guardian.mjs／deploy-health.mjs／stack run 三处同值（源码文本钉死）。
  */
 import { spawn, spawnSync } from 'node:child_process'
@@ -244,16 +245,18 @@ describe('启动宽限与部署门禁对齐（task-177；docs/quality/writer-fen
     return { events: readEvents(path.join(dir, 'guardian.jsonl')), code }
   }
 
-  it('startupRestartDeadlineMs：缺省 240s＋2×15s＝270s（核心缺省 startupGraceMs=240000）；事故配置 60s＋4×10s＝100s < 240s 下限；阈值 1＝宽限本身；非法值回落缺省', () => {
-    expect(GUARDIAN_DEFAULTS.health.startupGraceMs).toBe(240_000)
-    expect(startupRestartDeadlineMs()).toBe(270_000)
+  it('startupRestartDeadlineMs：缺省 300s＋2×15s＝330s（核心缺省 startupGraceMs=300000）；事故配置 60s＋4×10s＝100s < 300s 下限；阈值 1＝宽限本身；非法值回落缺省', () => {
+    expect(GUARDIAN_DEFAULTS.health.startupGraceMs).toBe(300_000)
+    expect(startupRestartDeadlineMs()).toBe(330_000)
     // 本事故的外部配置：60s 宽限 + 5 次连败（间隔 10s）→ 最早 100s 即杀（三次 attempt 同形）
     expect(startupRestartDeadlineMs({ startupGraceMs: 60_000, intervalMs: 10_000, failuresBeforeRestart: 5 })).toBe(100_000)
-    // 现生产外部配置：240s + 4×10s = 280s ≥ 240s
+    // 生产外部配置 guardian.json：task-182 前的 240s + 4×10s = 280s < 300s 缺省 health 等待（实测 health ok 288s，余量仅 6–10s）
+    // → 建议 startupGraceMs=300000：300 + 4×10 = 340s ≥ 300s（外部配置，不在仓内直接改生产）
     expect(startupRestartDeadlineMs({ startupGraceMs: 240_000, intervalMs: 10_000, failuresBeforeRestart: 5 })).toBe(280_000)
+    expect(startupRestartDeadlineMs({ startupGraceMs: 300_000, intervalMs: 10_000, failuresBeforeRestart: 5 })).toBe(340_000)
     expect(startupRestartDeadlineMs({ startupGraceMs: 30_000, failuresBeforeRestart: 1 })).toBe(30_000)
     // 非法值回落缺省（与 guardian.mjs 的宽松合并同口径，不抛）
-    expect(startupRestartDeadlineMs({ intervalMs: 0, failuresBeforeRestart: Number.NaN, startupGraceMs: Number.NaN })).toBe(270_000)
+    expect(startupRestartDeadlineMs({ intervalMs: 0, failuresBeforeRestart: Number.NaN, startupGraceMs: Number.NaN })).toBe(330_000)
     expect(startupRestartDeadlineMs({ intervalMs: 250.9, failuresBeforeRestart: 0, startupGraceMs: -5 })).toBe(0 + 2 * 250)
   })
 
@@ -261,24 +264,24 @@ describe('启动宽限与部署门禁对齐（task-177；docs/quality/writer-fen
     expect(guardianEventLevel('guardian-startup-grace-short')).toBe('warn')
   })
 
-  it('guardian 脚本：guardian-start 带 startupRestartDeadlineMs；宽限不足（<240000）记 guardian-startup-grace-short（带 floorMs 与配置明细）', async () => {
+  it('guardian 脚本：guardian-start 带 startupRestartDeadlineMs；宽限不足（<300000）记 guardian-startup-grace-short（带 floorMs 与配置明细）', async () => {
     const { events, code } = await bootGuardian({ intervalMs: 50, failuresBeforeRestart: 2, startupGraceMs: 1_000 })
     expect(code).toBe(0)
     const start = events.find((e) => e.event === 'guardian-start')
     expect(start).toMatchObject({ startupRestartDeadlineMs: 1_050 })
     const short = events.filter((e) => e.event === 'guardian-startup-grace-short')
     expect(short).toHaveLength(1)
-    expect(short[0]).toMatchObject({ level: 'warn', startupRestartDeadlineMs: 1_050, floorMs: 240_000, startupGraceMs: 1_000, intervalMs: 50, failuresBeforeRestart: 2 })
+    expect(short[0]).toMatchObject({ level: 'warn', startupRestartDeadlineMs: 1_050, floorMs: 300_000, startupGraceMs: 1_000, intervalMs: 50, failuresBeforeRestart: 2 })
   }, 10_000)
 
-  it('guardian 脚本：宽限足够（240000 + 2×15s）→ guardian-start=270000 且零 guardian-startup-grace-short', async () => {
-    const { events, code } = await bootGuardian({ startupGraceMs: 240_000 })
+  it('guardian 脚本：宽限足够（300000 + 2×15s）→ guardian-start=330000 且零 guardian-startup-grace-short', async () => {
+    const { events, code } = await bootGuardian({ startupGraceMs: 300_000 })
     expect(code).toBe(0)
-    expect(events.find((e) => e.event === 'guardian-start')).toMatchObject({ startupRestartDeadlineMs: 270_000 })
+    expect(events.find((e) => e.event === 'guardian-start')).toMatchObject({ startupRestartDeadlineMs: 330_000 })
     expect(events.filter((e) => e.event === 'guardian-startup-grace-short')).toEqual([])
   }, 10_000)
 
-  it('同一组数字钉死（源码文本）：guardian.mjs 下限 === deploy-health.mjs DEPLOY_GATE_FLOOR.healthTimeoutMs === stack run readyTimeoutMs === 240000', () => {
+  it('同一组数字钉死（源码文本）：guardian.mjs 下限 === deploy-health.mjs 缺省 health 等待 === stack run readyTimeoutMs === 300000；硬下限 DEPLOY_GATE_FLOOR.healthTimeoutMs 仍 240000', () => {
     // 三处是同一规则「guardian 最早重启时刻 ≥ 部署 health 等待上限」的三个落点；数值分散、改动必须同步，
     // 这里按源码文本钉死（脚本不可 import——按路径读）。soak 下限 90000 只在 deploy-health 单源。
     const literal = (match: RegExpMatchArray | null, what: string): number => {
@@ -290,10 +293,12 @@ describe('启动宽限与部署门禁对齐（task-177；docs/quality/writer-fen
     const stackSrc = readFileSync(path.join(process.cwd(), 'apps', 'daemon', 'src', 'cli', 'stack', 'run.ts'), 'utf8')
     const guardianFloor = literal(/^const STARTUP_RESTART_DEADLINE_FLOOR_MS = ([\d_]+)$/m.exec(guardianSrc), 'guardian.mjs STARTUP_RESTART_DEADLINE_FLOOR_MS')
     const healthFloor = literal(/export const DEPLOY_GATE_FLOOR = Object\.freeze\(\{ healthTimeoutMs: ([\d_]+),/.exec(healthSrc), 'deploy-health.mjs DEPLOY_GATE_FLOOR.healthTimeoutMs')
+    const healthDefault = literal(/^export const DEPLOY_GATE_DEFAULT_HEALTH_TIMEOUT_MS = ([\d_]+)$/m.exec(healthSrc), 'deploy-health.mjs DEPLOY_GATE_DEFAULT_HEALTH_TIMEOUT_MS')
     const soakFloor = literal(/export const DEPLOY_GATE_FLOOR = Object\.freeze\(\{ healthTimeoutMs: [\d_]+, soakMs: ([\d_]+) \}\)/.exec(healthSrc), 'deploy-health.mjs DEPLOY_GATE_FLOOR.soakMs')
     const readyTimeout = literal(/readyTimeoutMs: ([\d_]+),/.exec(stackSrc), 'stack/run.ts RUN_CONVENTIONS.readyTimeoutMs')
-    expect(guardianFloor).toBe(240_000)
-    expect(healthFloor).toBe(guardianFloor)
+    expect(guardianFloor).toBe(300_000)
+    expect(healthFloor).toBe(240_000) // 硬下限不动（task-182）：缺省对齐实测 288s 整路径，下限保合法慢启动底线
+    expect(healthDefault).toBe(guardianFloor)
     expect(readyTimeout).toBe(guardianFloor)
     expect(soakFloor).toBe(90_000)
   })

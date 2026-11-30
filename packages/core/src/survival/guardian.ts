@@ -11,12 +11,13 @@
 
 /**
  * 缺省退避/刹车策略（guardian.mjs 亦引用同一份，避免双源漂移）。
- * `startupGraceMs=240_000`（task-177）：启动期最早重启时刻（startupRestartDeadlineMs）必须 ≥ 部署门禁
- * health 等待上限 240s——旧缺省 60s 时 60＋2×15＝90s 即杀，百万行台账的合法冷启动（22–41s 同步全量＋
- * 开库前后启动段）必然被杀（docs/quality/writer-fencing.md §9.4、docs/sentinel-logs 部署事故 2026-11-29）。
+ * `startupGraceMs=300_000`（task-177 立规、task-182 上调）：启动期最早重启时刻（startupRestartDeadlineMs）必须
+ * ≥ 部署门禁 health 等待缺省上限 300s（实测 288s：boot-reverify 首跑超时→退避→重试成功整路径）——旧缺省 60s 时
+ * 60＋2×15＝90s、240s 缺省时 240＋2×15＝270s 都盖不住，百万行台账的合法冷启动会被杀
+ * （docs/quality/writer-fencing.md §9.4/§9.8、docs/sentinel-logs 部署事故 2026-11-29/30）。
  */
 export const GUARDIAN_DEFAULTS = Object.freeze({
-  health: { intervalMs: 15_000, timeoutMs: 5_000, failuresBeforeRestart: 3, startupGraceMs: 240_000 },
+  health: { intervalMs: 15_000, timeoutMs: 5_000, failuresBeforeRestart: 3, startupGraceMs: 300_000 },
   restart: { initialBackoffMs: 2_000, maxBackoffMs: 60_000, multiplier: 2, stopGraceMs: 15_000 },
   crashLoop: { windowMs: 10 * 60_000, maxRestarts: 5, brakeMs: 15 * 60_000 },
 })

@@ -428,23 +428,28 @@ token 20/21/22…各命自杀一次后被 guardian 拉起），同期 loop-lag �
 
 **推导规则**：guardian 自 `daemon-start` 起「不健康即重启」的**最早**时刻＝
 `startupGraceMs + (failuresBeforeRestart − 1) × intervalMs`（宽限末首个被计失败，再连败至阈值；探针超时只会
-推后），必须 **≥ 部署门禁 health 等待上限（240s）**——否则合法的慢启动会被 guardian 先杀（本事故：
+推后），必须 **≥ 部署门禁 health 等待缺省上限（task-182 起 300s；硬下限仍 240s，见 §9.8）**——否则合法的慢启动会被 guardian 先杀（本事故：
 60s＋4×10s＝100s 即杀，三次 attempt 同形）。核心纯函数 `startupRestartDeadlineMs(health)`
 （`packages/core/src/survival/guardian.ts`）单源计算，`guardian-start` 日志带 `startupRestartDeadlineMs`，
 运维可从日志直接核对对齐。
 
-- **核心缺省** `startupGraceMs` 60_000 → **240_000**（缺省 60s＋2×15s＝90s < 240s，在 117 万行台账上必然复现
-  本事故；改后 240s＋30s＝270s ≥ 240s）。小库代价仅是「真坏的 daemon 首次重启」晚约 3 分钟，crash-loop 刹车不变。
-  示例配置 `ops/launchd/guardian.example.json`、`ops/multicompany/guardian.example.json` 同步 240000。
-- **宽限不足如实告警**：`scripts/guardian.mjs` 启动时若 `startupRestartDeadlineMs < 240_000`
-  （`STARTUP_RESTART_DEADLINE_FLOOR_MS`，与 `DEPLOY_GATE_FLOOR.healthTimeoutMs` 同值——两处由源码文本用例钉死，
-  改一处必须同改另一处）→ 追加一条 **warn** `guardian-startup-grace-short`（带 `startupRestartDeadlineMs`／`floorMs`）；
+- **核心缺省** `startupGraceMs` 60_000 → 240_000（task-177；缺省 60s＋2×15s＝90s < 240s，在 117 万行台账上必然复现
+  本事故）→ **300_000**（task-182：缺省 300s＋2×15s＝330s ≥ 300s；240s＋30s＝270s 盖不住实测 288s 的
+  「复核超时→退避→重试成功」整路径）。小库代价仅是「真坏的 daemon 首次重启」晚约 3 分钟，crash-loop 刹车不变。
+  示例配置 `ops/launchd/guardian.example.json`、`ops/multicompany/guardian.example.json` 同步 300000。
+- **宽限不足如实告警**：`scripts/guardian.mjs` 启动时若 `startupRestartDeadlineMs < 300_000`
+  （`STARTUP_RESTART_DEADLINE_FLOOR_MS`，task-182 起与 `DEPLOY_GATE_DEFAULT_HEALTH_TIMEOUT_MS` 同值——两处由源码文本
+  用例钉死，改一处必须同改另一处；`DEPLOY_GATE_FLOOR.healthTimeoutMs=240_000` 是另一层**硬下限**，不动）→ 追加一条
+  **warn** `guardian-startup-grace-short`（带 `startupRestartDeadlineMs`／`floorMs`）；
   guardian 照常运行（外部配置不替运维拒启），但部署门禁（下）会拒绝在低于下限的口径下宣称成功。
 - **生产外部配置**（不在仓内）现为 `startupGraceMs=240000, intervalMs=10000, failuresBeforeRestart=5` →
-  280s ≥ 240s ✓；由「临时」转为**长期值**（随台账增长只调大不调小；调整后按上式核对）。
+  280s：≥ 240s 硬下限 ✓，但 **< 300s 缺省**（2026-11-30 第 4 次重部署实测 health ok 288s：guardian 已记 4 次
+  `health-fail`，距第 5 次即杀只差一次探测≈6–10s，不是部署记录里的「~48s 余量」）→ **建议调 300000**
+  （300＋4×10＝340s ≥ 300s，命令见 runbook §3.4）；随台账增长只调大不调小，调整后按上式核对。
 - **部署门禁**（`scripts/ops/deploy.mjs deploy`，缺省强制；`--relax-gate <原因>` 仅供演练/测试，原因写入 deploy 日志与
   `state.gate.relaxedReason`；`--skip-restart` 不重启时不校验）：
-  1. **新 pid health 等待上限 ≥240s**（`--health-timeout-ms`，缺省 240000）：语义修正为「等到新 pid 健康为止」的上限，
+  1. **新 pid health 等待上限 ≥240s**（`--health-timeout-ms` 硬下限 240000；**缺省 300000**（task-182，对齐实测 288s，
+     `DEPLOY_GATE_DEFAULT_HEALTH_TIMEOUT_MS` 单源））：语义修正为「等到新 pid 健康为止」的上限，
      soak 观察窗**另计**（旧实现 soak 挤占同一预算：冷启动 >150s 即 90s soak 必不完 → 必败回滚）；总时长有界
      ＝上限＋soak＋一个轮询。
   2. **存活 soak ≥90s**（`--health-soak-ms`，缺省 90000，§7）；覆盖完整 TTL 窗可选 `--health-soak-ms 240000`（非缺省，多花 150s）。
@@ -461,9 +466,9 @@ token 20/21/22…各命自杀一次后被 guardian 拉起），同期 loop-lag �
   - 落盘：`state.gate = {healthTimeoutMs, soakMs, relaxedReason?}`；`state.health.fenceLog = 'unchecked' | {file, clean,
     hits: n, transients: n, scannedBytes}`；deploy 日志的失败条目（`health-failed-rollback`）同带 `fenceLog`。
 - `deploy-health.mjs --wait` 独立入口执行同一组下限校验（`validateDeployGate` 单源；低于下限须 `--relax-gate <原因>`；
-  缺省 `--timeout-ms 240000 --soak-ms 90000`）。退出码：**0** 三条全过；**2** 等待上限内新 pid 未健康（`phase=acquire`）；
+  缺省 `--timeout-ms 300000 --soak-ms 90000`）。退出码：**0** 三条全过；**2** 等待上限内新 pid 未健康（`phase=acquire`）；
   **3** soak 未满/中断（`phase=soak`，`reason=soak-interrupted(pid=…, 原因)`）或 daemon 日志命中围栏失效；**1** 用法或门禁下限错误。
-- `stack run`（`apps/daemon/src/cli/stack/run.ts`）的 `readyTimeoutMs` 同步 240_000（同一组数字）。
+- `stack run`（`apps/daemon/src/cli/stack/run.ts`）的 `readyTimeoutMs` 同步 300_000（同一组数字，task-182）。
 - `startupGraceMs` 是**最后一道**容忍，不替代本单的去阻塞与归因：宽限只决定「杀不杀」，不决定「多久可用」。
 
 ### 9.5 慢启动 × guardian 监听模拟（部署前验证）
@@ -535,7 +540,8 @@ pre-fence 钩子注入 `delayMs` 慢启动，`tickMs 25`；daemon TTL 固定 30s
 
 ### 9.7 已登记限制
 
-1. 全量复核与开库后启动段在同一事件循环交替推进（§9.3）——真并行需把复核移入 worker 线程（只读连接），本单不做，
+1. 全量复核与开库后启动段在同一事件循环交替推进（§9.3）——**task-182 已把大库复核移入 worker 线程（§9.8）**；
+   小库（<5 万行）仍走主线程分批让出（耗时本就亚秒级），
    按实测归因再立项。
    **生产实测（2026-11-30 15:11 第三次重部署）**：`[boot-timing]` 至可服务 1.245s、`chain-reverify=77068ms`（118.7 万行，
    外置盘）——复核期间同窗另有 boot 期同步全表索引重建（28.7s 停顿源，task-179 改流式，见
@@ -557,3 +563,55 @@ pre-fence 钩子注入 `delayMs` 慢启动，`tickMs 25`；daemon TTL 固定 30s
    被同一机理杀死且 45s 内无诊断 → guardian 场景 TTL 改固定 30s（上），校准改为「daemon 提前退出即快速判负并带出
    marker/输出尾」；全量并行跑偶发的其余负载敏感用例（`guardian.test.ts` 连续失败计数、`kimi-token-injection` ageMs
    边界）与本单无关、未改。
+
+### 9.8 boot 全量复核首跑超时归因、worker 派发与时限对齐（task-182）
+
+**现场**（2026-11-30 第 4 次重部署，生产 c7de611e）：`[boot-timing] chain-reverify=120099ms（boot-reverify=timed-out；
+累计 123116ms）` → 退避 120s → 重试 `chain-reverify=23954ms（verified；累计 269847ms）` → health ok 288s（deploy 时钟）；
+`[event-index] 全量重建 events=1191937 yields=2648 耗时=140070ms`；guardian 同窗 `health-fail http-503` ×4。
+
+**归因**（隔离副本实测，`node scripts/ops/measure-boot-reverify.mjs --db <台账> --copy-dir <目录> --order …`；
+1,196,365 行；预算 120s／退避 5s；生产读取器＋生产索引重建体同进程）：
+
+| 场景 | 链全量复核 verified @ | 索引重建 | healthz 建模 ok @ | 主线程 GC | loop-lag max |
+|---|---|---|---|---|---|
+| 修复前·交织（生产同形） | **50.2s**（1497 批；同步段合计 39.0s，p50 16.5／p99 96／max 222ms；等待合计 11.1s） | **52.8s**（1816 让出；同步 11.0s；等待 41.7s） | **52.9s** | 363 次 1.2s | 181ms |
+| 修复前·链先行 | 22.1s（同步 21.5s） | 14.9s | 37.2s | — | — |
+| 修复前·索引先行 | 21.3s（同步 20.6s） | 9.6s | 31.1s | — | — |
+| **修复后·worker** | **29.7s／30.3s**（两次） | **11.6s／9.9s** | **29.8s／30.5s** | 86 次 0.1s | 33ms |
+
+- **首跑为何 120s 超时、重试只要 24s**：复核与哨兵索引冷重建在同一事件循环、同一 SQLite 连接（缺省 2MB 页缓存）
+  上交织——两路全表扫描互相把对方的页挤出缓存：复核同步段 20.6s→39.0s（+89%）、索引 9.6s→52.8s（等待占 79%）。
+  隔离副本（本机盘、空载）尚且 50s；生产外置盘＋负载按 ≈2.5× 放大即 >120s 预算 → `timed-out`。重试发生在索引重建
+  已完成（140s）之后、缓存已热、事件循环空闲 → 24s ≈ 隔离副本单跑 20.6–22.1s。**不是判据慢，是交织。**
+- **优化（择最小有效；不降判据、不回同步）**：`serve/liveness/chain-full-verifier.ts` 的 `createFullChainVerifier`
+  按行数派发——`events_chain ≥ CHAIN_VERIFY_WORKER_MIN_ROWS（50_000）` 走 store `verifyEventsChainInWorker`
+  （`ledger/events-chain-worker.ts`：worker_threads 内**只读连接**跑**未改动**的 `verifyEventsChainAsync`，判据单源）；
+  小库走原主线程分批让出（task-175 路径，亚秒级）。`run.ts` 经读取器 `verifyFull` 注入；预算 120s／退避 120s 不动。
+  - 判负**原样回传**（name/category/subcause/message 结构化克隆；读取器锁存语义不变）；只有**基础设施失败**
+    （`EventsChainWorkerError`：只读开库失败等）回退主线程分批让出并记一行 error 日志（同一判据，非链结论）。
+  - 结算在 worker `exit` 之后（连接已关）；中止走 `postMessage(abort)`，不硬 `terminate()`（避免遗留 -shm 读锁槽），
+    仅中止后 `unref()`。worker 内批间仍让出并检查信号 → 中止＝`store/events-chain:verify-aborted`（未完成）。
+  - 收益来自**去交织**：索引重建回到单跑水平（52.8s→≈10–12s），复核在独立线程（29.7s，含起线程≈0.3–0.5s）；
+    healthz 建模 52.9s→29.8s（−44%），主线程 GC 1.2s→0.1s，loop-lag max 181ms→33ms。生产按 ≈2.5× 估 ≈75s，
+    **预算内首跑即过**（不再进入超时→退避→重试路径，120s 退避从整路径里消失）。
+- **guardian 计数口径（`chain-verifying` 期间）**：宽限内**不探测**（守护循环只等宽限结束，不记 `health-fail`、
+  不计连败）；宽限满后按连续失败计数——每次探测 503（含 `chain-verifying`／`chain-verify-timeout`）各计 1 次，
+  连败达 `failuresBeforeRestart` 即重启。生产配置
+  240s／10s／5 → 最早重启 280s；实测 health ok 落在第 4 次失败（12:17:05.9Z）与第 5 次探测（12:17:16Z）之间
+  （`health-recovered 12:17:16.093Z failures=4`）——余量 **≈6–10s**。
+- **时限对齐（三层，不可混）**：硬下限 `DEPLOY_GATE_FLOOR.healthTimeoutMs=240_000`（`--relax-gate` 才可低于）不动；
+  缺省 `DEPLOY_GATE_DEFAULT_HEALTH_TIMEOUT_MS=300_000`（deploy.mjs／deploy-health.mjs）；guardian
+  `STARTUP_RESTART_DEADLINE_FLOOR_MS=300_000`、核心缺省 `startupGraceMs=300_000`（→330s）、`stack run readyTimeoutMs=300_000`。
+  对齐规则：**guardian 最早重启时刻 ≥「预算＋退避＋重试」整路径**（120＋120＋24＝264s ＋启动段 → 300s），
+  而不只是 ≥ 单次复核耗时。生产外部配置建议 `"startupGraceMs": 300000`（→340s；命令见 runbook §3.4，未在仓内改生产）。
+- **测试与变异**（`packages/store/test/v2/chain/events-chain-worker.test.ts`、`apps/daemon/test/v2/serve/liveness/chain-full-verifier.test.ts`）：
+  worker 报告 === 同步／主线程分批版；篡改库判负字段与主线程版逐字相同；中途 abort → verify-aborted 且无遗留线程；
+  库不存在 → `EventsChainWorkerError`；行数派发；基础设施失败回退同判据；**慢复核路径稳定性**（主线程每轮阻塞
+  190ms：主线程分批版必拖过预算 timed-out，worker 派发版同预算 verified）；**集成「首跑超时→重试成功→health 期限」**
+  （`chain-verifying → chain-verify-timeout → 200`；退避内不重启；宽限 ≥ 整路径计败 0、宽限过短连败达 N）。
+  变异逐条转红后复原：去重试（2 红）、超时不退避（3 红）、批间去让出（1 红：setInterval 漂移）、派发总走主线程（3 红）、
+  worker 判负丢 subcause（2 红）、判负伪装成 worker 错（4 红）。
+- **已登记限制**：worker 只去掉「复核×索引」交织——首拍其余同步段（event-loop-stall-bound §3.5）与外置盘 I/O 仍计入
+  复核耗时；worker 只读连接有独立页缓存（内存 +≈2MB）；`--order worker` 无批内计量（批内分布以修复前场景为基线）；
+  外部 `guardian.json` 未调前 guardian 启动会记一条 `guardian-startup-grace-short` warn（280s < 300s），属预期。

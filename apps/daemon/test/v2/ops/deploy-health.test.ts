@@ -462,11 +462,12 @@ describe('部署门禁（task-177：下限 fail-closed、soak 另计、daemon �
     expect(Number(payload.totalMs)).toBeLessThan(3_000)
   })
 
-  it('同一组数字：deploy-health 门禁下限（240000/90000）与 guardian 启动期最早重启时刻下限同值（源码文本比对，防双源漂移）', () => {
+  it('同一组数字：deploy-health 门禁硬下限（240000/90000）不动、缺省 health 等待 300000 与 guardian 启动期最早重启时刻下限同值（源码文本比对，防双源漂移；task-182）', () => {
     const health = readFileSync(HEALTH, 'utf8')
     expect(health).toContain('DEPLOY_GATE_FLOOR = Object.freeze({ healthTimeoutMs: 240_000, soakMs: 90_000 })')
+    expect(health).toContain('export const DEPLOY_GATE_DEFAULT_HEALTH_TIMEOUT_MS = 300_000')
     const guardian = readFileSync(GUARDIAN, 'utf8')
-    expect(guardian).toContain('const STARTUP_RESTART_DEADLINE_FLOOR_MS = 240_000')
+    expect(guardian).toContain('const STARTUP_RESTART_DEADLINE_FLOOR_MS = 300_000')
   })
 })
 

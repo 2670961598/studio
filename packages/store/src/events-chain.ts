@@ -61,10 +61,34 @@ function countRows(db: DatabaseSync, table: 'events' | 'events_chain'): number {
   return Number(row?.c ?? 0)
 }
 
-/** 链尾 seq（MAX(seq)；空链=0；主键尾查询 O(1)） */
-function lastChainSeq(db: DatabaseSync): number {
-  const row = db.prepare('SELECT MAX(seq) AS m FROM events_chain').get() as { m: unknown } | undefined
-  return Number(row?.m ?? 0)
+/**
+ * 序言普查：events 行数／events_chain 行数／链尾 seq（空链=0；MAX(seq) 主键尾查询 O(1)）。
+ * **必须是一条 SELECT**（task-182 阻断返工）：worker 版跑在独立只读连接上，自动提交模式下每条语句各取
+ * 各的 WAL 快照——两条独立 COUNT 之间主线程写者提交一笔追加（事件行＋链行同事务）就会得到
+ * events=N／events_chain=N+1 → `uncovered-events` **假判负**（主线程版同连接同线程永不穿插，故只在
+ * worker 上现形）。单语句＝单读事务＝单快照，三个值恒自洽；判据本身不变。
+ */
+interface ChainCensus {
+  readonly events: number
+  readonly chain: number
+  readonly lastSeq: number
+}
+
+function chainCensus(db: DatabaseSync): ChainCensus {
+  const row = db
+    .prepare('SELECT (SELECT COUNT(*) FROM events) AS e, (SELECT COUNT(*) FROM events_chain) AS c, (SELECT MAX(seq) FROM events_chain) AS m')
+    .get() as { e?: unknown; c?: unknown; m?: unknown } | undefined
+  return { events: Number(row?.e ?? 0), chain: Number(row?.c ?? 0), lastSeq: Number(row?.m ?? 0) }
+}
+
+/** 计数核对（全量/增量/分批异步三面共用的判据单源）：events 行数 ≠ 链行数即 uncovered-events */
+function assertCensusBalanced(census: ChainCensus): void {
+  if (census.events !== census.chain) {
+    configInvalid(
+      'store/events-chain:uncovered-events',
+      `链覆盖缺口：events=${census.events} 行 / events_chain=${census.chain} 行——未链化行不可读（fail-closed）`,
+    )
+  }
 }
 
 /** events 最大 rowid（覆盖反向核对的区间上界；events 为 rowid 表，追加只增） */
@@ -201,15 +225,10 @@ export function computeEventHash(prevHash: string, record: EventRecord): string 
  * task-175）：117 万行全量物化曾是数百 MB 级瞬时堆。判据与分批异步版 verifyEventsChainAsync 单源。
  */
 export function verifyEventsChain(db: DatabaseSync): EventsChainReport {
-  const eventTotal = countRows(db, 'events')
-  const chainTotal = countRows(db, 'events_chain')
-  if (eventTotal !== chainTotal) {
-    configInvalid(
-      'store/events-chain:uncovered-events',
-      `链覆盖缺口：events=${eventTotal} 行 / events_chain=${chainTotal} 行——未链化行不可读（fail-closed）`,
-    )
-  }
-  const lastSeq = lastChainSeq(db)
+  const census = chainCensus(db)
+  assertCensusBalanced(census)
+  const eventTotal = census.events
+  const lastSeq = census.lastSeq
   let prev = GENESIS_HASH
   for (let from = 0; from < lastSeq; from += CHAIN_VERIFY_BATCH_ROWS) {
     prev = verifyChainRows(chainRowsBetween(db, from, Math.min(from + CHAIN_VERIFY_BATCH_ROWS, lastSeq)), prev)
@@ -249,21 +268,19 @@ function assertNotAborted(signal: AbortSignal | undefined): void {
  *
  * 并发边界：开始时锁定链尾 seq（lastSeq）与行数——校验期间新追加的链行（seq>lastSeq）不在本次范围，
  * 归下一次 delta；链行与事件行 append-only 且不可改（v15/v16 触发器），故分批前缀校验与同步全量等价。
+ * 序言普查是一条 SELECT（单快照，见 chainCensus）：独立只读连接上校验期间写者照常提交也不会假判负；
+ * 之后各批读的是已提交且不可变的前缀，逐区间反向核对的每条语句自身即自洽快照（事件行与链行同事务落盘，
+ * 任何快照里看得见事件行就看得见链行）。
  * 不跨 await 持游标（`DatabaseSync` 游标不是并发安全面）：每批一次 `.all()`，批间无打开的语句。
  */
 export async function verifyEventsChainAsync(db: DatabaseSync, opts: VerifyEventsChainAsyncOptions = {}): Promise<EventsChainReport> {
   const batchRows = Math.max(1, Math.trunc(opts.batchRows ?? CHAIN_VERIFY_BATCH_ROWS))
   const yieldControl = opts.yieldControl ?? yieldToEventLoop
   const signal = opts.signal
-  const eventTotal = countRows(db, 'events')
-  const chainTotal = countRows(db, 'events_chain')
-  if (eventTotal !== chainTotal) {
-    configInvalid(
-      'store/events-chain:uncovered-events',
-      `链覆盖缺口：events=${eventTotal} 行 / events_chain=${chainTotal} 行——未链化行不可读（fail-closed）`,
-    )
-  }
-  const lastSeq = lastChainSeq(db)
+  const census = chainCensus(db)
+  assertCensusBalanced(census)
+  const eventTotal = census.events
+  const lastSeq = census.lastSeq
   let prev = GENESIS_HASH
   for (let from = 0; from < lastSeq; from += batchRows) {
     await yieldControl()
@@ -301,15 +318,10 @@ export interface EventsChainCheckpoint {
  * 在空洞库上每个 TTL 都判检查点失效→回退全量）；自洽判据改为计数不变量，无空洞库上与旧判据等价。
  */
 export function verifyEventsChainDelta(db: DatabaseSync, checkpoint: EventsChainCheckpoint): EventsChainReport {
-  const eventTotal = countRows(db, 'events')
-  const chainTotal = countRows(db, 'events_chain')
-  if (eventTotal !== chainTotal) {
-    configInvalid(
-      'store/events-chain:uncovered-events',
-      `链覆盖缺口：events=${eventTotal} 行 / events_chain=${chainTotal} 行——未链化行不可读（fail-closed）`,
-    )
-  }
-  const lastSeq = lastChainSeq(db)
+  const census = chainCensus(db)
+  assertCensusBalanced(census)
+  const eventTotal = census.events
+  const lastSeq = census.lastSeq
   if (checkpoint.seq < 0 || checkpoint.seq > lastSeq) {
     configInvalid('store/events-chain:checkpoint-invalid', `链检查点 seq=${checkpoint.seq} 越界（链尾 seq=${lastSeq}）——回退全量校验`)
   }

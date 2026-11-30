@@ -510,3 +510,11 @@ export {
   type EventsChainVerificationMode,
   type VerifyEventsChainAsyncOptions,
 } from './events-chain.ts'
+// task-182：全量链校验 worker_threads 执行面（判据同源 verifyEventsChainAsync；独立事件循环＋独立只读连接——
+// 不与首拍 sentinel 索引冷重建同线程交织，docs/quality/writer-fencing.md §9.8）
+export {
+  EventsChainWorkerError,
+  isEventsChainWorkerError,
+  verifyEventsChainInWorker,
+  type VerifyEventsChainInWorkerOptions,
+} from './ledger/events-chain-worker.ts'

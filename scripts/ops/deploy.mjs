@@ -25,7 +25,7 @@
  *   node scripts/ops/deploy.mjs check  --deploy <部署树> [--state <state.json>] [--json]
  *   node scripts/ops/deploy.mjs deploy --repo <主仓> --deploy <部署树> --ref <commit|ref>
  *        [--state <state.json>] [--label io.studionext.daemon] [--health-url http://127.0.0.1:8788/healthz]
- *        [--node <node>] [--bun <bun>] [--skip-install] [--skip-restart] [--health-timeout-ms 240000]
+ *        [--node <node>] [--bun <bun>] [--skip-install] [--skip-restart] [--health-timeout-ms 300000]
  *        [--health-soak-ms 90000] [--daemon-log <daemon.log|none>] [--relax-gate <原因>] [--log <deploy.log>] [--json]
  *   node scripts/ops/deploy.mjs status --deploy <部署树> [--state <state.json>] [--json]
  *
@@ -40,6 +40,7 @@ import { fileURLToPath } from 'node:url'
 
 import { bunLockSha, installDeps } from './deploy-deps.mjs'
 import {
+  DEPLOY_GATE_DEFAULT_HEALTH_TIMEOUT_MS,
   DEPLOY_GATE_FLOOR,
   DEFAULT_HEALTH_SOAK_MS,
   healthObservations,
@@ -74,7 +75,8 @@ const USAGE = `用法：node scripts/ops/deploy.mjs <check|deploy|status|help> [
   --bun <bun 二进制>         依赖安装用（缺省 bun）
   --skip-install             跳过依赖安装（演练/离线；真实部署不建议）
   --skip-restart             跳过 launchctl 重启（演练）
-  --health-timeout-ms <ms>   新 pid 首次健康的等待上限（缺省 240000，下限 240000；soak 另计——117 万行台账冷启动 79–160s）
+  --health-timeout-ms <ms>   新 pid 首次健康的等待上限（缺省 300000，下限 240000；soak 另计——117 万行台账冷启动 79–160s；
+                             300s 对齐实测 288s「复核超时→退避→重试成功」整路径，task-182）
   --health-soak-ms <ms>      新 pid 连续健康观察窗（缺省 90000，下限 90000；≥2 续期周期）
   --daemon-log <file|none>   部署窗口内扫写者围栏失效行（STALL/writer-fence-*）；缺省 ~/Library/Logs/studio-next/daemon.log
                              （不存在=unchecked 如实报）；none=关闭
@@ -447,7 +449,7 @@ async function cmdDeploy(opts) {
   const labelTargets = loadLabelTargets(opts) // null=单 label 兼容路径
   const multilabel = labelTargets !== null
   const targets = multilabel ? labelTargets : [{ label, healthUrl }]
-  const healthTimeoutMs = opts['health-timeout-ms'] === undefined ? DEPLOY_GATE_FLOOR.healthTimeoutMs : Number(opts['health-timeout-ms'])
+  const healthTimeoutMs = opts['health-timeout-ms'] === undefined ? DEPLOY_GATE_DEFAULT_HEALTH_TIMEOUT_MS : Number(opts['health-timeout-ms'])
   if (!Number.isFinite(healthTimeoutMs) || healthTimeoutMs <= 0) {
     throw new DeployError(EXIT.usage, '--health-timeout-ms 必须是正整数')
   }

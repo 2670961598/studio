@@ -12,13 +12,16 @@
  *   3. 批间中止：signal 中止 → verify-aborted（未完成，不是链结论），余下批次不再执行；
  *   4. 并发边界：校验期间追加的事件不入本次报告，随后的 delta 自洽并追平全量；
  *   5. 覆盖缺口（尾部链行被删）：计数前置判据 uncovered-events，同步/异步同文案，异步零让出即判；
- *   6. seq 空洞：报告 seq=MAX(seq)；以真实 seq 为锚的 delta 自洽；旧式 seq=行数 检查点判失效。
+ *   6. seq 空洞：报告 seq=MAX(seq)；以真实 seq 为锚的 delta 自洽；旧式 seq=行数 检查点判失效；
+ *   7. 校验期间写入（task-182 阻断返工）：独立只读连接上校验，读连接**每对相邻语句之间**都落一笔写者提交
+ *      （事件行＋链行同事务）——不假判负 uncovered-events；报告＝普查快照，作检查点与写后库自洽。
  *
  * 变异口径（逐条转红后复原）：
  *   - verifyEventsChainAsync 改回一次性 `.all()` → 用例 2 转红（让出次数/次序）；
  *   - 去掉批间中止检查 → 用例 3 转红；循环上界改用 COUNT(*) → 用例 6 的空洞行漏验；
  *   - 反向核对去掉逐区间让出（并成一次扫）→ 用例 2 转红（让出次数少 4）；
- *   - delta 改回 `events===seq` 判据 → 用例 6 转红。
+ *   - delta 改回 `events===seq` 判据 → 用例 6 转红；
+ *   - 序言普查拆回两条独立 COUNT（各自快照）→ 用例 7 转红（uncovered-events 假判负）。
  *
  * 诚实边界：逐区间反向核对（计数相等但某事件无链行）在 events_chain 内联 UNIQUE(event_id) 完好时不可达
  *   ——计数相等＋前向链校验通过 ⟹ 链行↔事件一一对应；它只是 schema 篡改兜底，不伪造命中。
@@ -28,7 +31,9 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { openSqliteReadonly } from '../../../src/driver.ts'
 import {
   CHAIN_VERIFY_BATCH_ROWS,
   GENESIS_HASH,
@@ -84,6 +89,30 @@ function expectChainError(err: unknown, subcause: string, detail?: RegExp): void
 
 function nextTurn(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve))
+}
+
+/**
+ * 「写者穿插」代理：包住独立只读连接，每条读语句（get/all）执行完**立刻**经写者连接提交一笔追加——把
+ * 「一笔提交落在两条 COUNT 之间」的最坏位置确定性地摆到读连接的每一对相邻语句之间（真实竞态是概率命中，
+ * 这里等价于处处命中；写者语句走写者连接，不经代理，无递归）。
+ */
+function withWriterInterleaved(reader: DatabaseSync, write: () => void): DatabaseSync {
+  const wrap = (stmt: StatementSync): StatementSync =>
+    new Proxy(stmt, {
+      get(target, prop) {
+        if (prop === 'get') return (...args: unknown[]) => { const r = target.get(...(args as [])); write(); return r }
+        if (prop === 'all') return (...args: unknown[]) => { const r = target.all(...(args as [])); write(); return r }
+        const v = Reflect.get(target, prop) as unknown
+        return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v
+      },
+    })
+  return new Proxy(reader, {
+    get(target, prop) {
+      if (prop === 'prepare') return (sql: string) => wrap(target.prepare(sql))
+      const v = Reflect.get(target, prop) as unknown
+      return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v
+    },
+  }) as DatabaseSync
 }
 
 describe('verifyEventsChainAsync ≡ verifyEventsChain（判据单源；task-175）', () => {
@@ -239,6 +268,29 @@ describe('verifyEventsChainAsync ≡ verifyEventsChain（判据单源；task-175
       expectChainError(caught(() => verifyEventsChainDelta(holey.db, { seq: 13, tip: full.tip, events: 2 })), 'store/events-chain:checkpoint-invalid')
     } finally {
       holey.close()
+    }
+  })
+
+  it('校验期间写入（独立只读连接；task-182 阻断返工）：读连接每对相邻语句之间都落一笔写者提交，不假判负 uncovered-events；报告＝普查快照、作检查点与写后库自洽', async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'events-chain-async-raced-'))
+    dirs.push(dir)
+    const dbPath = path.join(dir, 'ledger.sqlite')
+    const raced = openLedger(dbPath)
+    const reader = openSqliteReadonly(dbPath) // 同 worker：独立只读连接，自动提交模式每条语句各取快照
+    try {
+      for (let i = 0; i < 5; i += 1) append(raced)
+      const before = verifyEventsChain(raced.db)
+      let writes = 0
+      const report = await verifyEventsChainAsync(withWriterInterleaved(reader, () => { append(raced, 'LLM'); writes += 1 }), { batchRows: 1 })
+      // 穿插确已发生：普查 1 条＋前向 5 批＋反向核对 ≥2 区间，每条语句后一笔追加
+      expect(writes).toBeGreaterThanOrEqual(8)
+      expect(report).toEqual(before) // 校验期间追加不入本次范围（报告＝普查快照）
+      expect(verifyEventsChain(raced.db)).toMatchObject({ events: before.events + writes, seq: before.seq + writes })
+      // 报告即合法检查点：写后库上 delta 自洽并追平全量（seq>lastSeq 的新行全部归 delta）
+      expect(verifyEventsChainDelta(raced.db, report)).toEqual(verifyEventsChain(raced.db))
+    } finally {
+      reader.close()
+      raced.close()
     }
   })
 })

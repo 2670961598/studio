@@ -53,8 +53,9 @@ node scripts/ops/verify-writer-fence-slow-boot.mjs --json
   重启 ≥ 2 次、无一进程曾健康（证明模拟对宽限敏感，不是恒真断言）。
 
 ### 3.2 部署成功判据（三条同时成立；`deploy.mjs deploy` 缺省强制）
-1. **新 pid health 等待上限 ≥240s**（`--health-timeout-ms`，缺省 240000）：只管「等到 healthz `200 ∧ ok=true ∧
-   pid ≠ 旧 pid`」，soak 另计——117 万行台账冷启动实测 ≈79–160s，旧语义（soak 挤占同一预算）下冷启动 >150s 必败；
+1. **新 pid health 等待上限 ≥240s**（`--health-timeout-ms` 硬下限 240000，**缺省 300000**——task-182 对齐实测
+   288s「复核超时→退避→重试成功」整路径；writer-fencing §9.8）：只管「等到 healthz `200 ∧ ok=true ∧
+   pid ≠ 旧 pid`」，soak 另计——117 万行台账冷启动实测 ≈79–160s（复核超时时 288s），旧语义（soak 挤占同一预算）下冷启动 >150s 必败；
 2. **存活 soak ≥90s**（`--health-soak-ms`，缺省 90000）：**同一新 pid** 连续健康满 90s（≈2 个续期周期，task-178
    TTL 120s）；期间掉线、503 或换 pid 均重置观察窗。覆盖完整 TTL 窗可选 `--health-soak-ms 240000`；
 3. **部署窗口内无写者围栏失效行**：`--daemon-log <文件|none>`（缺省自动探测
@@ -94,12 +95,19 @@ curl -s http://127.0.0.1:<port>/api/v1/projects
 - 触发面 partner/signed 凭据未装配时 **401**；LAN 缺省未开。
 
 ### 3.4 guardian 启动宽限（与门禁同一组数字）
-- 规则：`startupGraceMs + (failuresBeforeRestart − 1) × intervalMs ≥ 240s`（guardian 最早杀死慢启动 daemon 的时刻
-  不得早于部署门禁的 health 等待上限）；`guardian-start` 日志的 `startupRestartDeadlineMs` 可直接核对。
-- 核心缺省 `startupGraceMs=240000`（240s＋2×15s＝270s）；生产外部配置（`guardian.json`）240000／10000／5 → 280s ✓。
-  台账增长只调大不调小；调整后按上式核对。guardian 启动时若算得 earliest-restart < 240s，`guardian.jsonl` 追加
+- 规则：`startupGraceMs + (failuresBeforeRestart − 1) × intervalMs ≥ 300s`（guardian 最早杀死慢启动 daemon 的时刻
+  不得早于部署门禁的 health 等待**缺省**上限；硬下限 240s 只在 `--relax-gate` 演练下出现）；`guardian-start` 日志的
+  `startupRestartDeadlineMs` 可直接核对。对齐的是「预算＋退避＋重试」**整路径**（120＋120＋24s＋启动段），不只是单次复核。
+- 核心缺省 `startupGraceMs=300000`（300s＋2×15s＝330s）；生产外部配置（`guardian.json`）现 240000／10000／5 → 280s
+  （≥240s 硬下限，**<300s 缺省**：2026-11-30 第 4 次重部署 health ok 288s 时 guardian 已计 4 败、距重启≈6–10s）
+  → **建议调 300000**（→340s）：
+  `jq '.health.startupGraceMs = 300000' <guardian.json> > <guardian.json>.new && mv <guardian.json>.new <guardian.json>`
+  （改后按 runbook §3 重启 guardian 生效；`guardian-start` 的 `startupRestartDeadlineMs` 应为 340000）。
+  台账增长只调大不调小；调整后按上式核对。guardian 启动时若算得 earliest-restart < 300s，`guardian.jsonl` 追加
   **warn** `guardian-startup-grace-short`（带 `startupRestartDeadlineMs`／`floorMs`）——guardian 照常监护，但须立即
-  校正外部配置（宽限不足时部署门禁与 guardian 口径不一致）。`stack run` 的 `readyTimeoutMs` 同为 240000。
+  校正外部配置（宽限不足时部署门禁与 guardian 口径不一致）。`stack run` 的 `readyTimeoutMs` 同为 300000。
+- **计数口径**（`chain-verifying` 期间的 503）：宽限内**不探测**（不计败，也无 `health-fail` 行）；宽限满后每次 503 各计 1 连败，
+  连败达 `failuresBeforeRestart` 即重启。所以「宽限」必须盖住整条至健康路径，而不是只盖单次复核耗时。
 - 宽限只是最后一道容忍：新 daemon 在链全量后台复核完成前 `/healthz` 如实 503 `chain-verifying`（不宣 ok），
   排障先看 daemon.log 的 `[boot-timing]` 行（阶段归因，§9.1），不要靠继续调大宽限掩盖。
 
@@ -123,7 +131,11 @@ curl -s http://127.0.0.1:<port>/api/v1/projects
   - `[event-index] 全量重建 events=<n> tipSeq=<s> yields=<y> 耗时=<ms>ms（分批让出）`／`[harvest-recon] 索引全量重建 …`：
     两个派生索引的全量重建收尾行；`yields>0` 证明走了流式面，`耗时` 是含让出的墙钟（不等于停顿）。
   - `chain-reverify=…（boot-reverify=timed-out）`：后台链复核撞 120s 墙钟预算。复核本体单批 ≤40ms（实测），超时几乎
-    总是**循环被别处冻住**的受害者——先查同窗 `[loop-lag]`，不要把超时当成链校验本身慢。
+    总是**循环被别处冻住**的受害者——先查同窗 `[loop-lag]` 与 `[event-index] 全量重建 … 耗时`，不要把超时当成链校验本身慢。
+    task-182 起大库（≥5 万行链）复核走 worker 线程（writer-fencing §9.8），与首拍索引重建不再交织；
+    若仍出现本行，先看 `[serve] 链全量校验 worker 不可用，回退主线程…`（基础设施失败回退）还是外置盘 I/O 慢。
+  - 重试收尾行 `chain-reverify=<ms>ms（verified；累计 <ms>ms）`：`累计` 自进程启动起算，包含前次超时的预算与退避——
+    判读至健康时刻用 `累计`，判读复核本体快慢用前一个数。
 
 ## 四、停机/回滚
 

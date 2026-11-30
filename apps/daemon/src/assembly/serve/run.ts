@@ -44,6 +44,7 @@ import { createReportsCommitFace } from './reports-commit.ts'
 import { resolveRootGrantAbsenceState } from './root-grant-absence-state.ts'
 import { anchorGrantForInjection, loadRootGrantFromAnchors } from '../records/anchor-grant.ts'
 import { CHAIN_MAX_AGE_MS, createChainSnapshotReader } from './liveness/chain-snapshot.ts'
+import { createFullChainVerifier } from './liveness/chain-full-verifier.ts'
 import { createFenceRetryAudit } from './lifecycle/fence-retry-audit.ts'
 import { createBootTimer } from './lifecycle/boot-timing.ts'
 import { printBootBanner } from './lifecycle/boot-banner.ts'
@@ -272,6 +273,8 @@ export async function runServe(
     verifyTimeoutMs: chainVerifyTimeout.valueMs,
     // task-177：开库 delta 后的后台全量复核收尾 → [boot-timing] chain-reverify（启动归因）
     onReverifySettled: (outcome, ms) => boot.external('chain-reverify', ms, `boot-reverify=${outcome}`),
+    // task-182（§9.8）：大库全量复核派发 worker_threads——不与首拍索引冷重建同线程交织（首跑超时根因）
+    verifyFull: createFullChainVerifier({ dbPath: path.resolve(config.db) }),
   })
   readChainSnapshot()
   boot.mark('chain-kick')

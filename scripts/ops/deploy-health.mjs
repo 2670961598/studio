@@ -52,9 +52,17 @@ export const DEFAULT_HEALTH_SOAK_MS = 90_000
 
 /**
  * 部署门禁下限（task-177；单一来源——guardian 侧 `startupRestartDeadlineMs` 须 ≥ healthTimeoutMs，
- * scripts/guardian.mjs 的 STARTUP_RESTART_DEADLINE_FLOOR_MS 与 healthTimeoutMs 同值，测试钉死）。
+ * scripts/guardian.mjs 的 STARTUP_RESTART_DEADLINE_FLOOR_MS 与 healthTimeoutMs 缺省同值，测试钉死）。
+ * healthTimeoutMs 是**硬下限**（低于须 --relax-gate）——240s 仍是合法慢启动的底线，task-182 不动它。
  */
 export const DEPLOY_GATE_FLOOR = Object.freeze({ healthTimeoutMs: 240_000, soakMs: 90_000 })
+
+/**
+ * health 等待上限缺省（task-182）：300s——对齐实测（2026-11-30 重部署 boot-reverify 首跑 120s 超时＋
+ * 退避 120s＋重试 24s → health 288s 才 ok，缺省 240s 会把合法慢启动误判部署失败）。修复后预期 ≈80s，
+ * 300s 是「首跑超时后重试仍成功」整条路径的上限；guardian 侧 STARTUP_RESTART_DEADLINE_FLOOR_MS 与此同值。
+ */
+export const DEPLOY_GATE_DEFAULT_HEALTH_TIMEOUT_MS = 300_000
 
 /**
  * 门禁下限校验（fail-closed）：低于下限且无 `relaxedReason`（非空）→ ok=false。
@@ -358,12 +366,13 @@ async function main(argv) {
     const token = argv[i]
     if (token === '--help' || token === '-h') {
       process.stdout.write(
-        '用法：node scripts/ops/deploy-health.mjs --url <healthz> --previous-pid <pid|none> [--timeout-ms 240000] [--soak-ms 90000] [--interval-ms 1000]\n' +
+        '用法：node scripts/ops/deploy-health.mjs --url <healthz> --previous-pid <pid|none> [--timeout-ms 300000] [--soak-ms 90000] [--interval-ms 1000]\n' +
           '       [--daemon-log <daemon.log>] [--relax-gate <原因>] [--once] [--json]\n' +
           '  部署成功判定（717 + task-174/177）：等 healthz 200∧ok=true∧pid≠部署前 pid（--timeout-ms 只约束首次健康）；\n' +
           '  --soak-ms>0 时同新 pid 须连续健康满观察窗（另计）；--daemon-log 扫本次等待期间新增行，命中写者围栏失效\n' +
           '  STALL/writer-fence-*（expired/stale/rejected/corrupt/missing）→ exit 3；writer-lease-held 过渡态只记 transients。\n' +
-          '  门禁下限：--timeout-ms ≥240000 且 --soak-ms ≥90000，演练/测试须 --relax-gate <原因>。\n' +
+          '  --timeout-ms 缺省 300000（实测对齐，task-182）；门禁下限：--timeout-ms ≥240000 且 --soak-ms ≥90000，\n' +
+          '  演练/测试须 --relax-gate <原因>。\n' +
           '  exit 0=全过；2=等待上限内新 pid 未健康；3=soak 未满/中断或 daemon 日志命中围栏失效；1=用法或门禁下限错误\n',
       )
       return 0
@@ -382,7 +391,7 @@ async function main(argv) {
   const rawPid = typeof opts['previous-pid'] === 'string' ? opts['previous-pid'] : 'none'
   const previousPid = rawPid === 'none' ? null : Number(rawPid)
   if (previousPid !== null && (!Number.isInteger(previousPid) || previousPid < 0)) throw new Error('--previous-pid 必须是整数或 none')
-  const timeoutMs = opts['timeout-ms'] !== undefined ? Number(opts['timeout-ms']) : DEPLOY_GATE_FLOOR.healthTimeoutMs
+  const timeoutMs = opts['timeout-ms'] !== undefined ? Number(opts['timeout-ms']) : DEPLOY_GATE_DEFAULT_HEALTH_TIMEOUT_MS
   const soakMs = opts['soak-ms'] !== undefined ? Number(opts['soak-ms']) : DEFAULT_HEALTH_SOAK_MS
   if (!Number.isFinite(soakMs) || soakMs < 0) throw new Error('--soak-ms 必须是非负整数')
   if (!Number.isFinite(timeoutMs) || timeoutMs < 0) throw new Error('--timeout-ms 必须是非负有限数字')
