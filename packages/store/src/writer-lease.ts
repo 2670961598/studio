@@ -26,6 +26,8 @@
  *   3. 释放：只删**内容逐字等于本次写入**的锁（不误删他人锁）；文件已消失/内容不符/
  *      IO 失败一律返 false——宁可残留自己的锁（下次启动按死 pid 清理兜底），不误删他人锁；
  *      同一 handle 重复 release 直接返回 false（防旧 handle 误删同毫秒重取的新锁）；
+ *      task-184 例外：内容带本句柄同一 `leaseId`（pid/owner/at 一致）亦认主——兜底 worker 代续期会改写
+ *      镜像的 expiresAt/fenceToken（`refreshWriterLeaseMirror`），refresh/release 仍认作自己的锁；
  *   4. `openLedgerWriter`：取 lease → `openLedger`；打开失败**释放 lease** 后上抛；
  *      返回的 `Ledger.close()` 先关 db、成功后释放 lease（关库失败不释放——宁可残留也
  *      不放进第二个写者）。
@@ -109,9 +111,9 @@ export interface WriterLease {
   readonly ttlMs?: number | undefined
   /** 当前到期时刻（epoch ms；启用 TTL 时存在，随 refresh 推进） */
   readonly expiresAt?: number | undefined
-  /** 原子刷新锁文件的 expiresAt / fenceToken / ttlMs（仅当锁仍逐字等于本句柄上次写入时更新） */
+  /** 原子刷新锁文件的 expiresAt / fenceToken / ttlMs（仅当锁仍属本句柄——逐字等于上次写入或同一 leaseId——时更新） */
   refresh?(next: { readonly expiresAt: number; readonly fenceToken?: number; readonly ttlMs?: number }): boolean
-  /** 释放：仅当锁文件内容与本次写入逐字一致时删除；返回是否真的删了 */
+  /** 释放：仅当锁文件内容属本句柄（逐字一致或同一 leaseId）时删除；返回是否真的删了 */
   release(): boolean
 }
 
@@ -286,7 +288,55 @@ function writeTempSync(tmpPath: string, content: string): void {
   closeSync(fd)
 }
 
-/** 把已写入的锁包装成句柄：release/refresh 均按上次写入原文逐字校验（不误伤他人锁） */
+/** 锁内容原子换写：tmp 写入+fsync → 复核原文未变 → rename；原文已变（换手/并发写）或 IO 失败返 false */
+function replaceLockContent(lockPath: string, expectedRaw: string, updatedRecord: LeaseFileContent): boolean {
+  const tmpPath = `${lockPath}.refresh.${updatedRecord.pid}.${randomUUID()}`
+  try {
+    writeTempSync(tmpPath, `${JSON.stringify(updatedRecord)}\n`)
+    if (readLockRawQuietly(lockPath) !== expectedRaw) {
+      unlinkSync(tmpPath)
+      return false
+    }
+    renameSync(tmpPath, lockPath)
+    return true
+  } catch {
+    try {
+      unlinkSync(tmpPath)
+    } catch {
+      // 忽略临时文件清理失败
+    }
+    return false
+  }
+}
+
+/** 认主：锁记录带本句柄的 leaseId 且 pid/owner/at 一致（leaseId 每次取锁随机生成，不与他人重合） */
+function sameLeaseIdentity(record: LeaseFileContent, lease: LeaseFileContent): boolean {
+  return record.leaseId !== undefined && lease.leaseId !== undefined && record.leaseId === lease.leaseId &&
+    record.pid === lease.pid && record.owner === lease.owner && record.at === lease.at
+}
+
+/**
+ * 锁文件镜像刷新（task-184 兜底 worker 代续期时调用；§10.1）：只续 daemon_kv 会让 expiresAt 镜像陈旧到被第二启动者
+ * 按「TTL 过期」清掉活写者的锁。以 leaseId+pid 认主后原子换写；缺锁/他锁/换手/IO 失败 → false（权威仍是 daemon_kv）。
+ */
+export function refreshWriterLeaseMirror(
+  dbPath: string,
+  expected: { readonly leaseId: string; readonly pid: number },
+  next: { readonly expiresAt: number; readonly fenceToken?: number; readonly ttlMs?: number },
+): boolean {
+  const lockPath = writerLeasePath(dbPath)
+  const current = readLockRawQuietly(lockPath) ?? '' // 缺锁 → 空串 → 解析失败 → false
+  const holder = parseLeaseRecord(current)
+  if (holder === undefined || holder.leaseId !== expected.leaseId || holder.pid !== expected.pid) return false
+  return replaceLockContent(lockPath, current, {
+    ...holder,
+    ...(next.ttlMs !== undefined ? { ttlMs: next.ttlMs } : {}),
+    expiresAt: next.expiresAt,
+    ...(next.fenceToken !== undefined ? { fenceToken: next.fenceToken } : {}),
+  })
+}
+
+/** 把已写入的锁包装成句柄：release/refresh 均认主（逐字等于上次写入，或同一 leaseId）后才动锁（不误伤他人锁） */
 function makeLease(
   dbPath: string,
   lockPath: string,
@@ -296,6 +346,12 @@ function makeLease(
   let released = false
   let currentRecord = initialRecord
   let writtenRaw = initialRaw
+  /** 锁原文仍属本句柄时返回其记录：逐字等于上次写入，或带本句柄 leaseId（兜底 worker 改写过 expiresAt/fenceToken） */
+  const ownedByUs = (raw: string): LeaseFileContent | undefined => {
+    if (raw === writtenRaw) return currentRecord
+    const parsed = parseLeaseRecord(raw)
+    return parsed !== undefined && sameLeaseIdentity(parsed, currentRecord) ? parsed : undefined
+  }
   const lease: WriterLease = {
     dbPath,
     lockPath,
@@ -312,41 +368,25 @@ function makeLease(
     refresh(next: { readonly expiresAt: number; readonly fenceToken?: number; readonly ttlMs?: number }): boolean {
       if (released) return false
       const current = readLockRawQuietly(lockPath)
-      if (current === undefined || current !== writtenRaw) return false
+      const base = current === undefined ? undefined : ownedByUs(current)
+      if (current === undefined || base === undefined) return false
       const updatedRecord: LeaseFileContent = {
-        ...currentRecord,
+        ...base,
         ...(next.ttlMs !== undefined ? { ttlMs: next.ttlMs } : {}),
         expiresAt: next.expiresAt,
         ...(next.fenceToken !== undefined ? { fenceToken: next.fenceToken } : {}),
       }
-      const nextRaw = `${JSON.stringify(updatedRecord)}\n`
-      const tmpPath = `${lockPath}.refresh.${currentRecord.pid}.${randomUUID()}`
-      try {
-        writeTempSync(tmpPath, nextRaw)
-        const recheck = readLockRawQuietly(lockPath)
-        if (recheck !== writtenRaw) {
-          unlinkSync(tmpPath)
-          return false
-        }
-        renameSync(tmpPath, lockPath)
-        currentRecord = updatedRecord
-        writtenRaw = nextRaw
-        return true
-      } catch {
-        try {
-          unlinkSync(tmpPath)
-        } catch {
-          // 忽略临时文件清理失败
-        }
-        return false
-      }
+      if (!replaceLockContent(lockPath, current, updatedRecord)) return false
+      currentRecord = updatedRecord
+      writtenRaw = `${JSON.stringify(updatedRecord)}\n`
+      return true
     },
     release(): boolean {
-      // 防旧 handle 误删同毫秒重取的新锁（同 pid/owner/at 时内容会逐字相同）
+      // 防旧 handle 误删同毫秒重取的新锁（同 pid/owner/at 时内容会逐字相同——新 handle 的 leaseId 不同，认主即拒）
       if (released) return false
       released = true
       const current = readLockRawQuietly(lockPath)
-      if (current === undefined || current !== writtenRaw) return false
+      if (current === undefined || ownedByUs(current) === undefined) return false
       try {
         unlinkSync(lockPath)
         return true

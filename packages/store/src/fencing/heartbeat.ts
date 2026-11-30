@@ -71,6 +71,20 @@ export interface WriterFenceHeartbeatOptions {
   readonly retryDelayMs?: number
   /** 定时器是否 unref（缺省 true：不阻止异常退出进程收口） */
   readonly unref?: boolean
+  /**
+   * 续期滞后告警（task-184，§10.3）：续期时刻距上次续期 > TTL/2 即在续期**之前**回调——主线程被同步段
+   * 卡住解卡后，无论本次续期成败都先留一行滞后证据（事故里 123–133s 卡顿没留任何 lag 记录）。
+   * 回调抛错只留日志，不影响续期状态机。
+   */
+  readonly onLate?: (info: WriterFenceLateInfo) => void
+}
+
+/** 续期滞后观测（lateMs = 本次续期时刻 − 上次续期时刻；thresholdMs = floor(ttlMs/2)） */
+export interface WriterFenceLateInfo {
+  readonly lateMs: number
+  readonly thresholdMs: number
+  readonly lastRenewAt: number
+  readonly now: number
 }
 
 export interface WriterFenceHeartbeat {
@@ -92,6 +106,12 @@ export interface WriterFenceHeartbeat {
   isStopped(): boolean
   /** 是否处于瞬时类失败后的退避等待（已排定、尚未执行的重试） */
   isRetryPending(): boolean
+  /** 成功续期累计次数（task-184 观测：healthz fence.renewCount） */
+  renewCount(): number
+  /** 最近一次成功续期时刻（clock 域；初始 = 心跳启动时刻） */
+  lastRenewAt(): number
+  /** 最近一次续期滞后（ms；仅最近一次续期距上次 > TTL/2 时记录，否则保留上一次记录；初值 0） */
+  lastRenewLatenessMs(): number
 }
 
 /** 计算默认续期间隔：`max(25, floor(ttlMs / 3))` */
@@ -121,6 +141,8 @@ export function startWriterFenceHeartbeat(
   const clock = opts.clock ?? ((): number => Date.now())
   let latest: WriterFenceGrant = initial
   let lastRenewAt = clock()
+  let renewCount = 0
+  let lastRenewLatenessMs = 0
   let failure: unknown = undefined
   let stopped = false
   /** 是否已排定退避重试（首次瞬时类失败后为 true，直到重试执行） */
@@ -179,6 +201,20 @@ export function startWriterFenceHeartbeat(
   }
 
   const attempt = (): boolean => {
+    // task-184：续期前先记滞后（> TTL/2 即告警）——卡顿解卡后的第一手证据，先于成败判定
+    const before = clock()
+    const lateMs = before - lastRenewAt
+    const thresholdMs = Math.floor(latest.ttlMs / 2)
+    if (lateMs > thresholdMs) {
+      lastRenewLatenessMs = lateMs
+      if (opts.onLate !== undefined) {
+        try {
+          opts.onLate({ lateMs, thresholdMs, lastRenewAt, now: before })
+        } catch (cbErr) {
+          console.error(`[fence-heartbeat] 续期滞后观测回调异常（不影响续期状态机）：${cbErr instanceof Error ? cbErr.message : String(cbErr)}`)
+        }
+      }
+    }
     let renewed: WriterFenceGrant
     try {
       renewed = verifier.renew()
@@ -191,6 +227,7 @@ export function startWriterFenceHeartbeat(
     pendingRetryErr = undefined
     latest = renewed
     lastRenewAt = clock()
+    renewCount += 1
     opts.onRenewed?.(renewed)
     if (recovered) {
       failure = undefined
@@ -227,5 +264,8 @@ export function startWriterFenceHeartbeat(
     stop,
     isStopped: () => stopped,
     isRetryPending: () => retryPending,
+    renewCount: () => renewCount,
+    lastRenewAt: () => lastRenewAt,
+    lastRenewLatenessMs: () => lastRenewLatenessMs,
   }
 }

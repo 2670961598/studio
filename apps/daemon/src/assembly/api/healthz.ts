@@ -70,6 +70,17 @@ export interface HealthzInput {
   readonly mentionSource?: 'matrix' | 'chatd'
   /** ARCH-02 I6：运行时写态（加法观测；缺省不出现于 body） */
   readonly writeMode?: { readonly mode: 'read-write' } | { readonly mode: 'read-only'; readonly reason: string; readonly since: number; readonly detail: string }
+  /** task-184 加法观测：写者围栏续期计数/最近续期（卡顿归因；缺省不出现于 body，不参与 ok 判定） */
+  readonly fence?: {
+    readonly ttlMs: number
+    readonly renewCount: number
+    readonly workerRenewCount: number
+    /** 兜底 worker 已开库进入待命（false=拉起中或兜底缺席） */
+    readonly backstopReady: boolean
+    readonly lastRenewedAt: number
+    readonly lateMs: number
+    readonly graceExhausted: boolean
+  }
 }
 
 /** 一面对照结果（body 明细） */
@@ -80,6 +91,19 @@ export interface HealthzTickDetail {
   readonly ageMs: number | null
   readonly advancing: boolean
   readonly maxAgeMs: number
+}
+
+/** task-184：围栏续期明细（ageMs = now − 最近成功续期；> TTL/2 即续期滞后告警口径） */
+export interface HealthzFenceDetail {
+  readonly ttlMs: number
+  readonly renewCount: number
+  readonly workerRenewCount: number
+  /** 兜底 worker 已开库进入待命（false=拉起中或兜底缺席，= task-178 行为） */
+  readonly backstopReady: boolean
+  readonly lastRenewedAt: number
+  readonly ageMs: number
+  readonly lateMs: number
+  readonly graceExhausted: boolean
 }
 
 export interface HealthzChainDetail {
@@ -120,6 +144,8 @@ export interface HealthzReport {
     readonly mentionSource?: 'matrix' | 'chatd'
     /** ARCH-02 I6：运行时写态（未注入时不出现） */
     readonly writeMode?: { readonly mode: 'read-write' } | { readonly mode: 'read-only'; readonly reason: string; readonly since: number; readonly detail: string }
+    /** task-184：围栏续期明细（未注入时不出现；不参与 ok 判定） */
+    readonly fence?: HealthzFenceDetail
     readonly reasons: readonly string[]
   }
 }
@@ -191,6 +217,20 @@ export function buildHealthz(input: HealthzInput): HealthzReport {
       ...(input.routing !== undefined ? { routing: input.routing } : {}),
       ...(input.mentionSource !== undefined ? { mentionSource: input.mentionSource } : {}),
       ...(input.writeMode !== undefined ? { writeMode: input.writeMode } : {}),
+      ...(input.fence !== undefined
+        ? {
+            fence: {
+              ttlMs: input.fence.ttlMs,
+              renewCount: input.fence.renewCount,
+              workerRenewCount: input.fence.workerRenewCount,
+              backstopReady: input.fence.backstopReady,
+              lastRenewedAt: input.fence.lastRenewedAt,
+              ageMs: Math.max(0, input.now - input.fence.lastRenewedAt),
+              lateMs: Math.max(0, input.fence.lateMs),
+              graceExhausted: input.fence.graceExhausted,
+            },
+          }
+        : {}),
       reasons,
     },
   }

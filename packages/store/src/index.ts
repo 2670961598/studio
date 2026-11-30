@@ -190,8 +190,18 @@ export {
   startWriterFenceHeartbeat,
   type WriterFenceHeartbeat,
   type WriterFenceHeartbeatOptions,
+  type WriterFenceLateInfo,
   type WriterFenceRetryEvent,
 } from './fencing/heartbeat.ts'
+// task-184：写者围栏续期 worker_threads 兜底（主线程被同步段卡死时独立线程代续期；宽限上限 2×TTL，
+// 判据单源 renewWriterFence 不改——docs/quality/writer-fencing.md §10）
+export {
+  defaultFenceBackstopGraceMs,
+  startWriterFenceRenewBackstop,
+  type WriterFenceRenewBackstop,
+  type WriterFenceRenewBackstopOptions,
+  type WriterFenceRenewBackstopStats,
+} from './fencing/renew-backstop.ts'
 export { DEFAULT_WRITER_LEASE_TTL_MS, WRITER_FENCE_KV_KEY } from './fencing/types.ts'
 export type {
   FenceToken,

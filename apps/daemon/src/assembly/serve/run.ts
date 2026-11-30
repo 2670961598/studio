@@ -46,6 +46,8 @@ import { anchorGrantForInjection, loadRootGrantFromAnchors } from '../records/an
 import { CHAIN_MAX_AGE_MS, createChainSnapshotReader } from './liveness/chain-snapshot.ts'
 import { createFullChainVerifier } from './liveness/chain-full-verifier.ts'
 import { createFenceRetryAudit } from './lifecycle/fence-retry-audit.ts'
+import { attachFenceRenewBackstop, type FenceBackstopWiring } from './lifecycle/fence-backstop.ts'
+import { startLoopLagSampler } from './lifecycle/loop-lag.ts'
 import { createBootTimer } from './lifecycle/boot-timing.ts'
 import { printBootBanner } from './lifecycle/boot-banner.ts'
 import {
@@ -201,14 +203,19 @@ export async function runServe(
   // 如实边界（task-175 登记，代码不改）：onError 置 stopped 是**协作式**——不打断 api.start → post-fence →
   // sources.startAll → boot 孤儿扫描这段启动推进，到主循环 `while (!stopped)` 才生效（走 error 停机）；
   // 期间台账写入由写口围栏逐笔拒（fencing/ledger-guard），不会带失权代次落盘。
+  // task-184：心跳与兜底 worker 共用同一终态路径（裁决类失败 = 同一个 onError）。
+  const onFenceError = (err: unknown): void => {
+    const e = err instanceof Error ? err : new Error(String(err))
+    if (fenceFailure === undefined) fenceFailure = e
+    lastError = e.message
+    stopReason = 'error'
+    stopped = true
+  }
+  let fenceBackstop: FenceBackstopWiring | undefined // task-184（§10）：装配在心跳之后（需 currentGrant）
   const fenceHeartbeat = startWriterFenceHeartbeat(ledger.writerFence, {
-    onError: (err) => {
-      const e = err instanceof Error ? err : new Error(String(err))
-      if (fenceFailure === undefined) fenceFailure = e
-      lastError = e.message
-      stopReason = 'error'
-      stopped = true
-    },
+    onError: onFenceError,
+    onRenewed: () => fenceBackstop?.backstop.notifyRenewed(Date.now()),
+    onLate: (info) => fenceBackstop?.onLate(info),
     onRetry: createFenceRetryAudit({
       ledger,
       company: config.company,
@@ -216,6 +223,14 @@ export async function runServe(
       errorLine: (line) => console.error(line),
       log: (line) => console.log(line),
     }),
+  })
+  // task-184（writer-fencing §10）：主循环被同步 I/O 卡死（2026-12-01 事故 ≈123–133s）时心跳定时器同线程冻结 → 解卡即
+  // fence-expired 自停。worker_threads 兜底代续期（判据单源 renewWriterFence；宽限 2×TTL 后停代续期，fail-closed 不降级）。
+  fenceBackstop = attachFenceRenewBackstop({
+    dbPath: path.resolve(config.db),
+    grant: ledger.writerFence.currentGrant(),
+    intervalMs: fenceHeartbeat.intervalMs,
+    onError: onFenceError,
   })
 
   let takeover: ReturnType<typeof takeOverRunningWorkRecords>
@@ -259,6 +274,7 @@ export async function runServe(
     resolveRootGrantAbsenceState({ config, ledger, log: (line) => console.log(line) })
     boot.mark('runtime')
   } catch (err) {
+    fenceBackstop?.backstop.stop()
     fenceHeartbeat.stop()
     ledger.close()
     detachSignals()
@@ -281,6 +297,7 @@ export async function runServe(
   // 停机总超时强退（task-178，docs/quality/writer-fencing.md §7.3）：stop 整体包裹预算——期限内返回=原路径
   // 逐字不变；超时=打日志+强退（exit 3），不走「已优雅关闭」/回执。编排器经 bindRuntime 拿到同一包裹。
   const stop = withShutdownDeadline(async () => {
+    fenceBackstop?.backstop.stop()
     fenceHeartbeat.stop()
     readChainSnapshot.dispose() // 中止在飞全量校验（先于台账关闭；晚到结果不写检查点）
     await stopRuntime()
@@ -324,27 +341,9 @@ export async function runServe(
   let lastTickAt: number | null = null
   // —— liveness 探针状态（studio-dev-697／785 增量）：tick 前进＋events 哈希链摘要 ——
   //    链摘要读取器已在停机收口之前创建并 kick（见上）。
-  // —— 事件循环延迟观测（studio-dev-785）：50ms 采样窗内最大漂移（60s 滑窗）；
-  //    作为 healthz 加法字段 loop.lagMs 暴露（不新增事件名/不改契约）。
-  let loopLagMaxMs = 0
-  let loopLagWindowStart = Date.now()
-  let lastLoopSampleAt = Date.now()
-  const loopTimer = setInterval(() => {
-    const at = Date.now()
-    const drift = at - lastLoopSampleAt - 50
-    lastLoopSampleAt = at
-    if (at - loopLagWindowStart > 60_000) {
-      // studio-dev-812 后续单（可选观测）：60s 窗 max lag>1000ms 打一行（healthz 已有 loop.lagMs；
-      // 一行/分钟，成本可忽略，闭环「未归因」尖峰）。不改契约/事件词。
-      if (loopLagMaxMs > 1000) {
-        console.log(`[loop-lag] lagMs=${String(loopLagMaxMs)} seq=${String(lastReport?.seq ?? 0)}`)
-      }
-      loopLagWindowStart = at
-      loopLagMaxMs = 0
-    }
-    if (drift > loopLagMaxMs) loopLagMaxMs = drift
-  }, 50)
-  loopTimer.unref?.()
+  // —— 事件循环延迟观测（studio-dev-785；task-184 修盲区：先记后翻 + 单次漂移>10s 即时 `[loop-lag] stall` 行，
+  //    卡顿后进程立即退出也不丢证据）；healthz 加法字段 loop.lagMs/windowMs 口径不变。
+  const loopLag = startLoopLagSampler({ seq: () => lastReport?.seq ?? 0, log: (line) => console.log(line) })
   // —— 报表产出挂单 commit 面（studio-dev-705，docs/17-§2/docs/43-§十一）——
   //    收账/补收把进度落进 <companyDir>/reports/，拍边界收敛为挂单 commit（只处理 reports/ 前缀；
   //    org-config 等其它脏路径不纳入；失败回滚索引、下拍再试；状态切换才打日志防刷屏）。
@@ -392,7 +391,9 @@ export async function runServe(
             },
             chain: readChainSnapshot(),
             chainMaxAgeMs: CHAIN_MAX_AGE_MS,
-            loop: { lagMs: loopLagMaxMs, windowMs: Math.max(1, Date.now() - loopLagWindowStart) },
+            loop: { lagMs: loopLag.maxMs(), windowMs: loopLag.windowMs() },
+            // task-184 加法观测：围栏续期计数/最近续期/滞后/宽限（body 新字段，不参与 ok 判定）
+            ...(fenceBackstop !== undefined ? { fence: fenceBackstop.healthz(fenceHeartbeat) } : {}),
             ...(engine.modelRoutingHealth?.() !== undefined ? { routing: engine.modelRoutingHealth() } : {}),
             mentionSource: config.mentionSource, // M4-1 task-136：加法观测（body 新字段，旧探针忽略）
             writeMode: writeMode.current(), // ARCH-02 I6：写态只读/可写观测
@@ -400,7 +401,7 @@ export async function runServe(
       })
     }
   } catch (err) {
-    clearInterval(loopTimer)
+    loopLag.dispose()
     await stop()
     detachSignals()
     throw new Error(
@@ -411,7 +412,7 @@ export async function runServe(
   try {
     await opts?.onBootPhase?.('post-fence')
   } catch (err) {
-    clearInterval(loopTimer)
+    loopLag.dispose()
     await stop()
     detachSignals()
     throw err
@@ -463,6 +464,7 @@ export async function runServe(
       // —— 跨进程写者围栏 TTL 续期（ARCH-01 / task-174）：后台心跳每 TTL/3 续期，拍前同步复核 ——
       if (fenceFailure !== undefined) throw fenceFailure
       if (!fenceHeartbeat.renewIfDue(Date.now()) && fenceFailure !== undefined) throw fenceFailure
+      fenceBackstop?.backstop.notifyProgress(Date.now()) // task-184：主线程还活着（宽限计时锚点）
       const report = await engine.tick()
       lastReport = report
       ticks += 1
@@ -540,8 +542,9 @@ export async function runServe(
     //    结算→检查点→exit；拒绝/重放/越级一律回执+事件不改运行态（体见 restart/orchestrator.ts）。
     const restartOutcome = await restart.step({ ticks, lastReport })
     if (restartOutcome.kind === 'exit') {
-      clearInterval(loopTimer)
+      loopLag.dispose()
       readChainSnapshot.dispose()
+      fenceBackstop?.backstop.stop()
       fenceHeartbeat.stop()
       return restartOutcome.exit.kind === 'restart'
         ? { ticks, stopReason: 'restart', restart: restartOutcome.exit.restart }
@@ -575,8 +578,8 @@ export async function runServe(
     }
   }
 
-  clearInterval(loopTimer)
-  console.log(`[serve] 停机（${stopReason}${lastError !== undefined ? `：${lastError}` : ''}）——先停唤起源（不进新意图）+ 在途 drain`)
+  loopLag.dispose()
+  console.log(`[serve] 停机（${stopReason}${lastError !== undefined ? `：${lastError}` : ''}）——先停唤起源（不进新意图）+ 在途 drain${stopReason === 'error' ? `｜loop-lag 窗 max=${String(loopLag.maxMs())}ms 最近卡顿=${loopLag.lastStallMs() === null ? '无' : `${String(loopLag.lastStallMs())}ms`}` : ''}`)
   await stop()
   if (config.restartEnabled) writeExitMarkOnStop(rootDirAbs, stopReason === 'stop-request' ? 'stop-request' : stopReason, Date.now())
   console.log('[serve] 已优雅关闭（台账落盘；在途 work_records 留 running——重启启动例行接管收口（R-B））')

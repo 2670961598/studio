@@ -615,3 +615,78 @@ pre-fence 钩子注入 `delayMs` 慢启动，`tickMs 25`；daemon TTL 固定 30s
 - **已登记限制**：worker 只去掉「复核×索引」交织——首拍其余同步段（event-loop-stall-bound §3.5）与外置盘 I/O 仍计入
   复核耗时；worker 只读连接有独立页缓存（内存 +≈2MB）；`--order worker` 无批内计量（批内分布以修复前场景为基线）；
   外部 `guardian.json` 未调前 guardian 启动会记一条 `guardian-startup-grace-short` warn（280s < 300s），属预期。
+
+## 10. 主线程卡死期的独立续期：worker_threads 兜底（task-184）
+
+依据：`docs/sentinel-logs/事故-稳定版fence自停-2026-12-01.md`（运行期主线程被同步 I/O 卡 ≈123–133s > TTL 120s
+→ 心跳定时器同线程冻结 → 解卡即 `STALL/writer-fence-expired` 自停）。§7.1 登记的「心跳与主循环共用一条事件循环
+（容忍 ≈ TTL−interval）」在本节收口：**续期不再只依赖主线程事件循环**。
+
+### 10.1 机制（`packages/store/src/fencing/renew-backstop.ts`）
+- `startWriterFenceRenewBackstop({dbPath, expected:{fenceToken,leaseId}, ttlMs, intervalMs, graceMs?, …})`：
+  起一个 worker 线程（`workerData.kind = 'studio-next/store/writer-fence-renew-backstop/v1'`，入口即本文件；
+  `unref()`，不阻止退出），worker 自开只读→可写连接（`existsSync` 守卫：库不存在→`infra`，**拒建空库**）。
+- **待命优先**：worker 每 `max(25, floor(intervalMs/2))` 看一眼主线程静默时长（主线程心跳续期/主循环拍顶都
+  `notifyRenewed`/`notifyProgress`）；静默 < `intervalMs` → 不碰库（零写锁争用）；≥ `intervalMs` →
+  代续期 `renewWriterFence(db, expected, ttlMs)`——**判据单源不改**（token/leaseId/not-released/not-expired）。
+- **宽限 = `2×TTL`**（`defaultFenceBackstopGraceMs`；生产 240s）是 worker 的**停续点**，不是围栏过期点：
+  `now − lastProgressAt > graceMs` → 回传 `grace-exhausted` 一次并**停止代续期**；围栏再按 TTL 自然过期 →
+  fail-closed 不降级。**可容忍卡顿 = 宽限 + TTL**（生产 240s+120s=**360s**；精确界：最后一次代续期落在
+  ≤ grace，过期点 ∈ [grace+TTL−巡检周期, grace+TTL]）。主线程恢复（`notifyRenewed`）会重置耗尽态。口径取舍见 §10.5。
+- **失败分类与心跳同口径**：瞬时类（无 `category`，如 BUSY——主线程若卡在写事务里持锁，worker 快速让路）→
+  `transient` 限频回传；裁决类（`category`，如 `writer-fence-released`/被接管）→ `failed {name,category,
+  subcause,detail,message}` → 主线程 `onError`（**同一终态路径**，daemon 走 error 停机）；worker 基础设施
+  失败（起不来/开库失败/异常退出）→ 仅 `onInfra`，**兜底缺席、心跳照旧**（退回 task-178 行为）。
+  **迟到裁决忽略**：主线程 `stop()` 之后到达的 `failed` 不再 `onError`——worker 可能卡在 busy 等待（主线程
+  写事务持锁）后才见到 `released`，而停机收口本就要释放围栏；再回调会把优雅停机翻成 `stopReason='error'`。
+- **锁文件镜像同步**（`refreshWriterLeaseMirror`，`writer-lease.ts`）：worker 每次代续期后以 `leaseId+pid`
+  认主，原子换写 `<db>.writer.lock` 的 `expiresAt/fenceToken/ttlMs`（tmp→fsync→复核原文→rename）。否则卡顿期
+  镜像陈旧 → 第二启动者按「TTL 过期」清掉**活写者**的锁、再进 `openLedger`/迁移（虽仍被 `claimWriterFence`
+  以 `daemon_kv` 拒，但活写者的锁文件丢失且不自愈）。现在：第二启动者在锁层即被 `STALL/writer-lease-held` 拒
+  （不建锁、不开库），活锁逐字保留；缺锁/他锁/IO 失败只回传 `lockMirrorRefreshed=false`（error 行留痕），
+  围栏权威仍是 `daemon_kv`（§2）。配套：主线程句柄 `refresh/release` 对**同一 `leaseId`**（pid/owner/at 一致）
+  的内容认主（旧口径「逐字等于本次写入」对无 `leaseId` 的旧式锁不变；他人锁/换手锁仍不删）。
+
+### 10.2 装配（`apps/daemon/src/assembly/serve/lifecycle/fence-backstop.ts` + `run.ts`）
+`attachFenceRenewBackstop({dbPath, grant: currentGrant(), intervalMs: heartbeat.intervalMs, onError})`：
+心跳 `onRenewed → notifyRenewed`、主循环拍顶 `notifyProgress`；心跳 `onLate` 接 `onLate`（§10.3）；
+三处停机（启动失败/停机/restart-exit）同步 `backstop.stop()`。不变：契约/yaml/事件词零改动。
+
+### 10.3 观测（加法字段/加法行）
+- **续期滞后**（`heartbeat.ts` `attempt()`）：`lateMs = now − lastRenewAt > TTL/2` → **续期之前**回调
+  `onLate({lateMs, thresholdMs, lastRenewAt, now})`（解卡首拍的第一手证据，先于续期成败）；回调异常只吞不改状态机。
+  行：`[fence-heartbeat] 续期滞后 Xms（>TTL/2=Yms；上次续期 ISO，本次 ISO）——截至本行主线程已派发的 worker 代续期回传 N 次（卡顿期回传尚在 port 排队、本行先派发，N 常为 0；实际次数见紧随的 worker 代续期行/healthz fence.workerRenewCount）[, 宽限已耗尽]`。
+- **兜底行**：`[fence-backstop] worker 代续期（主线程静默 Xms；宽限 Yms）：renewSeq=… expiresAt=ISO`；
+  `主线程静默超宽限…`（error 级）；`worker 代续期瞬时失败 …`；`兜底缺席（主线程心跳照旧，task-178 行为）：…`；
+  `锁文件镜像未随代续期刷新（renewSeq=…；锁缺失/他锁/IO 失败）——围栏权威仍是 daemon_kv…`（error 级，仅镜像失败时）。
+- **loop-lag 盲区**（`lifecycle/loop-lag.ts`，studio-dev-785 采样器抽取）：旧实现翻窗在前、记漂移在后——解卡首拍
+  翻掉旧窗并清零，进程随即退出，**123–133s 卡顿没留一行**。现：**先记后翻**；单次漂移 > 10s **立刻**打
+  `[loop-lag] stall lagMs=N seq=M（…围栏续期同期停摆，见 fence-backstop）` 并自成一窗；停机行附 `loop-lag 窗 max / 最近卡顿`。
+- **healthz** 加法字段 `fence {ttlMs, renewCount, workerRenewCount, backstopReady, lastRenewedAt, ageMs, lateMs, graceExhausted}`
+  （`backstopReady`=兜底 worker 已开库待命，false=拉起中或兜底缺席；不参与 ok 判定；旧探针忽略未知字段）。
+
+### 10.4 验证与变异
+- `packages/store/test/v2/fencing/writer-fence-renew-backstop.test.ts`（真实 SQLite＋真实 worker；主线程
+  `Atomics.wait` 真阻塞）：阻塞 > TTL（< 宽限）→ 代续期 ≥1、解卡后 `assertCurrent` 不抛；阻塞 > 宽限＋TTL →
+  `grace-exhausted` 且 `writer-fence-expired`（fail-closed）；待命零续期；已 release → `failed`→`onError(STALL/writer-fence-released)`；
+  库缺失 → `onInfra` 不建库；**`stop()` 后迟到 `failed` 忽略**（主线程侧连接持写锁让 worker 卡 busy，停机释放后才见到
+  released → `errors=[]`）；**镜像同步**（阻塞 >TTL 后锁文件 `expiresAt` 仍 > now、第二启动者 `writer-lease-held`
+  且活锁逐字保留；解卡后主线程 `renew()` 刷新镜像、`close()` 删锁）。确定性：阻塞前与等待就位期间持续
+  `renew()+notifyRenewed`（TTL 与宽限时钟自阻塞起点计时，就位时延不再吃 TTL；5 路并行下 8/8 绿）。
+- `apps/daemon/test/v2/serve/fence-backstop-wiring.test.ts`：装配面同一阻塞 → 心跳续期成功、无 onError、
+  滞后行/代续期行/healthz 快照；**对照**：同一阻塞不接兜底 → `writer-fence-expired`（事故复现，证明绿来自兜底）。
+- `writer-fence-heartbeat-late.test.ts`（时钟注入 130s 跃迁：先 onLate 后续期/onError）、`loop-lag-sampler.test.ts`
+  （130s 立刻 stall 行；先记后翻；dispose 守卫）。
+- 变异逐条转红后复原（sha256 核对）：worker 永不代续期（4 红）、去宽限（1 红）、loop-lag 回退先翻后记（1 红）、
+  去 onLate（3 红）；返工：去 `stop()` 后迟到守卫（用例 6 红）、去 worker 侧镜像刷新（用例 7 红）。
+
+### 10.5 TTL 口径
+**TTL 保持 120s**：抬 TTL 只是把自停线往后挪，不是根因修复（根因 = `engine.tick()` 内同步段，见
+`docs/quality/event-loop-stall-bound.md` 与事故记录「根因」节）。可容忍卡顿由**宽限 + TTL**（2×TTL+TTL=360s）
+承载：宽限只是 worker 的停续点，最后一次代续期落在 ≤240s，围栏再活一个 TTL；guardian 杀线
+（`intervalMs 10s + timeoutMs 30s`，5 败 ≈ 200s）在前——超过杀线的卡顿由 guardian 重启恢复，围栏在宽限后
+按 TTL 过期——两条路径都 fail-closed，不产生双写者。**为何不改成「收尾短 TTL 续期」把过期点压回 240s**：
+`renewWriterFence` 持久化 `ttlMs`，而主线程 `renew()` 的 TTL 取自 `latestGrant`（每次 `assertCurrent`/围栏写
+都从持久态重新采纳，`ledger-guard.ts`）——短 TTL 会漏进主线程恢复后的首次续期（40s 心跳 > 10s TTL → 解卡即
+自停，正是本事故类）；要安全实现必须改 `renewWriterFence` 判据（单源/安全面），超出本单范围。360s 只在
+guardian 缺席时才有意义，且过期更晚仍是 fail-closed（`daemon_kv` 未过期 + pid 活 → 启动者一律被拒）。
