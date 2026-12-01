@@ -210,10 +210,12 @@ describe('全量链校验派发策略（task-182；§9.8）', () => {
   })
 
   it('慢复核路径稳定性：主线程被首拍式同步段占满（每轮阻塞 190ms）——主线程分批版必拖过预算（timed-out）；worker 派发版同一预算内 verified', async () => {
-    // 45000 行＝45 批＋反向覆盖核对 12 步：主线程版每步至少等一轮 hog（190ms）→ ≥10.8s；预算 5s → 必超时（2× 余量）。
-    // worker 独立线程不受 hog 牵制（起线程＋校验 ≈1.5s，满载机器 ≤3s）→ 预算内 verified（≥1.7× 余量）。
+    // 45000 行＝45 批＋反向覆盖核对 12 步＝57 次让出：主线程版每次让出至少等一轮 hog（190ms）→ ≥10.8s（负载下只增不减）；
+    // 预算 8s → 必超时（≥1.35× 余量）。worker 独立线程不受 hog 牵制（起线程＋校验 ≈1.5s，满载机器 ≤3s）→ 预算内
+    // verified（≥2.7× 余量）。task-189：预算原 5s（worker 侧仅 1.7× 余量）在并行宽跑红过 1 次（worker 起线程＋校验被
+    // 满载拖过 5s ⇒ timed-out）；主线程下界 ≥10.8s 对 8s 仍成立，覆盖不变。
     const ROWS = 45_000
-    const BUDGET_MS = 5_000
+    const BUDGET_MS = 8_000
     const { ledger, dbPath } = openBigWriter('hog', ROWS)
     const hog = startMainThreadHog(190)
     try {
@@ -224,12 +226,11 @@ describe('全量链校验派发策略（task-182；§9.8）', () => {
       expect(before()).toMatchObject({ ok: false, verifying: false, timedOutAt: expect.any(Number) })
       expect(before.state().latchedError).toBeUndefined() // 超时不是链结论
       before.dispose()
-      // ② 修复后形态：同一预算、同一 hog，全量复核派发 worker
-      const settled: string[] = []
+      // ② 修复后形态：同一预算、同一 hog，全量复核派发 worker（结论只看快照：ok=true/mode=full/timedOutAt=null——
+      //    onReverifySettled 只在 boot-reverify 类原因回报，本例原因是 checkpoint-missing，不走该钩子）
       const after = createChainSnapshotReader(ledger, {
         verifyTimeoutMs: BUDGET_MS,
         verifyFull: createFullChainVerifier({ dbPath, minRows: 1_000, log: () => undefined, errorLine: () => undefined }),
-        onReverifySettled: (outcome) => settled.push(outcome),
         log: () => undefined,
         errorLine: () => undefined,
       })

@@ -7,7 +7,8 @@
  * 覆盖（定向红→绿；真实线程/真实时钟，无 skip）：
  *   ① 505–618MiB 真库：备份期间主线程 50ms 采样器最大漂移 ≤500ms（§2 硬界），期间写者每 10ms 模拟拍
  *      （写＋读）不阻塞；在飞期间只有 .tmp；**目标首见即完整**（首见样本=头内页数×页大小==字节数；在飞期间
- *      未撞见不判负——断言不依赖 tick 相位，结算后再核一次）；产物字节数落在区间；快照含 WAL 已提交内容；
+ *      未撞见不判负——断言不依赖 tick 相位，结算后再核头）；**目标与在飞 .tmp 同 inode**（rename 的确定性凭据：
+ *      tmp→copy＋unlink 变异换 inode，不靠撞见 copy 短窗口——task-192）；产物字节数落在区间；快照含 WAL 已提交内容；
  *   ② 超时（如实口径）：到点即清 `.tmp`＋`.tmp-journal`、定格 timeout；拒绝**在 worker 真正退出后**才回传——
  *      退出前写者 `wal_checkpoint(TRUNCATE)`（`busy_timeout=0`，不等锁）busy=1（僵尸读事务持续到 VACUUM 自然完成），
  *      退出后 busy=0、WAL 归零、无残留；不依赖 5s 阻塞等待；
@@ -141,13 +142,26 @@ describe('backupLedgerInWorker（worker 线程 VACUUM INTO 快照）', () => {
     // 目标首见样本：撞见即记（只读头）；未撞见=undefined（不依赖 10ms tick 恰在 rename 后触发）
     let firstSight: { size: number; expected: number; valid: boolean } | undefined
     let sawTmpDuringFlight = false
+    // 原子落位的确定性凭据（task-192）：在飞期间见到的 .tmp 的 inode——rename 落位后目标与它同 inode
+    //（tmp→copy＋unlink 的变异会换 inode；不靠 tick 撞见 copy 的短窗口）。.tmp 在整个 VACUUM 期间都在，必被采到
+    let tmpInoDuringFlight: bigint | undefined
     const ticker = setInterval(() => {
       fixture.ledger.kvSet('sn190.tick', String(ticks))
       fixture.ledger.kvGet('sn190.tick')
       ticks += 1
       // 原子落位的可观测口径：目标第一次被看到时就必须是完整文件（rename 原子；直写目标会先小后大）
       if (firstSight === undefined && existsSync(final)) firstSight = headConsistency(final)
-      if (listDir(fixture.dir).some((name) => name.endsWith('.tmp'))) sawTmpDuringFlight = true
+      const tmp = listDir(fixture.dir).find((name) => name.endsWith('.tmp'))
+      if (tmp !== undefined) {
+        sawTmpDuringFlight = true
+        if (tmpInoDuringFlight === undefined) {
+          try {
+            tmpInoDuringFlight = statSync(path.join(fixture.dir, tmp), { bigint: true }).ino
+          } catch {
+            // rename 恰在 list 与 stat 之间：后续 tick 再取
+          }
+        }
+      }
     }, 10)
 
     const startedAt = performance.now()
@@ -173,7 +187,8 @@ describe('backupLedgerInWorker（worker 线程 VACUUM INTO 快照）', () => {
     expect(ticks).toBeGreaterThan(50) // 写者在备份期间持续推进
 
     // 原子落位：在飞期间只有 .tmp；目标在飞期间被撞见 ⇒ 首见即完整（字节数==头内页数×页大小）；
-    // 结算后目录仅剩目标、产物头一致（无论是否撞见都核一次——断言不依赖 tick 相位）
+    // 结算后（无论是否撞见）：目录仅剩目标、产物头与字节数再核一次、目标与在飞 .tmp 同 inode（rename 的确定性凭据）——
+    // 断言不依赖 tick 相位
     expect(sawTmpDuringFlight).toBe(true)
     if (firstSight !== undefined) {
       expect(firstSight.valid).toBe(true)
@@ -183,6 +198,11 @@ describe('backupLedgerInWorker（worker 线程 VACUUM INTO 快照）', () => {
     expect(existsSync(final)).toBe(true)
     expect(tempResidue(fixture.dir)).toEqual([])
     expect(listDir(fixture.dir)).toEqual([path.basename(final)])
+    const settledHead = headConsistency(final)
+    expect(settledHead.valid).toBe(true)
+    expect(settledHead.size).toBe(settledHead.expected)
+    expect(tmpInoDuringFlight).toBeDefined()
+    expect(statSync(final, { bigint: true }).ino).toBe(tmpInoDuringFlight)
 
     // 产物：字节数落在实录区间，且与回传一致
     expect(result.bytes).toBeGreaterThanOrEqual(505 * MIB)

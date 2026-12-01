@@ -256,8 +256,12 @@ SOAK_FAIL 回滚。即生产那次后台复核本身 77.1s 跑完并 verified；
 证据（pid 85740 运行段）：`[fence-backstop] worker 代续期 … expiresAt=…T02:06:19.806Z` ⇒ worker 代续期时刻 10:04:19.806，
 距主线程上次续期 10:03:39.711 恰 40.095s（= intervalMs）；同段**无任何 `[loop-lag] stall` 行**（10s 以上卡顿必打），
 窗口行 `lagMs=2444/1588`；guardian 同窗零失败；窗内 70 个拍间隔 ≥249.3s ⇒ 均摊 3.56s/拍——真卡 40s 不可能成立。
-机理：主循环每拍拍顶 `notifyProgress`（主线程在转），但心跳续期迟滞 > intervalMs（瞬时失败重试退避期间不再续期）；
-worker 旧口径只以「距上次**续期** ≥ intervalMs」判静默 ⇒ 代续期一次（`workerRenewCount=1`，无害但误报）。
+机理（task-189 更正措辞：原文「心跳续期迟滞 > intervalMs（瞬时失败重试退避期间不再续期）」与证据不符——重试退避
+`DEFAULT_FENCE_RETRY_DELAY_MS=500` 应得 ≈40.5s，而实测 40095＝intervalMs＋95ms）：主循环每拍拍顶 `notifyProgress`
+（主线程在转），心跳 `setInterval` 与主循环同事件循环，拍内同步段（窗口 `lagMs=2444/1588`）让**心跳定时器在拍内
+同步段晚到 ≈95ms**；worker 自己的巡检定时器在其线程上准点触发，按旧口径「距上次**续期** ≥ intervalMs」即判静默
+⇒ 代续期一次（`workerRenewCount=1`，无害但误报）。口径与 `renew-backstop.ts` worker 巡检处注释一致（「心跳定时器
+晚到几十毫秒」）。
 修复（writer-fencing §10.1）：静默锚改为 `max(上次续期, 上次拍顶进度)`——主循环在转 ⇒ 定时器能触发 ⇒ 进度即活性；
 真卡顿两者同时停摆，宽限/判据/TTL 全不变。用例 3b（主线程每 50ms 拍顶、续期迟滞 > intervalMs ⇒ 零代续期）；变异
 （回退为只看续期）转红 5 次代续期后复原。
@@ -402,7 +406,8 @@ worker 旧口径只以「距上次**续期** ≥ intervalMs」判静默 ⇒ 代�
 - `packages/store/test/v2/ledger/backup-worker.test.ts`（`test/v2` 直属已达 25 件阈，按 §十五.三.1 切子域）：
   ①**505–618MiB 库**（真 `openLedger` ＋ 510×1MiB 填充；产物字节数断言落在区间）备份期间主线程每 10ms 模拟拍
   （写＋读），50ms 采样器**最大漂移 ≤500ms**；在飞期间只有 `.tmp`、**目标首见即完整**（首见样本只读头：字节数＝头内
-  页数×页大小；结算后再核一次——断言不依赖 10ms tick 恰在 rename 后触发的相位，并行负载下不脆弱）；快照含 WAL 已提交
+  页数×页大小；结算后再核一次——断言不依赖 10ms tick 恰在 rename 后触发的相位，并行负载下不脆弱）；**目标与在飞 `.tmp`
+  同 inode**（task-192：rename 的确定性凭据，copy＋unlink 变异换 inode——不靠撞见 copy 短窗口）；快照含 WAL 已提交
   未 checkpoint 行；②超时（1.5s，到点时 VACUUM 进行中）**如实口径**：到点即清 `.tmp`＋`.tmp-journal`、拒 `timeout`；
   拒绝**在 worker 真正退出后**才回传——退出前写者 `wal_checkpoint(TRUNCATE)`（`busy_timeout=0`，不等锁）busy=1
   （僵尸读事务持续到 VACUUM 自然完成），退出后 busy=0、WAL 归零、无残留（不依赖 5s 阻塞等待）；③中止信号同款 `aborted`；
@@ -417,6 +422,13 @@ worker 旧口径只以「距上次**续期** ≥ intervalMs」判静默 ⇒ 代�
 - **变异实录（2026-12-01，逐条转红后复原）**：M1 改回主线程同步 `VACUUM INTO` ⇒ store ①②③④红；
   M2 去超时（worker）⇒ ②红；M2b 去超时（队列）⇒ daemon 超时用例红；M3 备份失败仍删 ⇒ daemon 失败＋超时两用例红；
   M4 去原子 rename（直写目标）⇒ store ①②③红。五条全红。
+- **返工变异实录（task-190 返工五条；2026-12-02 task-192 补录，逐条真实改码 → 转红 → 复原）**：
+  R1 拒绝不等 worker 退出（`terminate()` 后再 reject 改成立即 reject）⇒ store ② 红（拒绝回传不再是「worker 已退出」
+  的凭据）；R2 去僵尸闸（`inFlight`／`start` 不看 `draining`）⇒ daemon 超时＋僵尸闸用例红；R3 不删 `.tmp-journal`
+  （`removeTempArtifacts` 只删 `.tmp` 本体）⇒ store ② 红（到点残留非空）；R4 非原子落位（`rename` → copy＋unlink）⇒
+  store ① 红（补录这次是首见样本撞见半写文件；task-192 另加确定性凭据「目标与在飞 `.tmp` 同 inode」，不再靠撞见
+  copy 短窗口）；R5 去同步抛出 catch 的清理（同步抛出后闸／超时定时器／采样器不收）⇒ daemon 同步抛出用例红
+  （闸被卡住、1s 后多定格一条 timeout）。五条全红。
 
 ### 9.6 实测与策略建议
 
@@ -449,3 +461,9 @@ worker 旧口径只以「距上次**续期** ≥ intervalMs」判静默 ⇒ 代�
   内置盘暖缓存 511MiB 库实测超时后 ≈1.4s 释放；外置盘冷/争用下可与设定超时同量级甚至更长。缓解＝僵尸闸（§9.2/§9.3：
   worker 退出前不开下一窗），**不做**：中断 VACUUM（SQLite 无此能力）、改子进程 kill（ SIGKILL 可即时释放锁但崩溃注入
   面更大，另议）。停机不等退出：残留临时产物由下次启动 sweep 清扫。
+- **`dispose()` 立即清僵尸闸的前提（task-192 登记，不改语义）**：`dispose` 把 `draining`／`drained` 立即置回「无僵尸」，
+  只是让 `idle()` 放行停机尾；若僵尸 worker 此刻仍在 VACUUM，闸已拦不住并发启动。成立前提＝dispose 是终态、本进程此后
+  不再 `start()`：runServe 主循环 → `await stop()` → `runtime.stop()` → `engine.dispose()` → `disposeEngine`（调本 dispose）→
+  `ledger.close()` → runServe 返回、`index.ts` 置 exitCode 自然退出；重启编排器同走 `stop()` 后退出。worker 已 `unref`，
+  僵尸不拖住进程。未逐层加断言钉死该链（engine.ts 停机路径未在本单逐行追），若日后出现「dispose 后同进程复用队列」的
+  调用形态，须改为「闸保持到 worker 退出」。

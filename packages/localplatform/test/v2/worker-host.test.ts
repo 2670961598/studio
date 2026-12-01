@@ -14,10 +14,12 @@
  *   4. dispose：在飞收口后调用一律拒（STALL/platform-disposed）；dispose 幂等；
  *   5. worker 起不来（平台根是普通文件 → ensureDir 抛）：在飞调用按 STALL/read-unconfirmable 拒绝（不冒充不存在）；
  *   6. **独立进程**收口：进程里只有本 worker（空闲期 unref）时 `dispose()` 仍能等到 worker 退出、进程 exit 0
- *      （daemon 停机尾场景：不 ref 会让进程以「未决顶层 await」exit 13 退场）。
+ *      （daemon 停机尾场景：不 ref 会让进程以「未决顶层 await」exit 13 退场）；且停机尾不被残留定时器拖住
+ *      （task-189：worker 先退出时 2s 兜底定时器须清——dispose→进程退出 ≤1s；用例 4 另以 ref 定时器计数不增为证）。
  *
  * 变异口径：把 worker-host 的 `call` 改回主线程内联调用（＋同样的同步等待）→ 用例 1 漂移 ≥1500ms 转红；
- * 错误重建改回裸 Error → 用例 2 转红；去掉 dispose 守卫 → 用例 4 转红；stopWorker 回退为「不 ref＋超时 unref」→ 用例 6 以「未决顶层 await」退场转红。
+ * 错误重建改回裸 Error → 用例 2 转红；去掉 dispose 守卫 → 用例 4 转红；stopWorker 回退为「不 ref＋超时 unref」→ 用例 6 以「未决顶层 await」退场转红；
+ * stopWorker 的 finally 去掉 clearTimeout → 用例 4 ref 定时器 +1 转红、用例 6 dispose→exit ≈2000ms 转红（task-189）。
  */
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
@@ -127,22 +129,28 @@ describe('localplatform worker-host（task-187：盘 I/O 移出主线程）', ()
     expect(await platform.activity.since(null)).toEqual(await inline.activity.since(null))
   })
 
-  it('4. dispose：收口后调用一律拒（STALL/platform-disposed）；幂等', async () => {
+  it('4. dispose：收口后调用一律拒（STALL/platform-disposed）；幂等；stop 的 2s 兜底定时器不残留', async () => {
     const platform = createLocalPlatformWorker(root)
     await platform.issues.list({}) // 真用过（worker 已拉起）
+    const refTimers = (): number => process.getActiveResourcesInfo().filter((kind) => kind === 'Timeout').length
+    const before = refTimers()
     await platform.dispose()
+    // task-189：worker 先退出时 stopWorker 须清掉 2s race 定时器（ref 的）——不清则每次 stop 留一个 ref 定时器
+    expect(refTimers()).toBe(before)
     await platform.dispose()
     await expect(platform.issues.list({})).rejects.toMatchObject({ category: 'STALL', subcause: 'platform-disposed' })
   })
 
-  it('6. 独立进程：进程里只有本 worker 时 dispose 收口完整、exit 0', async () => {
+  it('6. 独立进程：进程里只有本 worker 时 dispose 收口完整、exit 0；停机尾不被残留定时器拖住（dispose→exit ≤1s）', async () => {
     const entry = new URL('../../src/worker-host.ts', import.meta.url).href
     const script = [
       `import { createLocalPlatformWorker } from ${JSON.stringify(entry)}`,
       'const p = createLocalPlatformWorker(process.argv[2])',
       'await p.issues.list({})',
       'await p.dispose()',
-      'process.exit(0)',
+      'const disposedAt = Date.now()',
+      'process.on("exit", () => process.stdout.write(`EXIT_AT=${String(Date.now() - disposedAt)}\\n`))',
+      '// 不显式 process.exit：与 daemon 停机尾同形（runServe 返回→exitCode→事件循环排空自然退出）',
     ].join('\n')
     // 原生 type-stripping 直接执行 .ts（与 daemon 同链路）；脚本须经文件加载（-e 不剥类型）
     const tmp = join(root, 'dispose-exit.ts')
@@ -150,6 +158,10 @@ describe('localplatform worker-host（task-187：盘 I/O 移出主线程）', ()
     const r = spawnSync(process.execPath, [tmp, root], { encoding: 'utf8', timeout: 20_000 })
     expect(r.stderr).toBe('')
     expect(r.status).toBe(0)
+    // task-189：stop 的 2s 兜底定时器若在 worker 退出后不清，事件循环要等它到点才排空（停机尾迟 ≈2s）
+    const exitAt = /EXIT_AT=(\d+)/.exec(r.stdout)?.[1]
+    expect(exitAt).toBeDefined()
+    expect(Number(exitAt)).toBeLessThanOrEqual(1_000)
   })
 
   it('5. worker 起不来（平台根是普通文件）：在飞调用按 STALL/read-unconfirmable 拒绝，不冒充不存在', async () => {

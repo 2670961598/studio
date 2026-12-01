@@ -190,15 +190,25 @@ export function createLocalPlatformWorker(root: string, opts?: LocalPlatformWork
     if (w === undefined) return
     failAll('平台 worker 已停（停机收口/空闲自停）：调用结果不可确认')
     const exited = new Promise<number>((resolve) => w.once('exit', resolve))
+    let raceTimer: NodeJS.Timeout | undefined
     try {
       // 空闲期 worker 是 unref 的：停机收口时若进程里已无其它 ref 句柄（daemon 停机尾），不 ref 会让进程
       // 在 exit 事件派发前以「未决顶层 await」退场（exit 13）。收口期间 ref 住，直到 worker 退出或超时。
       w.ref()
       w.postMessage({ kind: WORKER_KIND, type: 'stop' } satisfies MainToWorker)
-      const code = await Promise.race([exited, new Promise<null>((resolve) => setTimeout(() => resolve(null), 2_000))])
+      const code = await Promise.race([
+        exited,
+        new Promise<null>((resolve) => {
+          raceTimer = setTimeout(() => resolve(null), 2_000)
+        }),
+      ])
       if (code === null) await w.terminate()
     } catch {
       await w.terminate().catch(() => undefined)
+    } finally {
+      // worker 先退出（或 postMessage 抛错）时清掉 2s 兜底定时器——它是 ref 的：不清则每次 stop 留一个
+      // ref 定时器，停机尾（事件循环排空）最多迟 2s（task-189）
+      if (raceTimer !== undefined) clearTimeout(raceTimer)
     }
   }
   const spawn = (): Worker => {

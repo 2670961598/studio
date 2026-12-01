@@ -10,10 +10,12 @@
  *   5. 环形 256 条：落 300 戳只留最近 256；currentActivityPoint=最新戳；
  *   6. latestStall（兜底接线用，无时间窗）：最近一次 ≥ 触发条件的相邻空档前戳=卡点；
  *   7. latestStall：解卡后尚未落下一戳 → 末戳距今 ≥ 条件即卡点（nextPoint=null）；
- *   8. latestStall：所有空档与末戳距今都 < 条件（正常拍边界 ~3s < interval）→ undefined。
+ *   8. latestStall：所有空档与末戳距今都 < 条件（正常拍边界 ~3s < interval）→ undefined；
+ *   9. locateStall（task-189）：卡在未落戳段且解卡首戳先于采样回调——卡前戳在窗外、窗内只剩解卡后戳 ⇒ undefined
+ *      （末戳距 to < 1s 不是卡点，变异回退此条件转红）；卡前戳在窗内 ⇒ 相邻空档照常定位。
  *
  * 变异口径：locateStall 取最小空档 → 用例 1 转红；窗内无戳返回编造位置 → 用例 3 转红；环形不覆盖 → 用例 5 转红；
- * latestStall 不要求 ≥ 条件 → 用例 8 转红。
+ * latestStall 不要求 ≥ 条件 → 用例 8 转红；locateStall 末戳路径去掉「距 to ≥ 1s」条件 → 用例 9 转红。
  */
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
@@ -97,5 +99,28 @@ describe('activity-point（task-187：主线程卡点定位）', () => {
     for (let i = 0; i < 20; i += 1) markActivity(`tick.${String(i)}`, T0 + i * 3_000)
     expect(latestStall(40_000, T0 + 60_000)).toBeUndefined()
     expect(latestStall(40_000, T0 + 80_000)).toBeUndefined() // 末戳距今 20s < 40s：不是卡顿
+  })
+
+  it('9. 卡在未落戳段、解卡首戳先于采样回调：卡前戳在窗外、窗内只剩解卡后戳 ⇒ undefined（不把解卡后戳当卡点）', () => {
+    // 时序：account.foo 落戳 → 采样一次（from=T0+40）→ 进入未落戳段卡 40s → 解卡后 tick 续体先落 phase.dispatch/
+    // account.bar → 采样回调才跑（to）。窗内只有解卡后的戳：末戳距 to 仅几毫秒——它不是卡点，卡前戳又在窗外 ⇒ 如实「未知」
+    markActivity('account.foo', T0)
+    markActivity('phase.dispatch', T0 + 40_040)
+    markActivity('account.bar', T0 + 40_045)
+    expect(locateStall(T0 + 40, T0 + 40_050)).toBeUndefined()
+    // 单戳变体（复现：原返回 phase.dispatch gapMs=5）
+    resetActivityPoints()
+    markActivity('account.foo', T0)
+    markActivity('phase.dispatch', T0 + 40_040)
+    expect(locateStall(T0 + 40, T0 + 40_045)).toBeUndefined()
+    // 对照：卡前戳在窗内（from 早于它）⇒ 相邻空档 40s 定位到它，不受上面条件影响
+    resetActivityPoints()
+    markActivity('account.foo', T0)
+    markActivity('phase.dispatch', T0 + 40_040)
+    expect(locateStall(T0 - 40, T0 + 40_050)).toEqual({ point: 'account.foo', at: T0, gapMs: 40_040, nextPoint: 'phase.dispatch' })
+    // 对照：真卡前戳的末戳路径——末戳距 to < STALL_GAP_MIN_MS 也不是卡点（解卡后刚落的戳）
+    resetActivityPoints()
+    markActivity('collect.mirror-gc', T0)
+    expect(locateStall(T0 - 40, T0 + 900)).toBeUndefined()
   })
 })

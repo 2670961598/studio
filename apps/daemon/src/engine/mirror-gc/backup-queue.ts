@@ -194,7 +194,6 @@ export function createMirrorGcBackupQueue(deps: MirrorGcBackupQueueDeps): Mirror
       draining = true
       let recordedByChain = false
       const launchedAt = performance.now()
-      draining = true
       try {
         drained = backup({ dbPath: job.dbPath, outPath: job.outPath, timeoutMs: job.timeoutMs, signal: controller.signal })
           .then(
@@ -246,6 +245,11 @@ export function createMirrorGcBackupQueue(deps: MirrorGcBackupQueueDeps): Mirror
     },
     dispose() {
       // 僵尸随进程退出回收（不等）；残留临时产物由下次启动 sweep 清扫（含 -journal）
+      // 前提（task-192 登记，不改语义）：dispose 是终态——本进程此后不再 start()。立即清僵尸闸（draining=false／
+      // drained=已决）只是让 idle() 放行停机尾；若僵尸 worker 此刻仍在 VACUUM，闸已拦不住并发启动。成立的依据是
+      // dispose ⇒ 进程退出链：runServe 主循环 → await stop() → runtime.stop() → engine.dispose() →
+      // disposeEngine（lifecycle.ts 调本 dispose）→ ledger.close() → runServe 返回、index.ts 置 exitCode 自然退出；
+      // 重启编排器同走 stop() 后退出。执行面 worker 已 unref（backup-worker.ts），僵尸不拖住进程。
       draining = false
       drained = Promise.resolve()
       if (current !== undefined && current.outcome === undefined) {
