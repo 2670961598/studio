@@ -251,6 +251,8 @@ export async function collectPhase(rt: EngineRuntime, ctx: TickCtx): Promise<Col
     // —— 相位 1 尾·镜像 GC 维护步（studio-dev-511；docs/17-§2 相位内步骤/§3 可重建投影）——
     // 平台全量活动集已在本拍取到：删「company 下 issue ∉ 活动集」的残行（LOCAL-* 与未来同型）。
     // 先 VACUUM INTO 备份再删（备份失败不删）；平台拉取失败/活动集空=跳过；首拍强制。
+    // task-190：备份在 worker 线程（rt.mirrorGcBackups 单飞），本步同步返回、tick 不等待——
+    // 触发拍 backup-started → 下一 GC 窗口拍合并删除（step.ts 状态机）。
     // 观测=daemon 日志 + tick report collect.mirrorGc + daemon_kv mirror.gc.last；不新增事件名。
     let mirrorGc: MirrorGcTickReport | undefined
     try {
@@ -265,6 +267,7 @@ export async function collectPhase(rt: EngineRuntime, ctx: TickCtx): Promise<Col
         seq,
         now: now(),
         force: rt.mirrorGcFirstRun,
+        backupQueue: rt.mirrorGcBackups,
       })
       if (mirrorGc !== undefined) {
         // 已做出一次判断（含跳过：平台不可用/空活动集）→ 后续按节流窗检查，避免逐拍刷日志

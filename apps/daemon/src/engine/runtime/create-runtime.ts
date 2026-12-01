@@ -36,6 +36,7 @@ import type { EngineDeps } from './contract.ts'
 import { harvestHostOf, stallHostOf } from './hosts.ts'
 import type { EngineRuntime, EngineSeams } from './types.ts'
 import { createCompanyWriteQueue } from '../company-write/runtime.ts'
+import { createMirrorGcBackupQueue } from '../mirror-gc/backup-queue.ts'
 import { SUPPLY_QUOTA_KV_KEY } from '../routing/quota-gate.ts'
 import { deserializeRoutingState } from '../routing/router.ts'
 
@@ -146,6 +147,9 @@ export function createRuntime(deps: EngineDeps, seams: EngineSeams): EngineRunti
   let seq = 0
   /** 镜像 GC 首拍强制位（studio-dev-511：部署后首拍即清残行；完成一次判断后置 false） */
   let mirrorGcFirstRun = true
+  // 镜像 GC 备份单飞队列（task-190；docs/quality/event-loop-stall-bound.md §9.3）：VACUUM INTO 在 worker，
+  // tick 只触发/合并；日志走 stdout（[mirror-gc] 行与 step 同通道）。disposeEngine 末尾 dispose。
+  const mirrorGcBackups = createMirrorGcBackupQueue({ log: (line) => console.log(line) })
 
   // worker 级 wkey（17-§7）：env 通道（TaskBrief.credentials v1.4）——凭据随 launch 进
   // 子进程 env，daemon 不留 token 副本、无在途索引面（吊销按 ticket 走 gateway，不依赖
@@ -268,6 +272,7 @@ export function createRuntime(deps: EngineDeps, seams: EngineSeams): EngineRunti
     directiveDeps,
     directives,
     mirrorGcFirstRun,
+    mirrorGcBackups,
     // OBS 最后可信点下界（studio-dev-539／重出 studio-dev-617）：构造期取注入时钟，不读墙钟。
     lastCollectOkAt: clock(),
     lastProjectedTodoQueue,

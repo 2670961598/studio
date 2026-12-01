@@ -19,9 +19,13 @@
  *   3. store.pruneTicketMirrors 内部对空活动集再次 fail-closed；删除按 company 维单事务。
  *
  * 观测留痕（不新增事件名——事件枚举冻结 17-§3）：
- *   - daemon 日志一行：`[mirror-gc] company=… deleted=… kept=… samples=… backup=…`；
+ *   - daemon 日志一行：`[mirror-gc] company=… deleted=… kept=… samples=… backup=… backupMs=…`；
  *   - tick report `phases.collect.mirrorGc`（结构化：ran/reason/deleted/samples/backup）；
  *   - daemon_kv `mirror.gc.last`（跨拍持久摘要，供面板/运维只读）。
+ *
+ * task-190（docs/quality/event-loop-stall-bound.md §9）：GC 前备份改为 **worker 线程只读快照**，本步同步返回、
+ * tick 不等待——触发拍 `backup-started`、在飞 `backup-in-flight`（单飞去重）、结算后下一窗口拍合并删除
+ * （按本拍活动集重新评估；备份失败/超时 ⇒ `backup-failed` 不删）。删除与保留清理仍在主线程（毫秒级）。
  *
  * 边界：
  *   - 不删 events（append-only 历史账；LOCAL-* 历史事件保留）；
@@ -32,6 +36,7 @@ import { mkdirSync } from 'node:fs'
 import path from 'node:path'
 import type { Ledger } from '@studio-next/store'
 import { pruneLedgerBackups, MIRROR_GC_BACKUP_PREFIX } from '@studio-next/store'
+import type { MirrorGcBackupQueue } from './backup-queue.ts'
 
 /** GC 检查节流（拍）：60 拍≈1 分钟（tickMs=1000）；首拍 force 不受此限 */
 export const MIRROR_GC_EVERY_TICKS = 60
@@ -50,6 +55,9 @@ export function mirrorGcBackupDir(rootDir: string): string {
   return path.join(rootDir, 'backups', 'mirror-gc')
 }
 
+/** 备份总超时缺省（5 分钟；docs/quality/event-loop-stall-bound.md §9.2） */
+export const MIRROR_GC_BACKUP_TIMEOUT_MS = 300_000
+
 /** GC 维护步依赖 */
 export interface MirrorGcDeps {
   readonly ledger: Ledger
@@ -67,19 +75,32 @@ export interface MirrorGcDeps {
   readonly now: number
   /** 首拍强制（部署后立即清一次；成功评估后由引擎置 false） */
   readonly force?: boolean
+  /** 备份单飞队列（task-190；挂 rt.mirrorGcBackups） */
+  readonly backupQueue: MirrorGcBackupQueue
   readonly everyTicks?: number
   readonly backupKeep?: number
   readonly sampleLimit?: number
+  /** 备份总超时 ms（缺省 MIRROR_GC_BACKUP_TIMEOUT_MS；测试注入） */
+  readonly backupTimeoutMs?: number
   /** 日志出口（缺省 console.log；测试注入捕获） */
   readonly log?: (line: string) => void
 }
 
-/** 跳过原因（非异常面：ran=false 时如实说明为什么没删） */
-export type MirrorGcSkipReason = 'platform-unavailable' | 'empty-active-set'
+/**
+ * 跳过原因（非异常面：ran=false 时如实说明为什么没删）。
+ * task-190 加法值：`backup-started`（本窗已触发 worker 备份，下窗合并）、`backup-in-flight`
+ * （上一窗的备份未结算，不重复启动）、`backup-failed`（备份失败/超时 ⇒ 不删，下窗重新备份）。
+ */
+export type MirrorGcSkipReason =
+  | 'platform-unavailable'
+  | 'empty-active-set'
+  | 'backup-started'
+  | 'backup-in-flight'
+  | 'backup-failed'
 
 /** GC 维护步汇报（tick report `phases.collect.mirrorGc`） */
 export interface MirrorGcTickReport {
-  /** 是否真正评估了活动集（true=no-stale/deleted；false=平台不可用/空活动集） */
+  /** 是否真正评估了活动集（true=no-stale/deleted；false=平台不可用/空活动集/备份未就绪） */
   readonly ran: boolean
   readonly reason: 'no-stale' | 'deleted' | MirrorGcSkipReason
   readonly deleted: number
@@ -88,6 +109,12 @@ export interface MirrorGcTickReport {
   readonly kept: number
   readonly backupPath?: string
   readonly backupBytes?: number
+  /** 触发拍的残行数（reason=backup-started） */
+  readonly staleBefore?: number
+  /** 合并拍所合并备份的 worker 总耗时 ms（reason=deleted/no-stale 且合并了备份） */
+  readonly backupMs?: number
+  /** 备份失败分类文本（reason=backup-failed） */
+  readonly error?: string
 }
 
 /** 备份文件名：ISO 时间（替换 :/. 为 -）+ 拍序，保证唯一且字典序=时间序 */
@@ -96,11 +123,26 @@ function backupFileName(now: number, seq: number): string {
   return `${MIRROR_GC_BACKUP_PREFIX}${stamp}-${String(seq).padStart(8, '0')}.sqlite`
 }
 
+/** 未删汇报（ran=false；totalBefore/kept 如实带本拍行数） */
+function skipped(
+  reason: MirrorGcSkipReason,
+  totalBefore: number,
+  extra: { staleBefore?: number; backupPath?: string; error?: string } = {},
+): MirrorGcTickReport {
+  return { ran: false, reason, deleted: 0, samples: [], totalBefore, kept: totalBefore, ...extra }
+}
+
 /**
- * 执行一拍 mirror GC 维护步。
+ * 执行一拍 mirror GC 维护步（同步返回；备份在 worker，本拍不等待——task-190 §9.3）。
+ *
+ * 窗口拍状态机：
+ *   - 在飞 → `backup-in-flight`（单飞去重，不重复启动）；
+ *   - 有结算结果 → 合并：按**本拍**活动集重新评估残行，备份 ok 才删；失败 ⇒ `backup-failed` 不删；
+ *     本窗无残行 ⇒ 丢弃结果（快照里没有本窗才出现的残行，不能当回滚点）；
+ *   - 无结果、有残行 → 触发 worker 备份 → `backup-started`。
  *
  * @returns undefined=本拍未到检查窗（节流）；否则返回结构化汇报（含跳过原因）
- * @throws 备份失败/删除失败原样上抛——调用方（engine）记 tick errors 并继续本拍其它相位
+ * @throws 删除失败原样上抛——调用方（engine）记 tick errors 并继续本拍其它相位
  */
 export function runMirrorGcTick(deps: MirrorGcDeps): MirrorGcTickReport | undefined {
   const every = deps.everyTicks ?? MIRROR_GC_EVERY_TICKS
@@ -127,24 +169,88 @@ export function runMirrorGcTick(deps: MirrorGcDeps): MirrorGcTickReport | undefi
 
   const active = new Set(deps.activeIssues)
   const stale = mirrorRows.map((row) => row.issue).filter((issue) => !active.has(issue)).sort()
+  const backupDir = mirrorGcBackupDir(deps.rootDir)
+
+  // —— 取走上一窗备份的结算结果（有则先如实落日志口径；无残行时丢弃不合并） ——
+  const outcome = deps.backupQueue.takeOutcome()
+  if (outcome !== undefined && stale.length === 0) {
+    log(`[mirror-gc] 备份已结算但本窗无残行，不合并 path=${outcome.path} ok=${String(outcome.ok)}`)
+  }
+
   if (stale.length === 0) {
     log(`[mirror-gc] company=${deps.company} deleted=0 kept=${String(totalBefore)} reason=no-stale`)
     writeLastObservation(deps, { deleted: 0, samples: [], totalBefore, kept: totalBefore }, log)
     return { ran: true, reason: 'no-stale', deleted: 0, samples: [], totalBefore, kept: totalBefore }
   }
 
-  // —— GC 前一致性备份：失败即抛，绝不继续删除 ——
-  const backupDir = mirrorGcBackupDir(deps.rootDir)
-  mkdirSync(backupDir, { recursive: true })
-  const backup = deps.ledger.backupTo(path.join(backupDir, backupFileName(deps.now, deps.seq)))
+  // —— 合并拍：备份 ok → 删（store 单事务；空活动集二次 fail-closed） ——
+  if (outcome !== undefined) {
+    if (!outcome.ok) {
+      // 备份失败/超时：绝不删；下个窗口重新备份
+      log(`[mirror-gc] skip reason=backup-failed company=${deps.company} stale=${String(stale.length)} error=${outcome.error}（本窗不删，下窗重新备份）`)
+      return skipped('backup-failed', totalBefore, { staleBefore: stale.length, backupPath: outcome.path, error: outcome.error })
+    }
+    return finishGc(deps, log, sampleLimit, keep, backupDir, totalBefore, {
+      path: outcome.path,
+      bytes: outcome.bytes,
+      backupMs: outcome.totalMs,
+    })
+  }
 
-  // —— 删除残行（store 单事务；空活动集二次 fail-closed） ——
+  // —— 在飞：单飞去重，不重复启动 ——
+  if (deps.backupQueue.inFlight()) {
+    log(`[mirror-gc] skip reason=backup-in-flight company=${deps.company} stale=${String(stale.length)}（上一窗备份未结算，或超时/中止后 worker 尚未退出）`)
+    return skipped('backup-in-flight', totalBefore, { staleBefore: stale.length })
+  }
+
+  // —— 触发拍：启动 worker 备份（本拍不等待） ——
+  const backupPath = path.join(backupDir, backupFileName(deps.now, deps.seq))
+  mkdirSync(backupDir, { recursive: true })
+  deps.backupQueue.start({
+    company: deps.company,
+    dbPath: ledgerDbPath(deps),
+    outPath: backupPath,
+    timeoutMs: deps.backupTimeoutMs ?? MIRROR_GC_BACKUP_TIMEOUT_MS,
+    backupDir,
+  })
+  log(
+    `[mirror-gc] company=${deps.company} stale=${String(stale.length)} 备份开始（worker）path=${backupPath} ` +
+      `timeoutMs=${String(deps.backupTimeoutMs ?? MIRROR_GC_BACKUP_TIMEOUT_MS)}`,
+  )
+  return skipped('backup-started', totalBefore, { staleBefore: stale.length, backupPath })
+}
+
+/** 台账库文件路径（`db.location()`）；非文件库（`:memory:`）fail-closed 抛错——不删、不建临时副本（仓规一律真文件） */
+function ledgerDbPath(deps: MirrorGcDeps): string {
+  const located = deps.ledger.db.location()
+  if (typeof located !== 'string' || located === '') {
+    const err = new Error('STALL/mirror-gc:ledger-not-a-file：台账非文件库，无法在 worker 备份（不删）') as Error & {
+      category: string
+      subcause: string
+    }
+    err.category = 'STALL'
+    err.subcause = 'mirror-gc:ledger-not-a-file'
+    throw err
+  }
+  return located
+}
+
+/** 合并拍收尾：按本拍活动集删残行 → 保留清理 → 日志/daemon_kv（原同步路径的删除后半段，逐字同判据） */
+function finishGc(
+  deps: MirrorGcDeps,
+  log: (line: string) => void,
+  sampleLimit: number,
+  keep: number,
+  backupDir: string,
+  totalBefore: number,
+  backup: { path: string; bytes: number; backupMs: number },
+): MirrorGcTickReport {
   const pruned = deps.ledger.pruneTicketMirrors(deps.company, deps.activeIssues, { sampleLimit })
   if (pruned.deleted === 0) {
     // 备份后竞态（单写者下不应发生）：如实报 no-stale，保留备份供审计
     log(`[mirror-gc] company=${deps.company} deleted=0 kept=${String(pruned.kept)} reason=no-stale backup=${backup.path}`)
-    writeLastObservation(deps, { deleted: 0, samples: [], totalBefore, kept: pruned.kept }, log)
-    return { ran: true, reason: 'no-stale', deleted: 0, samples: [], totalBefore, kept: pruned.kept, backupPath: backup.path, backupBytes: backup.bytes }
+    writeLastObservation(deps, { deleted: 0, samples: [], totalBefore, kept: pruned.kept, backupMs: backup.backupMs }, log)
+    return { ran: true, reason: 'no-stale', deleted: 0, samples: [], totalBefore, kept: pruned.kept, backupPath: backup.path, backupBytes: backup.bytes, backupMs: backup.backupMs }
   }
 
   // —— 备份保留清理（失败不反悔本次 GC：备份已落盘，日志如实报） ——
@@ -156,9 +262,9 @@ export function runMirrorGcTick(deps: MirrorGcDeps): MirrorGcTickReport | undefi
 
   log(
     `[mirror-gc] company=${deps.company} deleted=${String(pruned.deleted)} kept=${String(pruned.kept)} ` +
-      `samples=${pruned.samples.length === 0 ? '-' : pruned.samples.join(',')} backup=${backup.path} bytes=${String(backup.bytes)}`,
+      `samples=${pruned.samples.length === 0 ? '-' : pruned.samples.join(',')} backup=${backup.path} bytes=${String(backup.bytes)} backupMs=${String(backup.backupMs)}`,
   )
-  writeLastObservation(deps, pruned, log)
+  writeLastObservation(deps, { ...pruned, backupMs: backup.backupMs }, log)
 
   return {
     ran: true,
@@ -169,13 +275,14 @@ export function runMirrorGcTick(deps: MirrorGcDeps): MirrorGcTickReport | undefi
     kept: pruned.kept,
     backupPath: backup.path,
     backupBytes: backup.bytes,
+    backupMs: backup.backupMs,
   }
 }
 
-/** 持久观测摘要（daemon_kv；写失败不反悔 GC，只记日志） */
+/** 持久观测摘要（daemon_kv；写失败不反悔 GC，只记日志；`backupMs` 为 task-190 加法字段） */
 function writeLastObservation(
   deps: MirrorGcDeps,
-  summary: { deleted: number; samples: readonly string[]; totalBefore: number; kept: number },
+  summary: { deleted: number; samples: readonly string[]; totalBefore: number; kept: number; backupMs?: number },
   log: (line: string) => void,
 ): void {
   try {
@@ -189,6 +296,7 @@ function writeLastObservation(
         samples: summary.samples,
         totalBefore: summary.totalBefore,
         kept: summary.kept,
+        ...(summary.backupMs === undefined ? {} : { backupMs: summary.backupMs }),
       }),
     )
   } catch (err) {

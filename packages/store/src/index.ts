@@ -218,6 +218,16 @@ export type {
 // 本前缀备份保留份数。daemon 相位 1 尾维护步消费；不新增事件名/不改 schema。
 export { backupLedgerTo, MIRROR_GC_BACKUP_PREFIX, pruneLedgerBackups, pruneTicketMirrors } from './mirror-gc.ts'
 export type { LedgerBackupResult, PruneTicketMirrorsOptions, PruneTicketMirrorsResult } from './mirror-gc.ts'
+// task-190：VACUUM INTO 快照的 worker_threads 执行面（docs/quality/event-loop-stall-bound.md §9.2）——
+// 只读连接快照→临时文件→integrity_check→fsync→原子 rename；总超时/失败只清临时文件、目标不出现。
+export {
+  backupLedgerInWorker,
+  backupTimeoutError,
+  DEFAULT_BACKUP_TIMEOUT_MS,
+  LedgerBackupWorkerError,
+  sweepBackupTempFiles,
+} from './ledger/backup-worker.ts'
+export type { BackupLedgerInWorkerOptions, LedgerBackupWorkerResult } from './ledger/backup-worker.ts'
 
 // D12 只读打开/围栏（PB-5 入口；docs/80 §8.2）：readOnly:true + query_only=ON，
 // 不迁移/不 DDL/不写 WAL；缺库→unavailable/STALL/db-missing，版本偏移→

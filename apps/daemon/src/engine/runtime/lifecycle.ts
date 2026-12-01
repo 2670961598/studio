@@ -58,6 +58,8 @@ export async function disposeEngine(rt: EngineRuntime): Promise<void> {
       //（重启由 serve 启动例行接管收口——R-B，serve.ts takeOverRunningWorkRecords）
     }
   }
+  // 镜像 GC 在飞备份中止（task-190 §9.3）：worker terminate＋清临时文件，不留半写快照
+  rt.mirrorGcBackups.dispose()
   rt.crash.shutdownDrain() // 崩溃注入⑤（F3-11）：SIGINT 停机 drain 中途（kill 已跑、在途注销前）——受控测试缝，默认零行为
   rt.inflight.clear()
 }

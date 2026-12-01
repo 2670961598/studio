@@ -240,7 +240,7 @@ SOAK_FAIL 回滚。即生产那次后台复核本身 77.1s 跑完并 verified；
 |---|---|---|---|---|---|
 | 平台读 `issues.list`＋`activity.since` | `engine/tick/collect.ts` → `localplatform` | **每拍** | readdir 2509 单＋逐单 readFileSync（全量对账）；活动页整读 | 暖缓存 `listIssues({})` p50 **117.8ms**／max 128.9ms（载荷 789KB）；`activitySince` p50 7–8ms ⇒ **≥130ms/拍**（已超 §2 目标）；冷/争用盘按「文件数 × 单读延迟」放大（单读 50ms ⇒ ≈125s） | **已移出主线程**（§8.3） |
 | 镜像增量/采集尾记录 | `collect.ts` `syncMirrorsIncremental`／`recordTickIntake` | 每拍 | SQLite 写（变化行） | 毫秒级 | 保留；落位置戳 |
-| 镜像 GC | `engine/mirror-gc/step.ts` | 每 60 拍 | 活动集差集删除；有残行时先 `VACUUM INTO` 备份 | 稳态 `no-stale` 零写；**有残行时同步 `VACUUM INTO` 505–618MB**（11-19／11-27 各一次实录；12-01 无） | 保留；落位置戳；§8.6 登记 |
+| 镜像 GC | `engine/mirror-gc/step.ts` | 每 60 拍 | 活动集差集删除；有残行时先 `VACUUM INTO` 备份 | 稳态 `no-stale` 零写；**有残行时同步 `VACUUM INTO` 505–618MB**（11-19／11-27 各一次实录；12-01 无） | **备份已移出主线程**（§9，task-190）；删除仍在主线程（毫秒级）；落位置戳 |
 | 事件索引/哨兵/批示层 | `collect.ts` 尾 | 每拍 | 索引增量（冷启动已分批，§3.2） | 毫秒级 | 保留；落位置戳 |
 | 派发/收割/合并/回收 | `engine/tick/phases.ts` | 每拍 | 决策＋SQLite 写；收割闸门 | 毫秒级 | 保留；落位置戳 |
 | 落位对账 `runHarvestReconStep` | `engine/jobs/harvest-recon.ts` | 每 30 拍 | 公司目录 13 处同步 fs 读 | 毫秒–十毫秒级（内含分批让出） | 保留；落位置戳 `phase.harvest-recon` |
@@ -315,8 +315,137 @@ worker 旧口径只以「距上次**续期** ≥ intervalMs」判静默 ⇒ 代�
 ### 8.7 已登记限制
 
 - 06:00 事故根因**未证实**：localfile 全量扫描是量级最大的确定性同步段与放大器，但没有该次的逐段 profile；位置戳上线后
-  下一次卡顿将直接给出段名。SQLite 写段（`syncMirrorsIncremental`／`account.*`／`listTicketMirrors`）与 `VACUUM INTO`
-  备份仍在主线程。
+  下一次卡顿将直接给出段名。SQLite 写段（`syncMirrorsIncremental`／`account.*`／`listTicketMirrors`）仍在主线程；
+  `VACUUM INTO` 备份已移出主线程（§9，task-190）。
 - worker 宿主把平台调用变为跨线程消息：`issues.list`（789KB 载荷）单次多 ≈17ms 端到端（§8.6 实测），但不在主线程；
   若日后要收回，可改传精简字段/分页，不改契约签名。
 - `seatbelt-company-roots.test.ts` 在仓库父目录建临时目录，文件沙箱下 EPERM（环境限制，与本单无关）。
+
+## 9. 镜像 GC 同步 `VACUUM INTO` 备份移出主线程（task-190 / P1）
+
+依据：task-190「镜像 GC 有残行时同步 VACUUM INTO／备份移出主线程」；风险登记 `docs/sentinel-logs/重部署-task187-2026-12-01.md`
+（SQLite 写段/GC VACUUM/备份仍主线程且同外置盘）。判据沿用 §2（硬界 ≤500ms）；契约/yaml/事件词零改动。
+
+### 9.1 现场与测量（改前）
+
+- **调用链**：`engine/tick/collect.ts`（`markActivity('collect.mirror-gc')`）→ `mirror-gc/step.ts runMirrorGcTick` →
+  `ledger.backupTo` → `store/mirror-gc.ts backupLedgerTo` → **写者连接上同步** `db.exec("VACUUM INTO …")` ＋ 主线程
+  `PRAGMA integrity_check`（`assertBackupIntegrity`）→ 同拍删残行。
+- **触发条件**：GC 窗口（首拍 force；其后每 60 拍）且 `issues.list` 成功、活动集非空、`ticket_mirror` 存在
+  「company 下 issue ∉ 活动集」残行 ⇒ 先备份再删。稳态 `no-stale` 零写；残行出现一次即全库 `VACUUM INTO`
+  （实录 505–618MB：11-19／11-27 各一次）。备份目录 `<rootDir>/backups/mirror-gc/`，保留 5 份。
+- **同步耗时**（隔离副本 561MiB，内置盘暖缓存，`/tmp`；探针见 §9.6）：`VACUUM INTO` **5.8s 冷／7.3s 暖** ＋
+  `integrity_check` **1.6s** ⇒ 主线程整段阻塞 **≈9s**（外置盘同盘争用按实录放大到分钟级；期间心跳定时器同线程冻结）。
+- **平台备份不在主线程**：`scripts/ops/platform-backup.sh` 经 launchd（04:30）→ `backup-wrapper.mjs` → bash 子进程，
+  `sqlite3 .backup`／`gzip` 均在独立进程；对 daemon 只有同盘 I/O 争用，无主线程阻塞（本单不改它）。
+
+### 9.2 方案：worker_threads 只读快照 ＋ 临时文件 → fsync → 原子 rename（`packages/store/src/ledger/backup-worker.ts`）
+
+- **同判据、不同线程**：worker 内自开**只读连接**（`readOnly:true`，不写、不建库、不取租约）跑同一条 `VACUUM INTO`；
+  快照含 WAL 已提交内容（与写者连接上执行同义，§9.6 实测）。写者连接零占用 ⇒ 主线程不阻塞。
+  注意源连接**不设 `query_only`**——实测它会把 `VACUUM INTO` 一并拒掉（`attempt to write a readonly database`）；
+  临时文件的校验连接照常 `openSqliteReadonly`。入口用 `new Worker(new URL('./backup-worker.ts', import.meta.url))`（URL 对象）。
+- **不半写**：worker 写 `<目标>.<rand>.tmp` → `integrity_check`=ok → 字节数>0 → `fsync` → 目标已存在即拒
+  （`store/backup:exists`）→ `rename` 原子落位 → fsync 目录。任何一步失败、超时、被 terminate：**只删临时文件**，
+  目标路径从未出现，旧备份与台账原样（`VACUUM INTO` 对源库只读）。
+- **总超时**（缺省 5 分钟，`DEFAULT_BACKUP_TIMEOUT_MS`）：定时器到点 → `AbortSignal` → 删临时文件（`.tmp`＋其
+  `-journal`）→ `worker.terminate()` → 拒 `STALL/store/backup:timeout`（队列持主定时器、worker 自带超时为第二道防线；
+  停机中止同款 `store/backup:aborted`）。
+- **终止语义如实（返工修订，原「硬 terminate 后读锁释放已实测」撤回）**：`worker.terminate()` **打断不了**线程内正在
+  执行的同步 `VACUUM INTO`——终止只在该调用自然返回后生效；期间 worker 的源库**只读事务持续**（WAL 读锁不释放、
+  checkpoint 让位）。实测（§9.6）：内置盘暖缓存 511MiB 库超时（1.5s）后读锁≈1.4s 才释放；外置盘/争用放大到分钟级。
+  口径：
+  - ① 临时产物在超时/中止**当时**即删（进程可能随即退出），worker **真正退出后**再清一次并**此时才回传拒绝**
+    （`backupLedgerInWorker` 的 reject = 「无僵尸在飞」的凭据）；
+  - ② **僵尸闸**（§9.3）：队列超时只**定格结果**（下一窗口拍如实报 `backup-failed`），执行面链结算（worker 退出）
+    前队列**仍在飞** ⇒ 再下一窗口拍 `backup-in-flight`、不开新备份——慢盘下不会出现「新一窗与僵尸 VACUUM 并发争同盘」；
+    worker 退出时落一行 `备份 worker 已退出（源库读锁释放）… 距启动=Nms`（僵尸时长如实登记）；
+  - ③ 停机（dispose→进程退出）**不等** worker：僵尸随进程回收，残留 `.tmp`/`.tmp-journal` 由下次启动清扫。
+  worker 基础设施失败/SQLite 错 → `STALL/store/backup:worker-failed`，原有
+  `store/backup:empty|unreadable|integrity|exists|bad-path` 分类原样保留（worker 回传、主线程重建）。
+- **残留清理**：`VACUUM INTO` 无批边界可让出 ⇒ 超时只能终止；`VACUUM INTO` 对输出库开写事务 ⇒ 产生 `<tmp>-journal`
+  （事务未完被终止/强杀即遗留），与 `.tmp` 同删（主线程超时/中止当时＋worker 退出后；worker 自身失败路径同款）；
+  崩溃/强杀遗留的 `.tmp`／`.tmp-journal` 由下一次备份启动前清扫（单飞保证此刻无在飞临时文件）；两者都不匹配
+  保留清理的前缀＋`.sqlite` 后缀，不会被误当备份计数。
+
+### 9.3 装配：触发／合并两拍状态机（`apps/daemon/src/engine/mirror-gc/backup-queue.ts` ＋ `step.ts`）
+
+`runMirrorGcTick` 仍**同步**返回（tick 不等待备份）；队列挂在 `rt.mirrorGcBackups`（`disposeEngine` 末尾 dispose）：
+
+| 窗口拍状态 | 动作 | tick report `collect.mirrorGc` |
+|---|---|---|
+| 在飞（上一窗启动的备份未结束） | 不重复启动（**单飞去重**） | `ran:false reason=backup-in-flight` |
+| 有已结算结果（上一窗的备份完成/失败） | **合并**：按本拍活动集**重新**评估残行 → 备份 ok 才删（store 单事务、空活动集二次 fail-closed）→ 保留清理 → 日志/daemon_kv；失败 ⇒ 不删 | ok ⇒ `deleted`／`no-stale`（带 `backupPath/backupBytes/backupMs`）；失败 ⇒ `ran:false reason=backup-failed`＋`error` |
+| 无结果、不在飞、有残行 | **触发** worker（超时 5 分钟） | `ran:false reason=backup-started`（带 `staleBefore/backupPath`） |
+
+- 结果在本窗无残行时**丢弃不合并**（快照里没有本窗才出现的残行 ⇒ 不能当它们的回滚点），下个有残行的窗口重新备份。
+- 三个新 reason 均为 daemon 内部 tick report 加法值（`MirrorGcSkipReason`：`ran:false`＝如实说明为何未删）；既有
+  `no-stale|deleted|platform-unavailable|empty-active-set` 不变；`collect.mirror-gc` 位置戳保留。
+- 台账库路径取 `ledger.db.location()`；非文件库（`:memory:`）fail-closed 抛 `STALL/mirror-gc:ledger-not-a-file`
+  （不删、不建临时副本；测试/演习按仓规一律真文件，生产不命中）。
+- 停机（`disposeEngine`）末尾 `rt.mirrorGcBackups.dispose()`：中止在飞备份并立即定格 aborted，不阻塞停机（不等 worker 退出）。
+- **僵尸闸**（返工）：超时/中止只定格结果；执行面链结算（＝worker 真正退出、源库读事务结束）前队列 `inFlight()` 仍为真、
+  `start()` 拒 `mirror-gc/backup-in-flight`——状态机取走 timeout 结果报 `backup-failed` 之后的窗口拍如实报
+  `backup-in-flight`，直到 worker 退出才允许 `backup-started`。
+- 回传 `path` 统一用请求路径（worker 的 `path.resolve` 在 macOS 解 `/private` 符号链接；与 tick report/日志自洽）。
+
+### 9.4 观测（加法行/加法字段）
+
+- `[mirror-gc] company=… stale=N 备份开始（worker）path=… timeoutMs=…`；结算即时一行：
+  `[mirror-gc] 备份完成 path=… bytes=… vacuumMs=… integrityMs=… totalMs=… 主线程漂移=maxMs`／
+  `[mirror-gc] 备份失败（不删，临时文件已清理）：<分类> totalMs=…`（超时同款，subcause=`store/backup:timeout`）。
+- 合并行沿用 `[mirror-gc] company=… deleted=… kept=… samples=… backup=… bytes=…` 加 `backupMs=`；
+  daemon_kv `mirror.gc.last` 加法 `backupMs`；tick report 加法 `staleBefore/backupMs/error`。
+
+### 9.5 测试与变异口径（真实线程/真实时钟，无 skip）
+
+- `packages/store/test/v2/ledger/backup-worker.test.ts`（`test/v2` 直属已达 25 件阈，按 §十五.三.1 切子域）：
+  ①**505–618MiB 库**（真 `openLedger` ＋ 510×1MiB 填充；产物字节数断言落在区间）备份期间主线程每 10ms 模拟拍
+  （写＋读），50ms 采样器**最大漂移 ≤500ms**；在飞期间只有 `.tmp`、**目标首见即完整**（首见样本只读头：字节数＝头内
+  页数×页大小；结算后再核一次——断言不依赖 10ms tick 恰在 rename 后触发的相位，并行负载下不脆弱）；快照含 WAL 已提交
+  未 checkpoint 行；②超时（1.5s，到点时 VACUUM 进行中）**如实口径**：到点即清 `.tmp`＋`.tmp-journal`、拒 `timeout`；
+  拒绝**在 worker 真正退出后**才回传——退出前写者 `wal_checkpoint(TRUNCATE)`（`busy_timeout=0`，不等锁）busy=1
+  （僵尸读事务持续到 VACUUM 自然完成），退出后 busy=0、WAL 归零、无残留（不依赖 5s 阻塞等待）；③中止信号同款 `aborted`；
+  ④失败（源库缺失）拒 `worker-failed`、无目标、无残留；目标已存在 ⇒ `CONFIG_INVALID/store/backup:exists` 不变、
+  旧备份不覆盖；非法 timeoutMs/空路径 ⇒ `bad-timeout`/`bad-path`；⑤小库分段耗时回传；残留清扫只认前缀＋`.tmp`/`.tmp-journal`。
+- `apps/daemon/test/v2/engine/mirror-gc.test.ts`（注入可控备份函数测状态机；引擎接线用真 worker）：触发拍不删 →
+  idle 后下一窗合并删除；在飞时第二窗 `backup-in-flight` 且只启动一次（去重）；失败 ⇒ `backup-failed` 不删、下窗重启；
+  超时 ⇒ 定格 timeout 不删、**僵尸闸**（执行面回传前 `backup-in-flight` 不重启、回传后重启并落「worker 已退出」行）；
+  合并拍残行回到活动集 ⇒ `no-stale` 不删；fail-safe 用例原样。
+- 引擎接线用例（真 worker）拍间须**让出宏任务**：假时钟 tick 只走微任务，不让出就收不到 worker 结算回传
+  （生产 tick 间有真定时器/IO 天然让出）——用例按「轮询窗口拍直到合并、墙钟 20s 有界」写。
+- **变异实录（2026-12-01，逐条转红后复原）**：M1 改回主线程同步 `VACUUM INTO` ⇒ store ①②③④红；
+  M2 去超时（worker）⇒ ②红；M2b 去超时（队列）⇒ daemon 超时用例红；M3 备份失败仍删 ⇒ daemon 失败＋超时两用例红；
+  M4 去原子 rename（直写目标）⇒ store ①②③红。五条全红。
+
+### 9.6 实测与策略建议
+
+- 探针（561MiB，内置盘暖缓存，Node 26）：同步路径主线程阻塞 ≈9s；worker 路径 `VACUUM INTO` 8.9s（含主线程并发写）
+  ＋ `integrity_check` 1.4s，主线程漂移 **98ms**；只读连接快照含未 checkpoint 的 WAL 帧。**terminate 不释放读锁**：
+  超时后 worker 的只读事务持续到 VACUUM 自然完成（≈1.4s 后才释放；独立 verifier 实测），口径见 §9.2「终止语义如实」。
+- 用例实测（511MiB=535,822,336 字节，`/var/folders` 内置盘，Node 26）：worker `VACUUM INTO` 2.6s ＋ `integrity_check` 0.4s，
+  期间写者 302 次模拟拍；**主线程 50ms 采样器最大漂移 3ms**（判据 ≤500ms）。
+  **注意**：这是内置盘暖缓存数；外置盘冷/争用下耗时放大，但等待在 worker，主线程漂移不随库体积放大。
+- **策略建议（运维提案，不在本单改生产）**：
+  ①**增量清理 vs 全库 VACUUM**：GC 目标只是 `ticket_mirror` 残行（可重建投影），全库 500MB+ 快照是为「删行可回滚」。
+     更便宜的做法：备份只导出将删行（`SELECT … WHERE issue IN (stale)` → JSON/独立小 SQLite，KB–MB 级，秒内），
+     全库快照交给每日 04:30 平台备份（已有 `core-ledger-*.db.gz`）。需制作人裁定「GC 前快照」口径是否可降为
+     「残行快照」——属判据变更，本单不动。
+  ②**WAL checkpoint**：备份期间 worker 持读事务 ⇒ 自动 checkpoint 让位，WAL 在备份窗口内增长（分钟级、有界）；
+     可在备份结算后主动 `wal_checkpoint(PASSIVE)`（已有 `ledger.checkpoint()` 面）——不建议 TRUNCATE（停机检查点专用）。
+  ③**备份目标盘分离**：`var/backups/mirror-gc` 与台账同在外置盘 ⇒ 备份读写与判活读（fence 兜底 worker 读同一盘）
+     同盘争用；`mirrorGcBackupDir` 现为 `<rootDir>/backups/mirror-gc` 推导，建议加运维可配的备份根指向内置盘
+     （配置项属 yaml 变更，提案流）。
+  ④**热路径迁内置盘**：台账＋WAL＋平台目录＋写者锁迁系统盘（§8.6 磁盘建议①）；本单后主线程剩余同步段＝SQLite 写
+     （`syncMirrorsIncremental`／`account.*`）与小文件读，单次停顿上界由它们决定。
+
+### 9.7 已登记限制
+
+- 主线程自身的 SQLite 写仍在台账盘上：盘级停顿时写段照旧卡主线程（worker 备份不免疫，只是不再**自己**制造分钟级停顿）。
+- 合并拍相对触发拍最多晚一个 GC 窗口（60 拍）：残行多存活 1–3 分钟（可重建投影，无事实影响）。
+- 超时靠主线程定时器：主线程若恰在备份期间被其它同步段卡住，超时判定顺延到解卡后（判定 ≥ 设定值，不会提前误杀）。
+- **僵尸读锁（如实登记）**：超时/中止不是硬终止——`terminate()` 对同步 `VACUUM INTO` 只在其自然返回后生效，worker 的源库
+  只读事务在此期间持续：WAL 读锁不释放、自动 checkpoint 让位（WAL 在该窗口内增长）、`wal_checkpoint(TRUNCATE)` busy。
+  内置盘暖缓存 511MiB 库实测超时后 ≈1.4s 释放；外置盘冷/争用下可与设定超时同量级甚至更长。缓解＝僵尸闸（§9.2/§9.3：
+  worker 退出前不开下一窗），**不做**：中断 VACUUM（SQLite 无此能力）、改子进程 kill（ SIGKILL 可即时释放锁但崩溃注入
+  面更大，另议）。停机不等退出：残留临时产物由下次启动 sweep 清扫。

@@ -55,6 +55,7 @@ import type { EngineConfig, Inflight } from '../tick/types.ts'
 import type { EngineDeps } from './contract.ts'
 import type { CompanyWriteQueue } from '../company-write/runtime.ts'
 import type { WriteModeController } from '../fencing/write-mode.ts'
+import type { MirrorGcBackupQueue } from '../mirror-gc/backup-queue.ts'
 
 /** 事件落账附加列（EventRecord 既有可选列；填列非加列——F1-15 causation_id 同面） */
 export interface EngineEventExtra {
@@ -192,6 +193,8 @@ export interface EngineRuntime {
   directives: DirectiveAuthorizer | undefined
   /** 镜像 GC 首拍强制位（studio-dev-511） */
   mirrorGcFirstRun: boolean
+  /** 镜像 GC 备份单飞队列（task-190；worker 备份的触发/合并/去重/停机中止） */
+  mirrorGcBackups: MirrorGcBackupQueue
   /**
    * 最后采集成功时刻（ms；OBS 最后可信点下界——studio-dev-539／重出 studio-dev-617，
    * v2/11 §十二 last_trusted.at：不取当前时刻冒充）。相位 1 无失败才前移。
