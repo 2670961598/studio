@@ -65,7 +65,19 @@ export interface HealthzInput {
    *  见 docs/quality/supply-quota-gating.md §3） */
   readonly routing?: { readonly sources: readonly { readonly tier: string; readonly id: string; readonly executor?: string; readonly provider: string; readonly model: string; readonly priority: number; readonly enabled: boolean; readonly cooldown?: { readonly baseMs?: number | undefined; readonly maxMs?: number | undefined; readonly circuitAfter?: number | undefined }; readonly available: boolean; readonly cooldownUntil: number; readonly lastFailureClass?: string; readonly lastSuccessAt?: number }[]; readonly quota?: readonly { readonly provider: string; readonly state: 'blocked' | 'recovering' | 'probe'; readonly window: string; readonly blockedUntil: number; readonly resetAt?: number | undefined; readonly probeTicket?: string | undefined; readonly sources: readonly string[] }[] } | undefined
   /** 事件循环延迟观测（studio-dev-785 加法字段；缺省不出现于 body） */
-  readonly loop?: { readonly lagMs: number; readonly windowMs: number }
+  readonly loop?: {
+    readonly lagMs: number
+    readonly windowMs: number
+    /** task-187 加法观测：最近一次卡顿告警（含主线程最后活动位置；不参与 ok 判定） */
+    readonly lastStall?: {
+      readonly ms: number
+      readonly at: number
+      readonly seq: number
+      readonly point: string | null
+      readonly pointAt: number | null
+      readonly gapMs: number | null
+    }
+  }
   /** @唤醒源选型（M4-1 task-136 加法观测；缺省不出现于 body——旧探针忽略未知字段） */
   readonly mentionSource?: 'matrix' | 'chatd'
   /** ARCH-02 I6：运行时写态（加法观测；缺省不出现于 body） */
@@ -123,10 +135,22 @@ export interface HealthzChainDetail {
   readonly timedOutAt: number | null
 }
 
+/** task-187：最近一次卡顿告警（body 加法字段；旧探针忽略） */
+export interface HealthzLoopStallDetail {
+  readonly ms: number
+  readonly at: number
+  readonly seq: number
+  /** 卡前最后进入的段（如 collect.issues-list；定位不到＝null） */
+  readonly point: string | null
+  readonly pointAt: number | null
+  readonly gapMs: number | null
+}
+
 export interface HealthzLoopDetail {
   /** 事件循环延迟（采样窗内最大漂移，ms；0=未观测/健康） */
   readonly lagMs: number
   readonly windowMs: number
+  readonly lastStall?: HealthzLoopStallDetail
 }
 
 /** 探针响应（status 与 body 同时给出；HTTP 层据此原样回写） */
@@ -213,7 +237,15 @@ export function buildHealthz(input: HealthzInput): HealthzReport {
         verifying: input.chain.verifying === true,
         timedOutAt: input.chain.timedOutAt ?? null,
       },
-      ...(input.loop !== undefined ? { loop: { lagMs: Math.max(0, input.loop.lagMs), windowMs: Math.max(0, input.loop.windowMs) } } : {}),
+      ...(input.loop !== undefined
+        ? {
+            loop: {
+              lagMs: Math.max(0, input.loop.lagMs),
+              windowMs: Math.max(0, input.loop.windowMs),
+              ...(input.loop.lastStall !== undefined ? { lastStall: input.loop.lastStall } : {}),
+            },
+          }
+        : {}),
       ...(input.routing !== undefined ? { routing: input.routing } : {}),
       ...(input.mentionSource !== undefined ? { mentionSource: input.mentionSource } : {}),
       ...(input.writeMode !== undefined ? { writeMode: input.writeMode } : {}),

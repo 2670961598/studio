@@ -115,7 +115,8 @@ SOAK_FAIL 回滚。即生产那次后台复核本身 77.1s 跑完并 verified；
 
 `freshness`／`cost-guard/source`／`jobs-sources`／`pricing`／`gray`／`selfcheck-run` 仍有同步 `queryEvents({company})`。
 副本 profile 的 131–181s 正常窗内未见其 >100ms 段（触发条件各异，非 boot 复核窗内必发）；同类机理，若 `[loop-lag]`
-归因到它们则按 §3.1 同法改造（后续单）。平台镜像全量重扫（同步读 2454 个 JSONL）是另一类 fs 同步段，另行归因。
+归因到它们则按 §3.1 同法改造（后续单）。平台镜像全量重扫（同步读 2454 个 JSONL）是另一类 fs 同步段，另行归因
+ → §8 已归因并整段移出主线程（task-187）。
 - **逐拍同步读盘（修复后 profile 新归因，未改）**：`recentDispatchWaitsMs → listTicketMirrors` 每拍同步逐单读工单镜像
   （run6 @111s／@235s 各 ≈2.1s 连续段，负载 8–12）；首拍后第 2–3 拍另有 `hist.ts selectRows`＋`readFileUtf8` 混合段
   ≈4.4s（含让出，非单块）。未过载生产量级未知（生产只读探针窗内单探 rtt 最大 2976ms，可能来自此处），另行立项。
@@ -227,3 +228,95 @@ SOAK_FAIL 回滚。即生产那次后台复核本身 77.1s 跑完并 verified；
 在应答＝循环停顿现场，查同窗 `[loop-lag]` 与本文 §3.5 调用面清单。`chain-verifying` 不是失败，但**要看**
 `loop-lag-max`——它就是「复核期间循环有没有被冻」的直接读数。收集方式：部署冒烟的 deploy 日志已含 `summary` 与
 `state.health`，不另加探针。
+
+## 8. 拍内同步段归因与消除：localfile 盘 I/O 移出主线程＋主线程活动位置（task-187 / P1）
+
+依据：task-187「主线程 40s 级静默根因（tick 内同步段）精确定位并消除」。目标不是继续加兜底，而是**消除停顿**；
+判据沿用 §2（单次停顿目标 ≤100ms、硬界 ≤500ms），契约/yaml/事件词零改动，TTL 不动（writer-fencing §10.5）。
+
+### 8.1 tick 内同步段分段表（`engine.tick()` ＋ 拍边界步；生产量级）
+
+| 段 | 位置 | 频度 | 同步工作 | 实测／量级 | 处置 |
+|---|---|---|---|---|---|
+| 平台读 `issues.list`＋`activity.since` | `engine/tick/collect.ts` → `localplatform` | **每拍** | readdir 2509 单＋逐单 readFileSync（全量对账）；活动页整读 | 暖缓存 `listIssues({})` p50 **117.8ms**／max 128.9ms（载荷 789KB）；`activitySince` p50 7–8ms ⇒ **≥130ms/拍**（已超 §2 目标）；冷/争用盘按「文件数 × 单读延迟」放大（单读 50ms ⇒ ≈125s） | **已移出主线程**（§8.3） |
+| 镜像增量/采集尾记录 | `collect.ts` `syncMirrorsIncremental`／`recordTickIntake` | 每拍 | SQLite 写（变化行） | 毫秒级 | 保留；落位置戳 |
+| 镜像 GC | `engine/mirror-gc/step.ts` | 每 60 拍 | 活动集差集删除；有残行时先 `VACUUM INTO` 备份 | 稳态 `no-stale` 零写；**有残行时同步 `VACUUM INTO` 505–618MB**（11-19／11-27 各一次实录；12-01 无） | 保留；落位置戳；§8.6 登记 |
+| 事件索引/哨兵/批示层 | `collect.ts` 尾 | 每拍 | 索引增量（冷启动已分批，§3.2） | 毫秒级 | 保留；落位置戳 |
+| 派发/收割/合并/回收 | `engine/tick/phases.ts` | 每拍 | 决策＋SQLite 写；收割闸门 | 毫秒级 | 保留；落位置戳 |
+| 落位对账 `runHarvestReconStep` | `engine/jobs/harvest-recon.ts` | 每 30 拍 | 公司目录 13 处同步 fs 读 | 毫秒–十毫秒级（内含分批让出） | 保留；落位置戳 `phase.harvest-recon` |
+| 落账/心跳/todo 队列/定价/日终收口 | `engine/tick/account.ts` | 每拍 | SQLite 写；`listTicketMirrors`（§3.5 已登记） | 毫秒–秒级（过载时） | 保留；落位置戳 |
+| 拍边界步 | `hot-reload.check`／`models-hot-swap.check`／`restart.step`／`readStopRequest` | 每拍 | 小文件读（models.yaml hash、停机通道） | 亚毫秒–毫秒级 | 保留；落位置戳 |
+| 报表挂单 commit | `reports-commit.ts` | 每拍 kick | **异步** git 子进程（await，不同步阻塞） | — | 不阻塞（核对完毕） |
+
+**结论**：唯一每拍必发、量级随平台规模线性增长的主线程同步段是 localfile 全量扫描（`issues.list`）；它同时是外置盘
+单读延迟抖动的**放大器**（06:00 事故 ≈123–133s 的充分候选，但**根因未证实**——见事故记录补记）。
+
+### 8.2 10:0x「主线程静默 40095ms」复核：兜底假阳性（已修）
+
+证据（pid 85740 运行段）：`[fence-backstop] worker 代续期 … expiresAt=…T02:06:19.806Z` ⇒ worker 代续期时刻 10:04:19.806，
+距主线程上次续期 10:03:39.711 恰 40.095s（= intervalMs）；同段**无任何 `[loop-lag] stall` 行**（10s 以上卡顿必打），
+窗口行 `lagMs=2444/1588`；guardian 同窗零失败；窗内 70 个拍间隔 ≥249.3s ⇒ 均摊 3.56s/拍——真卡 40s 不可能成立。
+机理：主循环每拍拍顶 `notifyProgress`（主线程在转），但心跳续期迟滞 > intervalMs（瞬时失败重试退避期间不再续期）；
+worker 旧口径只以「距上次**续期** ≥ intervalMs」判静默 ⇒ 代续期一次（`workerRenewCount=1`，无害但误报）。
+修复（writer-fencing §10.1）：静默锚改为 `max(上次续期, 上次拍顶进度)`——主循环在转 ⇒ 定时器能触发 ⇒ 进度即活性；
+真卡顿两者同时停摆，宽限/判据/TTL 全不变。用例 3b（主线程每 50ms 拍顶、续期迟滞 > intervalMs ⇒ 零代续期）；变异
+（回退为只看续期）转红 5 次代续期后复原。
+
+### 8.3 消除：localplatform worker 宿主（`packages/localplatform/src/worker-host.ts`）
+
+- **同形代理**：`createLocalPlatformWorker(root)` 返回 `FlowPlatform & { dispose() }`——18 个端口方法逐字同序映射到
+  worker 线程内的 `createLocalPlatform(root)`（单 worker、端口消息串行 ⇒ 调用全序，比内联更严格）；daemon
+  `wirePlatform` localfile 分支改接它（taiga/fake 不变，`dispose` 空操作），`runtime.stop()` 末尾 `await rawPlatform.dispose()`。
+- **语义不变**：错误在 worker 侧序列化（name/category/subcause/message）、主线程侧**原类重建**
+  （`LocalPlatformError`；`readIssue` 的「权威不存在」判定 `instanceof＋issue-not-found` 照常）；
+  worker 起不来/异常退出/停机后在飞调用 ⇒ 一律 `STALL/read-unconfirmable`（不冒充不存在，与 `readFailure` 同类）。
+- **生命周期**：按需拉起；在飞 `ref()`、settle 后 `unref()`＋空闲 30s 自停（不阻进程退出）；`dispose()` 幂等，
+  先按不可确认拒在飞再等 worker 退出（2s 后 terminate 兜底）。一次性路径（`run.ts` 开拍前 `fields.schema()`）
+  同样经 worker，空闲自停。
+- **不做**：不改 `FlowPlatform` 契约签名；不引入队列/缓存/增量跳拍（平台全量对账每拍照做，只是不在主线程做）；
+  不把 SQLite 台账写搬到 worker（另议）。测试注入 `ioDelayMs`（worker 内每次端口调用前同步等待，模拟慢盘），生产不传。
+
+### 8.4 观测：主线程活动位置（`engine/tools/activity-point.ts`）
+
+主线程卡住时自己记不了账 ⇒ 改为**进入每段之前先落位置戳**（O(1)，环形 256 条：`tick.*｜collect.*｜phase.*｜account.*｜serve.*`），
+解卡后回看：相邻两戳的**最大空档**前的戳 = 卡点。
+- `[loop-lag] stall lagMs=N seq=M（…）主线程最后活动位置=<段>@<ISO>（其后空档≈Kms）`；定位不到如实打「未知（窗内无位置戳）」。
+- `[fence-backstop] worker 代续期…`／`主线程静默超宽限…` 行尾同款后缀（以触发条件 intervalMs 为最小空档回看）。
+- healthz 加法字段 `loop.lastStall {ms, at, seq, point, pointAt, gapMs}`（无卡顿不出现；不参与 ok 判定；旧探针忽略）。
+
+### 8.5 测试与变异口径（全部真实线程/真实时钟，无 skip）
+
+- `packages/localplatform/test/v2/worker-host.test.ts`：①**模拟慢盘**（`ioDelayMs=1500`）：调用耗时 ≥1400ms（同步段真实
+  存在）而主线程 50ms 采样器最大漂移 ≤500ms；②错误同形（`readIssue` Ok(undefined)、`CONFIG_INVALID/bad-cursor`、
+  `instanceof LocalPlatformError`）；③写→读顺序与同根 inline 实例逐字等价；④dispose 后调用拒 `STALL/platform-disposed`；
+  ⑤worker 起不来 → `STALL/read-unconfirmable`。
+- `apps/daemon/test/v2/assembly/platform-wire-worker.test.ts`：**接线层**同一慢盘证明（`wirePlatform(localfile,
+  {localfileIoDelayMs})`）；`engine/activity-point.test.ts`（最大空档/末戳即卡点/无戳=undefined/环形/latestStall 三态）；
+  `serve/loop-lag-sampler.test.ts` 5–6（stall 行带位置/未知如实）；`serve/fence-backstop-wiring.test.ts`（代续期行回指
+  卡前段）；`api/healthz-785.test.ts`（`loop.lastStall` 原样出 body、缺省不出现）。
+- 变异逐条转红后复原：`worker-host.call` 改回主线程内联（＋同样同步等待）→ 漂移 1636ms 红；兜底静默锚回退只看续期 →
+  3b 红（5 次代续期）；代续期行去位置后缀 → wiring 红；`latestStall` 去 ≥ 条件 → 用例 8 红。
+
+### 8.6 实测与磁盘建议
+
+- 实测（生产平台目录只读、暖缓存、5 轮）：`issues.list` 内联 p50 **109.5ms**、主线程 50ms 采样器漂移 **85.7ms**；
+  worker 宿主 p50 126.6ms（跨线程结构化克隆 789KB 载荷 ≈ +17ms，在 worker 侧与主线程接收各计一次）、主线程漂移
+  **3.6ms**。冷/争用盘下内联漂移按「文件数 × 单读延迟」放大，worker 路径不放大（等待在 worker）。
+- 稳态单拍：localfile 段已不在主线程 ⇒ 主线程每拍同步盘读从 ≥110ms（暖）／不可界（冷）降到毫秒级；剩余同步段
+  皆 SQLite 写与小文件读（毫秒级，§8.1）。单次停顿上界由剩余段决定：**镜像 GC 有残行时的同步 `VACUUM INTO`（百 MB 级，
+  实录 505–618MB）是下一个最长的确定性同步段**——已落位置戳可定位，消除另立单（备份异步化/只在低峰拍/分块）。
+- **磁盘建议**：围栏（`daemon_kv`）、台账（706MB＋WAL）、平台 JSONL（2509 件）、公司 git 目录、镜像 GC 备份全在**同一块
+  外置盘**——单读延迟抖动同时打到「判活方」（worker 兜底读同一文件）与「被测方」，兜底不能免疫盘级停顿。建议：
+  ①热路径（台账＋WAL＋平台目录＋写者锁）迁**系统盘**（内置 APFS，无 USB/雷雳链路抖动，单读延迟低一个量级）；
+  大件（镜像 GC 备份、会话归档、workspaces）留外置盘；②迁移前至少把 `var/backups/mirror-gc`（`VACUUM INTO` 目标）
+  指到系统盘，避免备份写与判活读同盘争用；③`tickMs`（曾为 localfile 全量扫描降载到 3000ms）在 worker 宿主上线并
+  soak 一周后可评估回 1000ms——本单不动。
+
+### 8.7 已登记限制
+
+- 06:00 事故根因**未证实**：localfile 全量扫描是量级最大的确定性同步段与放大器，但没有该次的逐段 profile；位置戳上线后
+  下一次卡顿将直接给出段名。SQLite 写段（`syncMirrorsIncremental`／`account.*`／`listTicketMirrors`）与 `VACUUM INTO`
+  备份仍在主线程。
+- worker 宿主把平台调用变为跨线程消息：`issues.list`（789KB 载荷）单次多 ≈17ms 端到端（§8.6 实测），但不在主线程；
+  若日后要收回，可改传精简字段/分页，不改契约签名。
+- `seatbelt-company-roots.test.ts` 在仓库父目录建临时目录，文件沙箱下 EPERM（环境限制，与本单无关）。

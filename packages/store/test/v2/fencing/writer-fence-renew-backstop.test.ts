@@ -196,6 +196,32 @@ describe('writer-fence-renew-backstop', () => {
     expect(backstop.stats().workerRenewCount).toBe(0)
   })
 
+  it('3b. task-187 假阳性复现：主循环拍顶进度持续（每 50ms）而心跳续期迟滞 > intervalMs → worker 不代续期（主线程没卡，不该碰库）', async () => {
+    const writer = openLedgerWriter(dbPath, 'daemon:backstop-test', { ttlMs: 60_000 })
+    cleanups.push(() => writer.close())
+    const grant = writer.writerFence.currentGrant()
+    const renewed: WriterFenceGrant[] = []
+    const backstop = track(
+      startWriterFenceRenewBackstop({
+        dbPath,
+        expected: { fenceToken: grant.token, leaseId: grant.leaseId },
+        ttlMs: 60_000,
+        intervalMs: INTERVAL_MS,
+        graceMs: 5_000,
+        onWorkerRenewed: (g) => renewed.push(g),
+      }),
+    )
+    await awaitReady(writer, backstop)
+    // 只发拍顶进度、不发续期（= 生产：心跳定时器在本拍晚到；主循环照常每拍 notifyProgress）
+    for (let i = 0; i < 14; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      backstop.notifyProgress(Date.now())
+    }
+    // 累计 ≈700ms ≫ intervalMs(200ms)：旧判据（只看续期）此时已代续期 ≥1 次（10:0x 事故形态）
+    expect(renewed).toEqual([])
+    expect(backstop.stats().workerRenewCount).toBe(0)
+  })
+
   it('4. 裁决类失败（围栏已 release）：worker 回传 failed → onError（category=STALL），与心跳同一终态路径', async () => {
     const writer = openLedgerWriter(dbPath, 'daemon:backstop-test', { ttlMs: TTL_MS })
     cleanups.push(() => writer.close())

@@ -23,6 +23,13 @@ describe('785 healthz 加法字段', () => {
     expect(report.body.loop).toEqual({ lagMs: 42, windowMs: 60_000 })
     expect(report.body.tick.advancing).toBe(true)
   })
+  it('task-187：loop.lastStall 加法字段原样出 body（不参与 200 判定）；缺省不出现', () => {
+    const lastStall = { ms: 129_950, at: NOW - 5_000, seq: 1195437, point: 'collect.mirror-gc', pointAt: NOW - 135_000, gapMs: 130_000 }
+    const report = buildHealthz(base({ loop: { lagMs: 129_950, windowMs: 60_000, lastStall } }))
+    expect(report.status).toBe(200)
+    expect(report.body.loop).toEqual({ lagMs: 129_950, windowMs: 60_000, lastStall })
+    expect(buildHealthz(base()).body.loop).toEqual({ lagMs: 42, windowMs: 60_000 })
+  })
   it('缺省 loop 不出现；缺省 mode=full/sinceSeq=0（旧调用兼容）', () => {
     const { loop: _withoutLoop, ...rest } = base()
     void _withoutLoop

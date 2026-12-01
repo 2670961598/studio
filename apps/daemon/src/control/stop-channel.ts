@@ -25,6 +25,7 @@
  * 路径（装配/测试/CLI）不破。记录面语义（fail-closed 三闸/REC-WORK-18 必填面）见 landing.ts。
  */
 import { defineControlChannel } from './channel/protocol.ts'
+import { markActivity } from '../engine/tools/activity-point.ts'
 
 export const STOP_REQUEST_FILE = 'stop.request.json'
 export const STOP_RESULT_FILE = 'stop.result.json'
@@ -79,6 +80,7 @@ export function writeStopRequest(rootDir: string, request: StopRequest): void {
 
 /** daemon 侧：读请求（无文件/坏 JSON → undefined——控制面文件坏不当停机，下拍再看） */
 export function readStopRequest(rootDir: string): StopRequest | undefined {
+  markActivity('serve.stop-request') // task-187：拍边界同步读停机通道（卡顿定位戳）
   const read = STOP_CHANNEL.readRequest(rootDir)
   // 权限/IO 面同样按「无 live 请求」降级（不当停机=不误停）；分类保留在 read.kind 里不冒充 absent
   if (read.kind !== 'ok') return undefined

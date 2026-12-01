@@ -593,6 +593,7 @@ export function buildServeRuntime(
       modelsHotSwap.close()
       await engine.dispose()
       ledger.close()
+      await rawPlatform.dispose() // task-187：localfile worker 线程显式停（在飞调用按不可确认拒绝）
     },
   }
 }

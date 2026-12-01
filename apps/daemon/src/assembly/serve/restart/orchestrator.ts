@@ -51,6 +51,7 @@ import type { RestartProbeFace } from '../executor-face.ts'
 import { parseRestartAuthorizers } from '../../serveconfig/restart.ts'
 import type { ServeConfig } from '../config.ts'
 import { writeRestartCheckpointStep, type RestartRunCtx } from '../restart-checkpoint.ts'
+import { markActivity } from '../../../engine/tools/activity-point.ts'
 
 /** 启动期读回面（在台账打开**之前**读取——失败即 CONFIG_INVALID 拒启，不留锁文件） */
 export interface RestartStartupFace {
@@ -199,6 +200,7 @@ export class RestartOrchestrator {
    * 结果落 selfcheck-*.json，失败 DAILY_ALARM+ESCALATE，不宣称恢复。
    */
   async maybeRunSelfcheck(input: RestartSelfcheckInput): Promise<void> {
+    markActivity('serve.selfcheck')
     if (this.selfcheckDone || this.priorCheckpoint === undefined) return
     const due =
       input.ticks >= this.config.restartSelfcheckTicks ||
@@ -229,6 +231,7 @@ export class RestartOrchestrator {
    * 返回 continue=本拍照旧；exit=进程应退出（run.ts 负责 return ServeResult）。
    */
   async step(input: RestartStepInput): Promise<RestartStepOutcome> {
+    markActivity('serve.restart-step')
     if (!this.config.restartEnabled) return { kind: 'continue' }
     const accepted = this.acceptAtBoundary()
     if (accepted.kind === 'exit') return accepted

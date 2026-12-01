@@ -17,6 +17,7 @@ import path from 'node:path'
 import { afterAll, beforeEach, describe, expect, it } from 'vitest'
 import { openLedgerWriter, startWriterFenceHeartbeat, type WriterFenceHeartbeat } from '@studio-next/store'
 import { attachFenceRenewBackstop, type FenceBackstopWiring } from '../../../src/assembly/serve/lifecycle/fence-backstop.ts'
+import { markActivity } from '../../../src/engine/tools/activity-point.ts'
 
 const TTL_MS = 1_000
 const INTERVAL_MS = 200
@@ -66,6 +67,7 @@ describe('fence-backstop-wiring（task-184）', () => {
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
     const before = hb.renewCount()
+    markActivity('test.sync-segment') // task-187：卡前最后进入的段（代续期行须回指它）
     blockMainThread(TTL_MS * 2 + 300) // 2.3s > TTL
     // 解卡：主线程同步复核（模拟主循环拍顶 renewIfDue）——围栏由 worker 续着，续期成功、不触发 onError
     expect(hb.renewIfDue(Date.now())).toBe(true)
@@ -74,7 +76,10 @@ describe('fence-backstop-wiring（task-184）', () => {
     expect(hb.renewCount()).toBe(before + 1)
     expect(() => writer.writerFence.assertCurrent('wiring:after-block')).not.toThrow()
     await new Promise((resolve) => setTimeout(resolve, 50)) // 解卡瞬间 port 消息尚未派发：等一轮事件循环
-    expect(out.filter((l) => l.startsWith('[fence-backstop] worker 代续期')).length).toBeGreaterThanOrEqual(1)
+    const renewedLines = out.filter((l) => l.startsWith('[fence-backstop] worker 代续期'))
+    expect(renewedLines.length).toBeGreaterThanOrEqual(1)
+    // task-187：代续期行附「主线程最后活动位置」——回指卡前最后进入的段（解卡后回看位置戳）
+    for (const l of renewedLines) expect(l).toMatch(/ 主线程最后活动位置=test\.sync-segment@\d{4}-\d{2}-\d{2}T.*Z（其后空档≈\d+ms）$/)
     expect(err.some((l) => l.startsWith('[fence-heartbeat] 续期滞后') && l.includes(`>TTL/2=${String(TTL_MS / 2)}ms`))).toBe(true)
     const snap = wiring.healthz(hb)
     expect(snap.ttlMs).toBe(TTL_MS)

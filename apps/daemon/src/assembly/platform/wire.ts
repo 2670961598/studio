@@ -16,7 +16,7 @@ import { readFileSync } from 'node:fs'
 import { resolve as resolvePath } from 'node:path'
 import type { FieldProvisionMap, FlowPlatform } from '@studio-next/contract'
 import { createGateway, CONTROL_TICKET, type Gateway, type RootDelegationOptions } from '@studio-next/gateway'
-import { createLocalPlatform } from '@studio-next/localplatform'
+import { createLocalPlatformWorker } from '@studio-next/localplatform'
 import { writerFenceOf, type Ledger } from '@studio-next/store'
 import { createTaigaPlatform, type TaigaAuth, type TaigaEntity } from '@studio-next/taiga'
 import { createFakePlatform } from '../../engine/fakes.ts'
@@ -299,23 +299,38 @@ export function provisionDeclaredStates(map: FieldProvisionMap, entity: TaigaEnt
  * daemon 不代写——建单初始态定格在 created 事件（packages/localplatform/issues.ts 头注）。
  * taiga 同理：provision 归迁移/onboard 脚本（deliverables/migration.md），daemon 只消费。
  */
-export function wirePlatform(config: ServeConfig): FlowPlatform {
+export type WiredPlatform = FlowPlatform & {
+  /** 停机收口（task-187：localfile worker 线程显式停；其余平台空操作） */
+  dispose(): Promise<void>
+}
+
+export interface WirePlatformOptions {
+  /** 测试注入：localfile worker 内每次端口调用的同步等待（模拟慢盘；生产装配不传） */
+  readonly localfileIoDelayMs?: number
+}
+
+export function wirePlatform(config: ServeConfig, opts?: WirePlatformOptions): WiredPlatform {
   if (config.platform === 'localfile') {
     const root = resolvePath(config.platformDir ?? `${config.rootDir}/platform`)
-    return createLocalPlatform(root)
+    // task-187（docs/quality/event-loop-stall-bound.md §4.3）：localfile 盘 I/O 移出主线程——issues.list 每拍全树扫描
+    // （生产 2509 文件）曾同步阻塞事件循环 ≥118ms/拍（暖缓存），外置盘单读延迟按文件数放大；现全部在 worker 线程内跑
+    return createLocalPlatformWorker(root, opts?.localfileIoDelayMs === undefined ? undefined : { ioDelayMs: opts.localfileIoDelayMs })
   }
   if (config.platform === 'taiga') {
     if (config.taigaAuth === undefined) {
       // parse 面已交叉校验；直接构造 ServeConfig 的测试面在此兜底（明报不猜）
       throw new Error('CONFIG_INVALID：platform: taiga 需配 taigaAuth（password|token）——凭据值经 env TAIGA_* 供给')
     }
-    return createTaigaPlatform({
-      baseUrl: config.taigaUrl ?? '',
-      project: config.taigaProject ?? '',
-      auth: resolveTaigaAuth(config.taigaAuth),
-      ...(config.taigaEntity !== undefined ? { entity: config.taigaEntity } : {}),
-      ...(config.taigaFieldsFile !== undefined ? { fields: loadTaigaFieldMap(config.taigaFieldsFile) } : {}),
-    })
+    return {
+      ...createTaigaPlatform({
+        baseUrl: config.taigaUrl ?? '',
+        project: config.taigaProject ?? '',
+        auth: resolveTaigaAuth(config.taigaAuth),
+        ...(config.taigaEntity !== undefined ? { entity: config.taigaEntity } : {}),
+        ...(config.taigaFieldsFile !== undefined ? { fields: loadTaigaFieldMap(config.taigaFieldsFile) } : {}),
+      }),
+      dispose: async () => {},
+    }
   }
-  return createFakePlatform()
+  return { ...createFakePlatform(), dispose: async () => {} }
 }

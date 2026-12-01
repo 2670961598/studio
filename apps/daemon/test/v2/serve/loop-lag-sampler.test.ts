@@ -8,9 +8,12 @@
  *   1. 单次漂移 130s：**立刻**打 `[loop-lag] stall lagMs=…` 行（不等窗口翻转），maxMs 即该漂移；
  *   2. 先记后翻：5.3s 漂移（事故前窗实录）落在窗口末拍之前，翻转行如实含它；
  *   3. 翻转与漂移同拍：漂移先进本窗 max 再翻——翻转行不丢它（旧实现丢）；
- *   4. 小漂移不打 stall 行；dispose 后不再打日志。
+ *   4. 小漂移不打 stall 行；dispose 后不再打日志；
+ *   5. task-187：stall 行尾带「主线程最后活动位置=<段>@<ISO>（其后空档≈Nms）」，lastStall()/healthz() 带同源字段；
+ *   6. task-187：未注入 locateStall／窗内无戳 → 行内如实打「未知」、healthz().lastStall.point=null；小漂移不写 lastStall。
  *
- * 变异口径：恢复「先翻后记」→ 用例 3 转红；去掉即时告警 → 用例 1 转红；去掉 dispose 守卫 → 用例 4 转红。
+ * 变异口径：恢复「先翻后记」→ 用例 3 转红；去掉即时告警 → 用例 1 转红；去掉 dispose 守卫 → 用例 4 转红；
+ * stall 行去掉位置后缀 → 用例 5 转红；无戳时编造位置 → 用例 6 转红。
  */
 import { describe, expect, it } from 'vitest'
 import { startLoopLagSampler } from '../../../src/assembly/serve/lifecycle/loop-lag.ts'
@@ -77,5 +80,53 @@ describe('loop-lag-sampler（task-184）', () => {
     now += 200_000
     s.sample()
     expect(lines).toEqual([])
+    expect(s.lastStall()).toBeNull()
+    expect(s.healthz()).toEqual({ lagMs: 10, windowMs: expect.any(Number) }) // 无 lastStall 键
+  })
+
+  it('5. task-187：stall 行带主线程最后活动位置；lastStall()/healthz() 同源', () => {
+    let now = 1_000_000
+    const lines: string[] = []
+    const s = startLoopLagSampler({
+      seq: () => 1195437,
+      log: (l) => lines.push(l),
+      now: () => now,
+      unref: false,
+      // from=卡前末次采样 1_000_050，to=发现卡顿 1_130_050；戳落在卡前（1_000_050）
+      locateStall: (from, to) => (from <= 1_000_050 && to >= 1_130_000 ? { point: 'collect.mirror-gc', at: 1_000_050, gapMs: 130_000 } : undefined),
+    })
+    now += 50
+    s.sample()
+    now += 130_000 // 主线程在 collect.mirror-gc 段被同步卡住
+    s.sample()
+    expect(lines).toEqual([
+      '[loop-lag] stall lagMs=129950 seq=1195437（单次漂移>10000ms：事件循环被同步段阻塞；围栏续期同期停摆，见 fence-backstop）主线程最后活动位置=collect.mirror-gc@1970-01-01T00:16:40.050Z（其后空档≈130000ms）',
+    ])
+    expect(s.lastStall()).toEqual({ ms: 129_950, at: 1_130_050, seq: 1195437, point: 'collect.mirror-gc', pointAt: 1_000_050, gapMs: 130_000 })
+    expect(s.healthz()).toEqual({ lagMs: 129_950, windowMs: expect.any(Number), lastStall: s.lastStall() })
+    s.dispose()
+  })
+
+  it('6. task-187：定位不到如实打「未知」（point=null）；小漂移不写 lastStall', () => {
+    let now = 1_000_000
+    const lines: string[] = []
+    const s = startLoopLagSampler({ seq: () => 1, log: (l) => lines.push(l), now: () => now, unref: false, locateStall: () => undefined })
+    now += 50
+    s.sample()
+    now += 11_000
+    s.sample()
+    expect(lines[0]).toMatch(/主线程最后活动位置=未知（窗内无位置戳）$/)
+    expect(s.lastStall()).toEqual({ ms: 10_950, at: 1_011_050, seq: 1, point: null, pointAt: null, gapMs: null })
+    expect(s.healthz().lastStall).toEqual(s.lastStall())
+    s.dispose()
+    // 未注入 locateStall：同样「未知」
+    const lines2: string[] = []
+    const s2 = startLoopLagSampler({ seq: () => 2, log: (l) => lines2.push(l), now: () => now, unref: false })
+    now += 50
+    s2.sample()
+    now += 12_000
+    s2.sample()
+    expect(lines2[0]).toMatch(/主线程最后活动位置=未知（窗内无位置戳）$/)
+    s2.dispose()
   })
 })

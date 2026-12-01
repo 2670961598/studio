@@ -21,6 +21,7 @@ import path from 'node:path'
 import type { InvokeSource } from '@studio-next/contract'
 import { openLedgerWriter, startWriterFenceHeartbeat, type FencedLedger } from '@studio-next/store'
 import { createGitCommitFence } from '../../engine/fencing/git-fence.ts'
+import { locateStall } from '../../engine/tools/activity-point.ts'
 import { answerReloadNoCompanyDir } from '../../control/hot-reload.ts'
 import { consumeStopRequest, readStopRequest, STOP_LAST_SEEN_KV_KEY, writeStopResult } from '../../control/stop-channel.ts'
 import { writeExitMarkOnStop } from '../../control/restart/checkpoint.ts'
@@ -343,7 +344,7 @@ export async function runServe(
   //    链摘要读取器已在停机收口之前创建并 kick（见上）。
   // —— 事件循环延迟观测（studio-dev-785；task-184 修盲区：先记后翻 + 单次漂移>10s 即时 `[loop-lag] stall` 行，
   //    卡顿后进程立即退出也不丢证据）；healthz 加法字段 loop.lagMs/windowMs 口径不变。
-  const loopLag = startLoopLagSampler({ seq: () => lastReport?.seq ?? 0, log: (line) => console.log(line) })
+  const loopLag = startLoopLagSampler({ seq: () => lastReport?.seq ?? 0, log: (line) => console.log(line), locateStall }) // task-187：stall 行带主线程最后活动位置
   // —— 报表产出挂单 commit 面（studio-dev-705，docs/17-§2/docs/43-§十一）——
   //    收账/补收把进度落进 <companyDir>/reports/，拍边界收敛为挂单 commit（只处理 reports/ 前缀；
   //    org-config 等其它脏路径不纳入；失败回滚索引、下拍再试；状态切换才打日志防刷屏）。
@@ -391,7 +392,7 @@ export async function runServe(
             },
             chain: readChainSnapshot(),
             chainMaxAgeMs: CHAIN_MAX_AGE_MS,
-            loop: { lagMs: loopLag.maxMs(), windowMs: loopLag.windowMs() },
+            loop: loopLag.healthz(), // task-187：有卡顿告警时附加法字段 loop.lastStall（含主线程最后活动位置）
             // task-184 加法观测：围栏续期计数/最近续期/滞后/宽限（body 新字段，不参与 ok 判定）
             ...(fenceBackstop !== undefined ? { fence: fenceBackstop.healthz(fenceHeartbeat) } : {}),
             ...(engine.modelRoutingHealth?.() !== undefined ? { routing: engine.modelRoutingHealth() } : {}),

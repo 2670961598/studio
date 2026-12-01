@@ -24,6 +24,7 @@ import type { EngineRuntime } from '../runtime/types.ts'
 import { CURSOR_KEY, type CollectOutcome, type TickCtx } from './ctx.ts'
 import { syncMirrorsIncremental } from '../runtime/events.ts'
 import { releaseTicketLane } from '../lanes/release.ts'
+import { markActivity } from '../tools/activity-point.ts'
 
 /**
  * daemon_kv 游标（studio-dev-785）：链序 seq（events_chain 唯一权威顺序，跨 ts 回填安全）＋
@@ -145,6 +146,7 @@ export async function collectPhase(rt: EngineRuntime, ctx: TickCtx): Promise<Col
     let cursorLoop = false // studio-dev-409：nextCursor 同值再现=游标回退环（观测面）
     // studio-dev-790 v3：activity.since（活动页）与 issues.list（全量对账）互不依赖 → 并行。
     // 错误面保持：各自失败只登记自己的 errors/obsFailures（与串行时同文案/同 source）。
+    markActivity('collect.activity+issues-list') // task-187：平台读（worker 宿主后为异步等待；卡顿定位戳）
     const issuesListPromise = platform.issues.list({}).then(
       (list) => ({ ok: true as const, list }),
       (err: unknown) => ({ ok: false as const, err }),
@@ -237,6 +239,7 @@ export async function collectPhase(rt: EngineRuntime, ctx: TickCtx): Promise<Col
     // studio-dev-790 v3：镜像增量 upsert——期望行与现有行全字段比对，未变跳过（766 行/拍 → 变化行）。
     // 可重建投影语义不变：平台全量对账仍在本拍完成；mirror GC 仍按活动集删除残行（下方 step）。
     // ARCH-02 I6：只读态（含对账未通过）不覆盖本地镜像，保留漂移证据供下拍继续复核。
+    markActivity('collect.mirror-sync+intake')
     if (rt.writeMode?.isReadOnly() !== true) {
       syncMirrorsIncremental(rt, issues)
     }
@@ -251,6 +254,7 @@ export async function collectPhase(rt: EngineRuntime, ctx: TickCtx): Promise<Col
     // 观测=daemon 日志 + tick report collect.mirrorGc + daemon_kv mirror.gc.last；不新增事件名。
     let mirrorGc: MirrorGcTickReport | undefined
     try {
+      markActivity('collect.mirror-gc')
       mirrorGc = runMirrorGcTick({
         ledger,
         company: config.company,
@@ -296,6 +300,7 @@ export async function collectPhase(rt: EngineRuntime, ctx: TickCtx): Promise<Col
     // 键派生=events-index.ts）——流外态单/出厂态回流不再只走 NOOP 静默观测链：ESCALATE
     // 落账（词表既有名）；哨计 mutations（RESUME 同口径）——有哨账的拍不落心跳。
     // 索引冷启动全量重建分批让出（task-179）：冷启第一拍此处 await 数秒至十余秒，期间循环保持应答。
+    markActivity('collect.event-index+sentinels')
     const index = await eventIndexOf(ledger, config.company)
     const { alarmed: unknownStateAlarmed, foreignKnown, drift: statusSetDrift, declaredMissing: declaredStatusMissing, declaredExtra: platformStatusExtra } = await runDev49Sentinels({
       issues,
@@ -331,6 +336,7 @@ export async function collectPhase(rt: EngineRuntime, ctx: TickCtx): Promise<Col
 
     // —— 相位 1 尾：批示归一层（studio-dev-171，docs/18-§2.5；202-P1 位别两扩——
     //    dispatcher 源/验收位打回链/resume 物化，组装体=directive/wire.ts 工厂）
+    markActivity('collect.directive')
     const dLayer =
       rt.directives === undefined
         ? undefined

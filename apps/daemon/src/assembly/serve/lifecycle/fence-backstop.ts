@@ -16,6 +16,7 @@ import {
   type WriterFenceRenewBackstop,
   type WriterFenceRenewBackstopStats,
 } from '@studio-next/store'
+import { latestStall } from '../../../engine/tools/activity-point.ts'
 
 export interface FenceBackstopWiring {
   readonly backstop: WriterFenceRenewBackstop
@@ -59,6 +60,17 @@ export interface AttachFenceBackstopInput {
 
 const iso = (ms: number): string => new Date(ms).toISOString()
 
+/**
+ * task-187：主线程最后活动位置后缀（docs/quality/event-loop-stall-bound.md §8.4）。本回调在解卡后才派发到
+ * 主线程（静默时长由 worker 侧计，不是卡顿时长）——按触发条件 intervalMs 作最小空档回看位置戳环；
+ * 定位不到如实打「未知」，不编位置。
+ */
+function lastActivitySuffix(intervalMs: number): string {
+  const loc = latestStall(intervalMs)
+  const where = loc === undefined ? '未知（窗内无位置戳）' : `${loc.point}@${iso(loc.at)}（其后空档≈${String(loc.gapMs)}ms）`
+  return ` 主线程最后活动位置=${where}`
+}
+
 export function attachFenceRenewBackstop(input: AttachFenceBackstopInput): FenceBackstopWiring {
   const log = input.log ?? ((line: string): void => console.log(line))
   const errorLine = input.errorLine ?? ((line: string): void => console.error(line))
@@ -72,7 +84,7 @@ export function attachFenceRenewBackstop(input: AttachFenceBackstopInput): Fence
     onReady: () => log(`[fence-backstop] worker 就位（待命：主线程静默 ≥ ${String(input.intervalMs)}ms 时代续期，宽限 ${String(graceMs)}ms）`),
     onWorkerRenewed: (grant, silentMs, lockMirrorRefreshed) => {
       log(
-        `[fence-backstop] worker 代续期（主线程静默 ${String(silentMs)}ms；宽限 ${String(graceMs)}ms）：renewSeq=${String(grant.renewSeq)} expiresAt=${iso(grant.expiresAt)}`,
+        `[fence-backstop] worker 代续期（主线程静默 ${String(silentMs)}ms；宽限 ${String(graceMs)}ms）：renewSeq=${String(grant.renewSeq)} expiresAt=${iso(grant.expiresAt)}${lastActivitySuffix(input.intervalMs)}`,
       )
       if (!lockMirrorRefreshed) {
         errorLine(
@@ -82,7 +94,7 @@ export function attachFenceRenewBackstop(input: AttachFenceBackstopInput): Fence
     },
     onGraceExhausted: (silentMs, limit) => {
       errorLine(
-        `[fence-backstop] 主线程静默超宽限 ${String(silentMs)}ms>${String(limit)}ms：worker 停止代续期，围栏将按 TTL 过期（fail-closed 不降级；guardian 探测失败强杀线在前）`,
+        `[fence-backstop] 主线程静默超宽限 ${String(silentMs)}ms>${String(limit)}ms：worker 停止代续期，围栏将按 TTL 过期（fail-closed 不降级；guardian 探测失败强杀线在前）${lastActivitySuffix(input.intervalMs)}`,
       )
     },
     onTransient: (message, silentMs) => {

@@ -27,6 +27,7 @@ import type { Ledger } from '@studio-next/store'
 import { provisionModelTierOverlays } from '../../engine/tier/model-tier.ts'
 import { seedRoutingPriceSnapshots } from '../../engine/routing/seed.ts'
 import { sourceExecutorIssues, type SourceRegistryFace } from '../../engine/routing/source-executor.ts'
+import { markActivity } from '../../engine/tools/activity-point.ts'
 
 /** models.yaml tier → executor 位名（与 executor-face TIER_EXECUTOR / 885 自动挂载同源） */
 const TIER_EXECUTORS: Readonly<Record<string, TierId>> = { dsh: 'mid', 'dsh-mid': 'mid', 'dsh-high': 'high', 'dsh-low': 'low' }
@@ -240,6 +241,7 @@ export function createModelsHotSwap(deps: ModelsHotSwapDeps): ModelsHotSwap {
   return {
     async check(): Promise<ModelsHotSwapReport | null> {
       if (closed || modelsPath === undefined) return null
+      markActivity('serve.models-hot-swap') // task-187：每拍 hash 补检可能同步读 models.yaml（卡顿定位戳）
       stats.checks += 1
       try {
         if (!existsSync(modelsPath)) return null // 文件缺失=保持旧配置（不热切、不清空）

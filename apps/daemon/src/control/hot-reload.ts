@@ -54,6 +54,7 @@ import {
 } from '@studio-next/company'
 import type { CompanySnapshot, DirectoryIssue, EventRecord } from '@studio-next/contract'
 import type { Ledger } from '@studio-next/store'
+import { markActivity } from '../engine/tools/activity-point.ts'
 
 /** 监听排除表（单源扩展：company 基表 + 信任锚目录 .studio-next/——锚自指隔离，docs/43-附录A-3
  *  + 产出落点 reports/——报表/工单产出非配置面，写它不得触发热重载，04-§三/17-§6）；
@@ -458,6 +459,7 @@ export function createHotReload(deps: HotReloadDeps): HotReload {
   }
 
   async function check(): Promise<HotReloadReport | null> {
+    markActivity('serve.hot-reload') // task-187：拍边界步入口落位置戳（主线程卡顿定位）
     stats.checks += 1
 
     // —— 控制面请求（手动触发；id 前进才处理——同 id 幂等） ——

@@ -8,7 +8,8 @@
  *
  * 本件：**独立线程兜底续期**——worker 自带事件循环（主线程卡死时定时器照跑）＋独立 SQLite 连接，调用
  * 的就是 `renewWriterFence` 原函数（**判据单源不改**：代次匹配、未释放、未过期才续，旧代次/过期一律拒）。
- *   - 待命优先：主线程心跳健康时（距上次主线程续期 < intervalMs）worker 不碰库——零写锁争用；
+ *   - 待命优先：主线程心跳健康时（距上次主线程续期**或拍顶进度** < intervalMs）worker 不碰库——零写锁争用
+ *     （task-187 修：静默锚点取两者较晚者——只看续期时，worker 巡检落在心跳定时器到期前后几十毫秒的拍内即误报）；
  *   - 主线程静默 ≥ intervalMs 才代续期，且受**宽限上限**约束：主线程连续静默 > graceMs（默认 2×TTL）即
  *     停止代续期，围栏按 TTL 自然过期 → fail-closed 口径不降级。**可容忍卡顿 = 宽限 + TTL**（生产 240s+120s=360s，
  *     非宽限值本身：最后一次代续期落在 ≈grace，围栏再活一个 TTL；§10.5）——仍只是把自停线从 ≈TTL−周期 往后挪，
@@ -103,7 +104,7 @@ export interface WriterFenceRenewBackstopStats {
 export interface WriterFenceRenewBackstop {
   /** 主线程心跳续期成功后调用：worker 回待命（零争用） */
   notifyRenewed(at: number): void
-  /** 主循环拍边界调用：宽限计时以此为准（主线程还活着、还在推进） */
+  /** 主循环拍边界调用：宽限计时与静默判定均以此为准（主线程还活着、还在推进；task-187） */
   notifyProgress(at: number): void
   /** 幂等停 worker（不拖住进程退出） */
   stop(): void
@@ -263,7 +264,10 @@ function runRenewBackstopWorker(): void {
     if (db === undefined) return
     const sqlite = db
     const now = clock()
-    const silentMs = now - lastMainRenewAt
+    // task-187：静默锚点 = max(主线程最近续期, 主循环最近拍顶进度)。只看续期会把「心跳定时器晚到几十毫秒」
+    // 误判成静默 ≥ intervalMs（10:0x 假阳性：主线程实际每 3s 一拍、healthz 全通）；主循环在转 ⇒ 定时器必会触发，
+    // 故拍顶进度与续期同为「主线程活着」的证据，真实卡顿两者皆停 → 判据不变。
+    const silentMs = now - Math.max(lastMainRenewAt, lastProgressAt)
     if (silentMs < input.intervalMs) return // 主线程心跳健康：待命，不碰库
     if (now - lastProgressAt > input.graceMs) {
       // 主线程连续静默超过宽限：停止代续期，围栏按 TTL 自然过期（fail-closed 不降级）

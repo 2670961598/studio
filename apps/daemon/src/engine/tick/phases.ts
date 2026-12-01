@@ -27,6 +27,7 @@ import {
 } from '../work/transition.ts'
 import type { EngineRuntime } from '../runtime/types.ts'
 import type { CollectOutcome, RunOutcome, StateDiffOutcome, TickCtx } from './ctx.ts'
+import { markActivity } from '../tools/activity-point.ts'
 
 export async function runPhases(
   rt: EngineRuntime,
@@ -52,6 +53,7 @@ export async function runPhases(
     // 相位 1/2/4/5/6/7 照跑（自然收割/合并/回收/落账不被停机打断）。
     const readOnly = rt.writeMode?.isReadOnly() === true
     const dispatchGate: 'open' | 'draining' = drainCtl.active || readOnly ? 'draining' : 'open'
+    markActivity('phase.dispatch')
     const approvals = dispatchGate === 'draining' ? 0 : await runApprovalTransitions(workPhaseHost, approvalQ)
     let dispatched = 0
     let drainSkipped = 0
@@ -83,6 +85,7 @@ export async function runPhases(
       }
       harvest.checked += 1
       try {
+        markActivity('phase.harvest')
         const outcome = await runHarvestAttempt(harvestHost, entry)
         if (outcome === 'streaming') {
           // 流驻留（增量泵收，DEV-9 修复）：本拍未收口——计 pending，下一拍续收
@@ -106,10 +109,12 @@ export async function runPhases(
       }
     }
     // 复验通过面（collect 动作；体=work/transition.ts runCollectTransitions——取拍末真态定流）
+    markActivity('phase.collect')
     await runCollectTransitions(workPhaseHost, collectQ)
     // —— 相位 4 收割末段：STALL 响置（DEV-44——告警达阈咬合：kill 面/消亡面，executeStallResponse） ——
     const stallHost = stallHostOf(errors)
     for (const action of stallQ) {
+      markActivity('phase.stall')
       const result = await runStallResponse(stallHost, action, index, tickEvents).catch(
         (err): TickActionResult => ({
           ticket: action.ticket,
@@ -139,6 +144,7 @@ export async function runPhases(
     const reconEvery = config.harvestReconEveryTicks ?? 30
     if (config.companyDir !== undefined && reconEvery > 0 && seq % reconEvery === 0) {
       const at = now()
+      markActivity('phase.harvest-recon')
       recon = await runHarvestReconStep({ ledger, companyDir: config.companyDir, at, config, tickEvents, errors, makeEvent })
       if (recon !== undefined) harvest.recon = recon
     }
@@ -149,6 +155,7 @@ export async function runPhases(
     renewMergeLeases(mergeHost, now()) // 202-P4 在途合并跑租约续命（每拍——长跑不被 TTL 误夺；死主=到期让道）
     const mergeWaiting: TicketId[] = [] // 合并队列栏：本拍 merge-lease-busy 顺延单（下拍重试）
     for (const action of mergeQ) {
+      markActivity('phase.merge')
       const r = await runMergeAction(mergeHost, action, index, tickEvents, budget, directiveVerbNow)
       actionResults.push(r.result)
       if (r.leaseBusy === true) mergeWaiting.push(action.ticket)
@@ -160,6 +167,7 @@ export async function runPhases(
     // —— 相位 6 回收：已交付 → 关单落账 + 泳道释放 + wkey 吊销（已交付为终态，无平台迁移） ——
     // 体=work/transition.ts runRecycleTransitions（17-§7 关单即吊销；DEV-28 工位原位归档；
     // 房间归档失败 ESCALATE 不阻回收——幂等重跑收敛）
+    markActivity('phase.recycle')
     const recycled = await runRecycleTransitions(workRecycleHost, recycleQ)
   return {
     approvals,

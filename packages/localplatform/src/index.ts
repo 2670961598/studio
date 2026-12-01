@@ -29,6 +29,10 @@
  */
 export { createLocalPlatform } from './platform.ts'
 export type { LocalPlatformOptions } from './platform.ts'
+// —— worker 宿主（task-187，docs/quality/event-loop-stall-bound.md §4.3）：daemon 拍循环用的同形代理——
+// 端口调用全部在 worker 线程内跑（localfile 全树扫描不再阻塞主线程事件循环）；只多一个 dispose（停机收口）。
+// 语义与 createLocalPlatform 逐字同序（单 worker 串行）、错误原类重建；CLI/一次性路径仍用 createLocalPlatform。
+export { createLocalPlatformWorker, rehydratePlatformError, type LocalPlatformWorker, type LocalPlatformWorkerOptions } from './worker-host.ts'
 export { LocalPlatformError } from './errors.ts'
 export { DEFAULT_INITIAL_STATE, readIdFloor } from './issues.ts'
 export { DEFAULT_PAGE_SIZE, formatActivityId, nextActivityId, parseActivityId } from './activity.ts'

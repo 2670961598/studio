@@ -23,6 +23,7 @@ import {
 } from '../todoqueue/queue.ts'
 import type { EngineRuntime } from '../runtime/types.ts'
 import type { AccountOutcome, CollectOutcome, StateDiffOutcome, TickCtx } from './ctx.ts'
+import { markActivity } from '../tools/activity-point.ts'
 
 export async function accountPhase(
   rt: EngineRuntime,
@@ -40,6 +41,7 @@ export async function accountPhase(
   const issues = collected.issues
   const pinnedSet = sd.pinnedSet
     // —— 相位 7 落账/心跳：零动作拍落 HEARTBEAT（游标/拍序已持久化） ——
+    markActivity('account.heartbeat')
     let heartbeat = false
     if (ctx.mutations === 0) {
       rt.crash.heartbeatWrite() // 崩溃注入④（F3-11）：零动作拍心跳事件写入前（落账/心跳相位缝）——受控测试缝，默认零行为
@@ -59,6 +61,7 @@ export async function accountPhase(
     let hrSync: HrSyncTickReport | undefined
     if (rt.deps.hrSync !== undefined) {
       try {
+        markActivity('account.hr-sync')
         hrSync = await rt.deps.hrSync.drain()
         ctx.mutations += hrSync.done + hrSync.failed
       } catch (err) {
@@ -73,6 +76,7 @@ export async function accountPhase(
     let companyWrite: CompanyWriteTickReport | undefined
     if (rt.companyWriteQueue !== undefined) {
       try {
+        markActivity('account.company-write')
         companyWrite = await rt.companyWriteQueue.drain()
         ctx.mutations += companyWrite.drained
       } catch (err) {
@@ -85,6 +89,7 @@ export async function accountPhase(
     // 平台消失单的镜像残行不产幽灵队行）。投影纯函数与判负线⑦读回核对同源（域件
     // projectTodoQueue）；diff 才写（canonical JSON——updated_at 同拍恒等，跨拍仅
     // 成员/键变才落 replaceTodoQueue 整批换）。携带 GC 也在纯函数内（离队删条）。
+    markActivity('account.todo-queue')
     const liveTickets = new Set<TicketId>(issues.map((i) => i.id))
     const mirrorRows = ledger.listTicketMirrors()
     const mirrorMemberOf = (ticket: TicketId): QueueMemberSource | undefined => {
@@ -134,6 +139,7 @@ export async function accountPhase(
     //    (catalog.tiers) 自动补种 today 快照（唯一写面 appendPriceSnapshot + 单据/自然键幂等）。
     //    失败：DAILY_ALARM src=pricing-seed + errors，kv 不前进（下拍重试）；异常不抛出——
     //    不得阻塞收口/本拍（cost-close 仍按桥口径出数、自有 degraded 告警）。
+    markActivity('account.pricing')
     try {
       ensurePricingSnapshotTick({
         ledger,
@@ -182,12 +188,14 @@ export async function accountPhase(
       const msg = err instanceof Error ? err.message : String(err)
       errors.push(`定价 stale 检查失败：${msg}`)
     }
+    markActivity('account.cost-close')
     const costClose = runCostCloseTick(costCloseDeps({ ledger, config, tiers: rt.deps.catalog !== undefined ? rt.deps.catalog.tiers() : undefined, now, makeId, makeEvent, tickEvents, errors, heartbeatSentinelRecord, bumpMutations: (n) => { ctx.mutations += n }, log: (line) => console.log(line) })) // 相位7尾·日终收口 132-§6.3 单D
     // —— 相位 7 尾·records↔events 对账读者（studio-dev-605 刀B；#559 验收项「对账读者接入生产对账循环」）：
     //    每 N 拍一跑、增量窗口（上次对账时刻回退 1h），结论落 daemon_kv＋日志；只留痕，
     //    不写事件、不改决策、差异不吞（fail-safe：异常只进 errors，不打断拍）。
     if (rt.records !== undefined) {
       try {
+        markActivity('account.reconcile-records')
         recordReconcileTick({
           records: rt.records,
           kv: { kvGet: (key) => ledger.kvGet(key), kvSet: (key, value) => ledger.kvSet(key, value) },

@@ -18,10 +18,12 @@ import { collectPhase } from './collect.ts'
 import { TICK_SEQ_KEY, type TickCtx } from './ctx.ts'
 import { runPhases } from './phases.ts'
 import { stateDiffPhase } from './state-diff.ts'
+import { markActivity } from '../tools/activity-point.ts'
 
 /** 引擎一拍的七相位主循环（docs/17-§2；相位实现见同目录各件） */
 export async function runTick(rt: EngineRuntime): Promise<TickReport> {
   rt.seq += 1
+  markActivity('tick.seq-kv') // task-187：相位/同步段入口落位置戳（卡顿定位，engine/tools/activity-point.ts）
   rt.ledger.kvSet(TICK_SEQ_KEY, String(rt.seq))
   const startedAt = rt.now()
   rt.deps.judge?.beginTick(`tick-${rt.seq}`) // 160-B：判断拍闸计数随拍清零（invoke.ts 单B 挂主循环拍）
@@ -39,14 +41,20 @@ export async function runTick(rt: EngineRuntime): Promise<TickReport> {
 
   // studio-dev-812 后续单：lane 租约每拍续租（在 state-diff 决策前——长跑 worker 跨 TTL
   // 不被抢道/epoch bump；幂等/失败静默；不写台账/不加事件词）。
+  markActivity('tick.lane-leases')
   renewLaneLeases(rt, startedAt)
 
+  markActivity('collect')
   const collected = await collectPhase(rt, ctx)
   // 对账索引预热（task-179，docs/quality/event-loop-stall-bound.md §3.3）：首拍 collect 的索引重建完成后才起——不与
   // 首拍抢循环（首拍挡着 healthz tick-never-ran）。幂等：缓存/预热成果已在或在飞 ⇒ 零行为；无公司目录＝无对账，不预热。
+  markActivity('tick.warm-recon-index')
   if (rt.config.companyDir !== undefined) warmReconIndex(rt.ledger)
+  markActivity('state-diff')
   const sd = await stateDiffPhase(rt, ctx, collected)
+  markActivity('phases')
   const run = await runPhases(rt, ctx, collected, sd)
+  markActivity('account')
   const account = await accountPhase(rt, ctx, collected, sd)
 
   return {

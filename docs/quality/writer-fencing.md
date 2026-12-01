@@ -629,6 +629,9 @@ pre-fence 钩子注入 `delayMs` 慢启动，`tickMs 25`；daemon TTL 固定 30s
 - **待命优先**：worker 每 `max(25, floor(intervalMs/2))` 看一眼主线程静默时长（主线程心跳续期/主循环拍顶都
   `notifyRenewed`/`notifyProgress`）；静默 < `intervalMs` → 不碰库（零写锁争用）；≥ `intervalMs` →
   代续期 `renewWriterFence(db, expected, ttlMs)`——**判据单源不改**（token/leaseId/not-released/not-expired）。
+  **静默锚 = `max(上次续期, 上次拍顶进度)`**（task-187 修正；`docs/quality/event-loop-stall-bound.md` §8.2）：
+  旧口径只看续期——主循环在转、仅心跳续期迟滞（瞬时失败重试退避）> intervalMs 时也代续期一次（无害但误报
+  「主线程静默 40s」）。进度即活性：拍顶 `notifyProgress` 到得了 worker ⇒ 主线程定时器能触发 ⇒ 不是卡死。
 - **宽限 = `2×TTL`**（`defaultFenceBackstopGraceMs`；生产 240s）是 worker 的**停续点**，不是围栏过期点：
   `now − lastProgressAt > graceMs` → 回传 `grace-exhausted` 一次并**停止代续期**；围栏再按 TTL 自然过期 →
   fail-closed 不降级。**可容忍卡顿 = 宽限 + TTL**（生产 240s+120s=**360s**；精确界：最后一次代续期落在
@@ -659,11 +662,17 @@ pre-fence 钩子注入 `delayMs` 慢启动，`tickMs 25`；daemon TTL 固定 30s
 - **兜底行**：`[fence-backstop] worker 代续期（主线程静默 Xms；宽限 Yms）：renewSeq=… expiresAt=ISO`；
   `主线程静默超宽限…`（error 级）；`worker 代续期瞬时失败 …`；`兜底缺席（主线程心跳照旧，task-178 行为）：…`；
   `锁文件镜像未随代续期刷新（renewSeq=…；锁缺失/他锁/IO 失败）——围栏权威仍是 daemon_kv…`（error 级，仅镜像失败时）。
+  **task-187**：前两行行尾附 ` 主线程最后活动位置=<段>@<ISO>（其后空档≈Kms）`——解卡后按触发条件 intervalMs
+  回看主线程位置戳环（拍内各同步段入口落戳，`engine/tools/activity-point.ts`）取最大空档前的戳；定位不到如实打
+  `未知（窗内无位置戳）`，不编位置。
 - **loop-lag 盲区**（`lifecycle/loop-lag.ts`，studio-dev-785 采样器抽取）：旧实现翻窗在前、记漂移在后——解卡首拍
   翻掉旧窗并清零，进程随即退出，**123–133s 卡顿没留一行**。现：**先记后翻**；单次漂移 > 10s **立刻**打
-  `[loop-lag] stall lagMs=N seq=M（…围栏续期同期停摆，见 fence-backstop）` 并自成一窗；停机行附 `loop-lag 窗 max / 最近卡顿`。
+  `[loop-lag] stall lagMs=N seq=M（…围栏续期同期停摆，见 fence-backstop）主线程最后活动位置=<段>@<ISO>（其后空档≈Kms）`
+  并自成一窗；停机行附 `loop-lag 窗 max / 最近卡顿`（位置后缀 task-187，同上条口径；未知同打「未知」）。
 - **healthz** 加法字段 `fence {ttlMs, renewCount, workerRenewCount, backstopReady, lastRenewedAt, ageMs, lateMs, graceExhausted}`
   （`backstopReady`=兜底 worker 已开库待命，false=拉起中或兜底缺席；不参与 ok 判定；旧探针忽略未知字段）。
+  **task-187** 加法字段 `loop.lastStall {ms, at, seq, point, pointAt, gapMs}`（最近一次 >10s 卡顿与其卡点段；
+  无卡顿不出现；`point=null`=窗内无位置戳；不参与 ok 判定）。
 
 ### 10.4 验证与变异
 - `packages/store/test/v2/fencing/writer-fence-renew-backstop.test.ts`（真实 SQLite＋真实 worker；主线程
@@ -677,6 +686,10 @@ pre-fence 钩子注入 `delayMs` 慢启动，`tickMs 25`；daemon TTL 固定 30s
   滞后行/代续期行/healthz 快照；**对照**：同一阻塞不接兜底 → `writer-fence-expired`（事故复现，证明绿来自兜底）。
 - `writer-fence-heartbeat-late.test.ts`（时钟注入 130s 跃迁：先 onLate 后续期/onError）、`loop-lag-sampler.test.ts`
   （130s 立刻 stall 行；先记后翻；dispose 守卫）。
+- **task-187**：backstop 用例 3b（TTL 60s／intervalMs 200ms，主线程只拍顶不续期 14 次 → 零代续期；回退只看续期 →
+  5 次代续期红）；`engine/activity-point.test.ts`（最大空档/末戳即卡点/无戳 undefined/环形 256/latestStall 三态；
+  去 ≥ 条件 → 红）；wiring 用例 1 加位置戳断言（去后缀 → 红）；`loop-lag-sampler` 5–6、`healthz-785` lastStall
+  加法字段；localfile 盘 I/O 移出主线程与消除口径见 `event-loop-stall-bound.md` §8.3–8.5。
 - 变异逐条转红后复原（sha256 核对）：worker 永不代续期（4 红）、去宽限（1 红）、loop-lag 回退先翻后记（1 红）、
   去 onLate（3 红）；返工：去 `stop()` 后迟到守卫（用例 6 红）、去 worker 侧镜像刷新（用例 7 红）。
 
