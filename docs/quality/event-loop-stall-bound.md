@@ -555,7 +555,7 @@ SOAK_FAIL 回滚。即生产那次后台复核本身 77.1s 跑完并 verified；
     也不能说有增益。**仅有「缺省关」这一保守处置可接受**：无增益证据就不开；且 A3 观察 `serve` 全目录慢 3.2×（112s vs 35s）
     并多拖红 1 条时序用例（`chain-full-verifier` 慢复核稳定性）——同属残留污染窗，仅作方向参考。要立「有／无增益」须制作人
     授权干净对照轮（先清残留、基线 healthz 连续 200 再起跑，两臂同形态同轮次）。
-  - A1b/A3 中 `seatbelt-company-roots` 2 条红＝执行会话文件沙箱拒写仓外兄弟目录（`EPERM mkdtemp /Volumes/BigDisk/.sn-787v4-*`），
+  - A1b/A3 中 `seatbelt-company-roots` 2 条红＝执行会话文件沙箱拒写仓外兄弟目录（`EPERM mkdtemp` 仓外兄弟目录），
     属环境、与隔离无关；serve 全目录其余 158/158 绿。
   - **中断纪律**：到点收车道时只杀 vitest main 会留孤儿 fork worker（main 已退、worker 仍在跑；12-03 实测残留 8 个、1 分钟负载
     25 持续 5 分钟以上，已按 pid 清理）。入口现起**独立进程组**：信号整组转发＋退出后有界回收（自测覆盖；win32 无 POSIX 进程组，
