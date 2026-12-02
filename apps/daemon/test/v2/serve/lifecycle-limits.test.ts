@@ -15,25 +15,39 @@
  *   6. runServe 开库（task-177，§9.2/§9.3）——无检查点库：开库**同步全量**并写回检查点（`[boot-timing] ledger`
  *      行 `mode=full`；横幅 `mode=full`）；boot kick 只走 delta、零后台全量（无「转入后台」行）；全程无「失败/超时」；
  *   7. runServe 开库遇有效检查点：开库只做 delta（`[boot-timing] ledger` 行 `mode=delta sinceSeq=N`；横幅 `mode=delta`），
- *      boot kick 起**后台全量复核恰好一次**（`转入后台（boot-reverify；预算=120000ms…`）、无失败行。
+ *      boot kick 起**后台全量复核恰好一次**（`转入后台（boot-reverify；预算=120000ms…`）、无失败行；
+ *   8. （task-205）runServe 返回后的**回看走 D12 只读打开**（`openLedgerReadonly`：不设 journal_mode、不迁移；句柄
+ *      `query_only=1`），并做 8 路并发 × 3 轮负载稳定性：每路返回即刻回看，不得 `database is locked`。
+ *
+ * 竞态（task-185 同类，docs/quality/event-loop-stall-bound.md §10）：runServe 返回时兜底 worker 是异步收口
+ * （`stop` 即发即忘），其连接作为末连接关闭时做 checkpoint 并短暂持**独占库文件锁**；此时若用读写 `openLedger`
+ * 回看，首条触盘语句 `PRAGMA journal_mode = WAL` 在 `busy_timeout` 生效之前（store driver 旧序）→ 重载下
+ * `database is locked`。处置：回看一律只读（只取读锁、等锁有界）；store driver `busy_timeout` 改为最先设。
+ * 两段 runServe 之间**落检查点是夹具写入**（不是回看），只读打不开，保留读写 `openLedger`——其竞态由 driver
+ * 顺序修复消除（store `readonly-open.test.ts` 用例 6 钉死）。
  *
  * 变异口径：去掉 env 范围校验 → 用例 2/3 转红；去掉 runServe 接线 → 用例 3/4 转红；
- * 开库改回缺省同步全量（不写检查点）→ 用例 6 转红；读取器不起 boot-reverify → 用例 7 转红。
+ * 开库改回缺省同步全量（不写检查点）→ 用例 6 转红；读取器不起 boot-reverify → 用例 7 转红；
+ * 回看改回读写 `openLedger`（去掉只读）→ 用例「回看走 D12 只读打开」转红（Result 形状不符 / `query_only=0`）。
  */
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_WRITER_LEASE_TTL_MS,
   defaultFenceRenewIntervalMs,
   openLedger,
+  openLedgerReadonly,
+  readEventsChainCheckpoint,
   readPersistedFence,
   verifyEventsChain,
   verifyEventsChainDelta,
   writerLeasePath,
   type EventsChainCheckpoint,
+  type ReadOnlyLedger,
 } from '@studio-next/store'
 import { runServe } from '../../../src/assembly/serve.ts'
 import {
@@ -110,6 +124,24 @@ function caught(fn: () => unknown): unknown {
     return err
   }
   return undefined
+}
+
+/**
+ * runServe 返回后的回看一律走 D12 只读打开（task-205）：不设 journal_mode、不迁移，只取读锁——不与仍在收口的兜底
+ * worker 连接抢锁；打开失败（含 `database is locked`）如实抛出。回读 `query_only=1`：D12 双保险，也钉住「回看不得
+ * 换成读写句柄」。用完即关。
+ */
+function openLookbackReadonly(dbPath: string): ReadOnlyLedger {
+  const opened = openLedgerReadonly(dbPath)
+  if (opened.kind !== 'ok') {
+    throw new Error(`只读回看台账失败：${String(opened.error.category)}/${String(opened.error.subcause)}：${String(opened.error.detail ?? '')}`)
+  }
+  const queryOnly = opened.value.db.prepare('PRAGMA query_only').get() as { query_only?: unknown } | undefined
+  if (queryOnly === undefined || Number(queryOnly.query_only) !== 1) {
+    opened.value.close()
+    throw new Error('只读回看句柄 query_only≠1（拒绝读写句柄冒充只读回看）')
+  }
+  return opened.value
 }
 
 describe('生命周期限值解析（task-178／175；docs/quality/writer-fencing.md §7.1/§7.3/§8）', () => {
@@ -270,11 +302,11 @@ describe('生命周期限值解析（task-178／175；docs/quality/writer-fencin
         '[serve] 生命周期限值：写者围栏 TTL=60000ms（来源=env；续期周期=20000ms）｜停机总超时=15000ms（来源=default；超时强退 exit=3）｜链全量校验预算=300000ms（来源=env；后台分批，超时不判链坏）',
       ])
       expect(existsSync(writerLeasePath(dbPath))).toBe(false)
-      const inspect = openLedger(dbPath)
+      const lookback = openLookbackReadonly(dbPath)
       try {
-        expect(readPersistedFence(inspect.db)).toMatchObject({ token: 1, ttlMs: 60_000, released: true })
+        expect(readPersistedFence(lookback.db)).toMatchObject({ token: 1, ttlMs: 60_000, released: true })
       } finally {
-        inspect.close()
+        lookback.close()
       }
     } finally {
       logSpy.mockRestore()
@@ -333,14 +365,15 @@ describe('生命周期限值解析（task-178／175；docs/quality/writer-fencin
       expect(out.filter((l) => l.includes('链全量校验转入后台'))).toEqual([])
       // 校验绝不判坏、绝不超时
       expect([...out, ...err].filter((l) => /链全量校验(失败|超时|晚到失败)|链检查点写入失败|链增量校验失败/.test(l))).toEqual([])
-      const inspect = openLedger(dbPath)
+      const lookback = openLookbackReadonly(dbPath)
       try {
-        const checkpoint = JSON.parse(String(inspect.kvGet(CHAIN_CHECKPOINT_KV))) as EventsChainCheckpoint
-        expect(checkpoint.events).toBeGreaterThanOrEqual(1)
+        const checkpoint = readEventsChainCheckpoint(lookback.db)
+        expect(checkpoint).toBeDefined()
+        expect((checkpoint as EventsChainCheckpoint).events).toBeGreaterThanOrEqual(1)
         // 检查点锚点与落盘链一致（开库时点的链尾；之后追加的事件归 delta）：自检查点起的 delta 校验通过
-        expect(() => verifyEventsChainDelta(inspect.db, checkpoint)).not.toThrow()
+        expect(() => verifyEventsChainDelta(lookback.db, checkpoint as EventsChainCheckpoint)).not.toThrow()
       } finally {
-        inspect.close()
+        lookback.close()
       }
     } finally {
       logSpy.mockRestore()
@@ -357,11 +390,13 @@ describe('生命周期限值解析（task-178／175；docs/quality/writer-fencin
       writeStopRequest(varDir, { id: 'chain-kick-seed-1', requestedAt: Date.now(), reason: 'chain-kick-seed' })
       const seeded = await runServe(configPath, { apiStart: false })
       expect(seeded.stopReason).toBe('stop-request')
-      const inspect = openLedger(dbPath)
+      // 夹具**写入**（落检查点，非回看）：只读打不开，保留读写打开；与兜底 worker 收口的锁竞态由 store driver
+      // busy_timeout 先于 journal_mode 消除（等锁而非 0ms 报错）
+      const seeder = openLedger(dbPath)
       try {
-        inspect.kvSet(CHAIN_CHECKPOINT_KV, JSON.stringify(verifyEventsChain(inspect.db)))
+        seeder.kvSet(CHAIN_CHECKPOINT_KV, JSON.stringify(verifyEventsChain(seeder.db)))
       } finally {
-        inspect.close()
+        seeder.close()
       }
       logSpy.mockClear()
       errSpy.mockClear()
@@ -381,6 +416,76 @@ describe('生命周期限值解析（task-178／175；docs/quality/writer-fencin
       expect(kicked[0]).toMatch(/^\[serve\] 链全量校验转入后台（boot-reverify；预算=120000ms，每批 1000 行、批间让出事件循环）/)
       // 复核是否在停机前跑完取决于事件循环是否轮转（本场景启动即停），不作断言；只钉不变量：绝不判坏、绝不超时
       expect([...out, ...err].filter((l) => /链全量校验(失败|超时|晚到失败)|链检查点写入失败|链增量校验失败/.test(l))).toEqual([])
+    } finally {
+      logSpy.mockRestore()
+      errSpy.mockRestore()
+    }
+  })
+  it('runServe 返回后回看走 D12 只读打开（task-205）：句柄 query_only=1；他连接仍开着（兜底 worker 收口形态）时回看即时成功', async () => {
+    const { varDir, dbPath, configPath } = await makeWorkspace()
+    writeStopRequest(varDir, { id: 'lookback-ro-1', requestedAt: Date.now(), reason: 'lookback-ro' })
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await runServe(configPath, { apiStart: false })
+      expect(res.stopReason).toBe('stop-request')
+      expect(existsSync(writerLeasePath(dbPath))).toBe(false)
+      // 模拟仍在收口的另一连接（本例再持 WAL 写锁）：只读回看只取读锁，既不等锁也不需要写锁
+      const lingering = new DatabaseSync(dbPath)
+      lingering.exec('BEGIN IMMEDIATE')
+      try {
+        const startedAt = performance.now()
+        const lookback = openLookbackReadonly(dbPath) // 内含 query_only=1 回读；改回读写 openLedger → 此处转红
+        try {
+          expect(readPersistedFence(lookback.db)).toMatchObject({ token: 1, ttlMs: 120_000, released: true })
+          const checkpoint = readEventsChainCheckpoint(lookback.db) as EventsChainCheckpoint | undefined
+          expect(checkpoint?.events ?? 0).toBeGreaterThanOrEqual(1)
+          expect(() => verifyEventsChainDelta(lookback.db, checkpoint as EventsChainCheckpoint)).not.toThrow()
+          // 读写面被引擎拒绝（D12：只读句柄不是「自律」，是引擎拒绝）
+          expect(() => lookback.db.prepare('DELETE FROM events').run()).toThrow(/readonly|read-only/i)
+        } finally {
+          lookback.close()
+        }
+        // 没有进入 busy 等待（busy_timeout=5000）：回看在写锁被占时仍即时完成
+        expect(performance.now() - startedAt).toBeLessThan(1_000)
+      } finally {
+        lingering.exec('ROLLBACK')
+        lingering.close()
+      }
+    } finally {
+      logSpy.mockRestore()
+      errSpy.mockRestore()
+    }
+  })
+
+  it('负载稳定性（task-205）：8 路并发 runServe × 3 轮，每路返回即刻只读回看——无 database is locked、围栏已释放、检查点已落', async () => {
+    const LANES = 8
+    const ROUNDS = 3
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      for (let round = 1; round <= ROUNDS; round++) {
+        const lanes = await Promise.all(Array.from({ length: LANES }, () => makeWorkspace()))
+        for (const [i, lane] of lanes.entries()) {
+          writeStopRequest(lane.varDir, { id: `load-${String(round)}-${String(i)}`, requestedAt: Date.now(), reason: 'load' })
+        }
+        const results = await Promise.all(lanes.map((lane) => runServe(lane.configPath, { apiStart: false })))
+        for (const [i, lane] of lanes.entries()) {
+          const where = `round=${String(round)} lane=${String(i)}`
+          expect(results[i]?.stopReason, where).toBe('stop-request')
+          expect(results[i]?.lastError, where).toBeUndefined()
+          expect(existsSync(writerLeasePath(lane.dbPath)), where).toBe(false)
+          // 只读回看：打开失败（含 database is locked）即抛 → 红；在其余 7 路仍可能收口的时刻回看
+          const lookback = openLookbackReadonly(lane.dbPath)
+          try {
+            expect(readPersistedFence(lookback.db), where).toMatchObject({ token: 1, released: true })
+            const checkpoint = readEventsChainCheckpoint(lookback.db) as EventsChainCheckpoint | undefined
+            expect(checkpoint?.events ?? 0, where).toBeGreaterThanOrEqual(1)
+          } finally {
+            lookback.close()
+          }
+        }
+      }
     } finally {
       logSpy.mockRestore()
       errSpy.mockRestore()

@@ -15,7 +15,9 @@
  *   4. 打开/读/写尝试前后主库文件字节不变、schema_version 与 sqlite_master 全列不变
  *      （不跑 DDL 的机械证据）；SQLite 只读 WAL 连接可能生成 -shm/-wal 引擎侧文件，
  *      本测试只锚**主库文件**（db 文件）不被创建/修改；
- *   5. 同进程两连接同读、close 幂等；两真实子进程同读且子进程写被拒。
+ *   5. 同进程两连接同读、close 幂等；两真实子进程同读且子进程写被拒；
+ *   6. （task-205）读写打开 `openSqlite` 的 `busy_timeout` 先于 `journal_mode`：他连接持独占库文件锁期间
+ *      新连接**等锁**成功（旧序首条触盘语句无 busy handler → 0ms `database is locked`）。
  */
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -26,7 +28,9 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { Worker } from 'node:worker_threads'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { openSqlite } from '../../src/driver.ts'
 import {
   currentVersion,
   LATEST_VERSION,
@@ -488,3 +492,63 @@ function runReadonlyChild(target: string): ChildReadonlyResult {
   }
   return JSON.parse(stdout.trim()) as ChildReadonlyResult
 }
+
+/**
+ * 真实 worker 持**独占库文件锁**（回滚日志模式的 BEGIN EXCLUSIVE；WAL 模式下 BEGIN EXCLUSIVE 不挡读者，故夹具
+ * 用新建库的缺省 delete 模式）：先报「已持锁」，收到 release 消息后延迟 delayMs 再释放——释放时刻与主线程
+ * 调度时延解耦（主线程随后同步阻塞在 openSqlite 内，不能靠定时器释放）。
+ */
+function startExclusiveHolder(target: string, delayMs: number): Worker {
+  return new Worker(
+    `
+    const { DatabaseSync } = require('node:sqlite')
+    const { parentPort, workerData } = require('node:worker_threads')
+    const h = new DatabaseSync(workerData.target)
+    h.exec('BEGIN EXCLUSIVE')
+    h.prepare('SELECT count(*) AS c FROM t').get()
+    parentPort.postMessage('held')
+    parentPort.on('message', (msg) => {
+      if (msg !== 'release') return
+      setTimeout(() => {
+        h.exec('COMMIT')
+        h.close()
+        parentPort.postMessage('released')
+      }, workerData.delayMs)
+    })
+    `,
+    { eval: true, workerData: { target, delayMs } },
+  )
+}
+
+describe('openSqlite PRAGMA 顺序（task-205；busy_timeout 先于 journal_mode）', () => {
+  it('他连接持独占库文件锁期间打开：等锁（≥ holder 释放点）后成功，而不是立即 database is locked', async () => {
+    const target = path.join(root, 'rw-pragma-order.sqlite')
+    const creator = new DatabaseSync(target)
+    creator.exec('CREATE TABLE t(x)')
+    creator.close()
+    const holder = startExclusiveHolder(target, 150)
+    try {
+      await new Promise<void>((resolve, reject) => {
+        holder.once('message', (msg) => (msg === 'held' ? resolve() : reject(new Error(`holder 意外消息：${String(msg)}`))))
+        holder.once('error', reject)
+      })
+      holder.postMessage('release')
+      // 旧序（journal_mode 先、busy_timeout 后）：journal_mode=WAL 是首条触盘语句、无 busy handler → 此处 0ms 抛错
+      const startedAt = performance.now()
+      const db = openSqlite(target)
+      const elapsedMs = performance.now() - startedAt
+      try {
+        expect(db.prepare('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' })
+        expect(db.prepare('PRAGMA busy_timeout').get()).toEqual({ timeout: 5000 })
+        expect(db.prepare('SELECT count(*) AS c FROM t').get()).toEqual({ c: 0 })
+      } finally {
+        db.close()
+      }
+      // 确实等了锁（holder 在 release 后 150ms 才放锁），不是碰巧晚到；busy_timeout=5000 ≫ 150ms → 不超时
+      expect(elapsedMs).toBeGreaterThanOrEqual(100)
+      expect(elapsedMs).toBeLessThan(5_000)
+    } finally {
+      await holder.terminate()
+    }
+  })
+})

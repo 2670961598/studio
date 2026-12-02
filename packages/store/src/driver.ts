@@ -17,21 +17,27 @@
  * 换引擎时只改本文件的 open()，DDL/语句不感知（语句本身是标准 SQL）。
  *
  * PRAGMA 对齐（骨架 TODO「WAL、busy_timeout、PRAGMA 对齐」落地）：
- *   journal_mode=WAL（单写多读）｜ synchronous=NORMAL（WAL 常规搭档）｜
- *   foreign_keys=ON（v1 三表暂无 FK，先对齐开关不留暗默）｜ busy_timeout=5000ms。
+ *   busy_timeout=5000ms（**必须最先**，见 openSqlite）｜ journal_mode=WAL（单写多读）｜
+ *   synchronous=NORMAL（WAL 常规搭档）｜ foreign_keys=ON（v1 三表暂无 FK，先对齐开关不留暗默）。
  */
 import { DatabaseSync } from 'node:sqlite'
 
 /**
  * 打开（或创建）SQLite 台账库文件，并对齐 PRAGMA。
  * path 为文件路径（测试/演习一律真文件，不用 :memory:——重建演习要真文件）。
+ *
+ * `busy_timeout` 必须在 `journal_mode` 之前（task-205，docs/quality/event-loop-stall-bound.md §10）：
+ * 新连接的 busy handler 缺省为 0，`PRAGMA journal_mode = WAL` 是**第一条触盘语句**（读库头判 WAL、必要时升
+ * 独占锁转换）——若此刻另一连接正持独占库文件锁（如「末连接关闭时 checkpoint」窗口：兜底 worker 异步收口），
+ * 旧序立即 `database is locked`（0ms，实测）；`busy_timeout` 是纯连接级设置不触盘，先设它即可让首条触盘语句
+ * 等锁（实测 150ms 窗口 → 246ms 成功）。迁移在两者之后执行，顺序不变；被真卡住时仍 fail-closed（等满后抛错）。
  */
 export function openSqlite(path: string): DatabaseSync {
   const db = new DatabaseSync(path)
+  db.exec('PRAGMA busy_timeout = 5000')
   db.exec('PRAGMA journal_mode = WAL')
   db.exec('PRAGMA synchronous = NORMAL')
   db.exec('PRAGMA foreign_keys = ON')
-  db.exec('PRAGMA busy_timeout = 5000')
   return db
 }
 

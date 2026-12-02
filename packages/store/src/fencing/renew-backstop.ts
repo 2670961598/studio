@@ -106,8 +106,13 @@ export interface WriterFenceRenewBackstop {
   notifyRenewed(at: number): void
   /** 主循环拍边界调用：宽限计时与静默判定均以此为准（主线程还活着、还在推进；task-187） */
   notifyProgress(at: number): void
-  /** 幂等停 worker（不拖住进程退出） */
-  stop(): void
+  /**
+   * 幂等停 worker（task-205 加法：返回退出确认）。resolve(true)＝worker 已退出（其独立连接已关）；超过
+   * `stopTimeoutMs` 仍未退出 resolve(false)（如卡在 busy 等待）。**从不 reject**；不 await 即原「即发即忘」语义
+   * （worker 已 unref，不拖住进程退出）；同进程内随后要重开库（测试回看、CLI）可 `await stop()` 确认连接已关，
+   * 不与末连接关闭时的 checkpoint 独占锁相撞。重复调用返回同一 Promise。
+   */
+  stop(): Promise<boolean>
   stats(): WriterFenceRenewBackstopStats
 }
 
@@ -133,6 +138,8 @@ export interface WriterFenceRenewBackstopOptions {
   onError?: (err: Error) => void
   /** worker 基础设施失败（非围栏裁决）：兜底缺席，主线程心跳照旧 */
   onInfra?: (message: string) => void
+  /** stop() 等待 worker 退出的上限（缺省 6000ms：覆盖 worker 一次 busy 等待 5000ms＋关库；到点 resolve(false)，不 reject） */
+  readonly stopTimeoutMs?: number
 }
 
 /** 主线程侧：拉起兜底 worker 并维护消息面；返回控制器（notifyRenewed／notifyProgress／stop／stats） */
@@ -150,6 +157,8 @@ export function startWriterFenceRenewBackstop(opts: WriterFenceRenewBackstopOpti
   let worker: Worker
   let stats: WriterFenceRenewBackstopStats = { ready: false, workerRenewCount: 0, lastWorkerRenewAt: null, graceExhausted: false }
   let stoppedByUs = false
+  let exited = false
+  let stopping: Promise<boolean> | undefined
   try {
     worker = new Worker(new URL('./renew-backstop.ts', import.meta.url), { workerData: input })
   } catch (err) {
@@ -157,8 +166,8 @@ export function startWriterFenceRenewBackstop(opts: WriterFenceRenewBackstopOpti
     return idleController()
   }
   worker.unref()
-  const stop = (): void => {
-    if (stoppedByUs) return
+  const stop = (): Promise<boolean> => {
+    if (stopping) return stopping
     stoppedByUs = true
     try {
       worker.postMessage({ type: 'stop' } satisfies MainToWorker)
@@ -166,6 +175,19 @@ export function startWriterFenceRenewBackstop(opts: WriterFenceRenewBackstopOpti
       // worker 已退出
     }
     worker.unref()
+    stopping = new Promise<boolean>((resolve) => {
+      if (exited) {
+        resolve(true)
+        return
+      }
+      const timer = setTimeout(() => resolve(false), opts.stopTimeoutMs ?? 6_000)
+      timer.unref?.() // 不拖住进程退出（与 worker.unref 同口径）
+      worker.once('exit', () => {
+        clearTimeout(timer)
+        resolve(true)
+      })
+    })
+    return stopping
   }
   worker.on('message', (msg: WorkerToMain) => {
     switch (msg.type) {
@@ -204,6 +226,7 @@ export function startWriterFenceRenewBackstop(opts: WriterFenceRenewBackstopOpti
     opts.onInfra?.(`围栏兜底 worker 异常退出：${err instanceof Error ? err.message : String(err)}`)
   })
   worker.on('exit', (code) => {
+    exited = true
     if (!stoppedByUs) opts.onInfra?.(`围栏兜底 worker 意外退出（code=${String(code)}）：兜底缺席，主线程心跳照旧`)
   })
   const post = (msg: MainToWorker): void => {
@@ -229,7 +252,7 @@ function idleController(): WriterFenceRenewBackstop {
   return {
     notifyRenewed: () => {},
     notifyProgress: () => {},
-    stop: () => {},
+    stop: () => Promise.resolve(true), // 无 worker 可等：视为已退出
     stats: () => ({ ready: false, workerRenewCount: 0, lastWorkerRenewAt: null, graceExhausted: false }),
   }
 }

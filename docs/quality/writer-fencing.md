@@ -703,3 +703,25 @@ pre-fence 钩子注入 `delayMs` 慢启动，`tickMs 25`；daemon TTL 固定 30s
 都从持久态重新采纳，`ledger-guard.ts`）——短 TTL 会漏进主线程恢复后的首次续期（40s 心跳 > 10s TTL → 解卡即
 自停，正是本事故类）；要安全实现必须改 `renewWriterFence` 判据（单源/安全面），超出本单范围。360s 只在
 guardian 缺席时才有意义，且过期更晚仍是 fail-closed（`daemon_kv` 未过期 + pid 活 → 启动者一律被拒）。
+
+### 10.6 `stop()` 退出确认（task-205 P2，加法）与收口边界登记
+- **改动（加法，不改 daemon 调用点语义）**：`WriterFenceRenewBackstop.stop()` 由 `void` 改为 `Promise<boolean>`——
+  resolve(true)＝worker **已退出**（其独立连接已关）；超 `stopTimeoutMs`（缺省 6000ms，覆盖一次 busy 等待 5000ms＋关库）
+  仍未退出 resolve(false)；**从不 reject**；重复调用返回同一 Promise；`idleController`（无 worker）直接 resolve(true)。
+  不 await 即原「即发即忘」语义（worker 与定时器均 `unref`，不拖住进程退出）——`run.ts` 三处停机调用点
+  （启动失败／`stop()`／restart-exit）**本单未改、未 await**，停机时序不变。
+- **为何加**：`stop` 即发即忘 ⇒ 主线程不知道 worker 连接何时关。worker 作为末连接 `close()` 时做 checkpoint，短暂持
+  独占库文件锁；同进程内随即重开库（测试回看、CLI）会与之相撞（task-185／task-205 锁竞态类，见
+  `event-loop-stall-bound.md` §10）。`await stop()` 给调用方一个**确定性**确认面，取代测试里的 `sleep` 等待。
+- **验证**：backstop 用例 8——主线程先关库，`stop()` resolve(true) 后 `-wal`/`-shm` 已被 worker 的末连接关闭清掉
+  （只读连接关库不删 WAL，故「删了」⇒  worker 读写连接已关）；幂等同一 Promise。**变异「stop 不确认」**（resolve 后不
+  等 `exit`）→ 用例 8 红（`-wal` 仍在：`expected true to be false`），复原 sha256 核对。
+- **是否在停机路径 `await stop()`——留 proposer 裁定（本单不改）**：收益＝关掉「锁文件镜像 rename 与主线程删锁」的微秒级
+  TOCTOU、停机后不再有迟到的 `ready` 行；代价＝停机多等一次 worker 收口（待命态毫秒级；worker 卡 busy 时最坏
+  `stopTimeoutMs` 6s，仍在停机总超时 15s 内），且 `run.ts` 已在 600 行尺寸线上、三处调用点为同步形态。
+  若采纳：`stopRuntime` 内 `ledger.close()` 之前 `await fenceBackstop?.backstop.stop()`（只改 `withShutdownDeadline` 那一处即可覆盖
+  优雅停机；启动失败／restart-exit 两处随后退出进程，worker 已 unref）。
+- **已登记边界（不改）**：① `stoppedByUs` 只守 `failed`/`infra`/`exit`/`post`；迟到的 `ready`／`worker-renewed`／
+  `grace-exhausted`／`transient` 仍会回调——实测停机后仍可能打印「worker 就位」行（观测噪声，无事实影响；围栏写有
+  released 事务闸）。② 锁文件镜像 rename 与主线程删锁的微秒级 TOCTOU 仍在（生产由下一进程 pid 死亡接管；同进程连续
+  启动靠 `await stop()` 关窗）。③ 用例 7 的 `sleep(150)` 仍保留（可后续换为 `await stop()`，本单不动既有用例）。

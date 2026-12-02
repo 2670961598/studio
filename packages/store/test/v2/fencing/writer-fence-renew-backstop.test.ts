@@ -351,4 +351,30 @@ describe('writer-fence-renew-backstop', () => {
     writer.close()
     expect(existsSync(lockPath)).toBe(false)
   })
+  it('8. stop() 返回退出确认（task-205）：resolve(true) 时 worker 已退出、其独立连接已关（末连接关闭 → checkpoint 清 -wal/-shm）；幂等同一 Promise', async () => {
+    const writer = openLedgerWriter(dbPath, 'daemon:backstop-test', { ttlMs: TTL_MS })
+    cleanups.push(() => writer.close())
+    const grant = writer.writerFence.currentGrant()
+    const backstop = startWriterFenceRenewBackstop({
+      dbPath,
+      expected: { fenceToken: grant.token, leaseId: grant.leaseId },
+      ttlMs: TTL_MS,
+      intervalMs: INTERVAL_MS,
+      graceMs: 5_000,
+    })
+    cleanups.push(() => void backstop.stop())
+    await awaitReady(writer, backstop)
+    freshFence(writer, backstop)
+    // 主线程先关库（= 停机收口 ledger.close()）：此刻 worker 是唯一连接 → 它关库时会 checkpoint 并删 WAL/SHM
+    writer.close()
+    expect(existsSync(`${dbPath}-wal`)).toBe(true) // worker 仍连着：WAL 未清
+    const first = backstop.stop()
+    expect(backstop.stop()).toBe(first) // 幂等：重复调用同一 Promise
+    const startedAt = Date.now()
+    await expect(first).resolves.toBe(true) // 从不 reject
+    expect(Date.now() - startedAt).toBeLessThan(3_000) // 待命中 worker 收 stop 即关库退出（缺省上限 6000ms 之内）
+    // 退出确认的机械证据：worker 的读写连接作为末连接关闭 → checkpoint 完成、WAL/SHM 已删（只读连接关库不删，见 readonly-open）
+    expect(existsSync(`${dbPath}-wal`)).toBe(false)
+    expect(existsSync(`${dbPath}-shm`)).toBe(false)
+  })
 })

@@ -467,3 +467,50 @@ SOAK_FAIL 回滚。即生产那次后台复核本身 77.1s 跑完并 verified；
   `ledger.close()` → runServe 返回、`index.ts` 置 exitCode 自然退出；重启编排器同走 `stop()` 后退出。worker 已 `unref`，
   僵尸不拖住进程。未逐层加断言钉死该链（engine.ts 停机路径未在本单逐行追），若日后出现「dispose 后同进程复用队列」的
   调用形态，须改为「闸保持到 worker 退出」。
+
+## 10. runServe 返回后的回看锁竞态：回看走 D12 只读打开 ＋ driver `busy_timeout` 先行（task-205 P2；task-185 同类）
+
+### 10.1 现场与机制（实测）
+- task-185 `writer-fence-boot.test.ts` 8 路并发重载 4/40 红的同类面：`lifecycle-limits.test.ts` 三处 runServe 返回后用
+  **读写** `openLedger` 开库（两处回看、一处落检查点夹具写入）。
+- 机制：① 兜底 worker `stop()` 即发即忘，其连接作为**末连接**关闭时 checkpoint，短暂持**独占库文件锁**；② 旧序 `openSqlite`
+  里 `PRAGMA journal_mode = WAL` 是新连接**首条触盘语句**，而新连接 busy handler 缺省 0 ⇒ 0ms 即 `database is locked`。
+- 探针更正：`journal_mode=WAL` 在已是 WAL 的库上**不**被 `BEGIN IMMEDIATE/EXCLUSIVE`（WAL 写锁持有者）阻挡，只有真独占库
+  文件锁才挡；`busy_timeout` 是连接级设置不触盘，**先设它**首条触盘语句即可等锁（150ms 锁窗 → 246ms 成功）。
+  只读打开 `query_only`→`busy_timeout`→回读 均不触盘，首条触盘语句本就在 busy 保护下。busy 等待耗时实测 ≈3.3×
+  `busy_timeout`（语句内多次锁尝试）。
+
+### 10.2 处置
+1. **回看一律 D12 只读打开**（`openLedgerReadonly`：不设 journal_mode、不迁移、只取读锁）；用例内回读句柄
+   `query_only=1`，拒绝读写句柄冒充。`lifecycle-limits` L273（围栏）/L336（检查点＋delta）两处改只读。
+2. **`packages/store/src/driver.ts` `openSqlite` 顺序**：`busy_timeout=5000` 移到最前，其余三条与 `migrate()` 相对顺序不变。
+3. **如实偏差**：两段 runServe 之间**落检查点是夹具写入**（`kvSet`，非回看），只读打不开 ⇒ 保留读写 `openLedger`，
+   其竞态由第 2 条消除。与提案字面「三处全只读」不同，已在用例内注释与本节登记。
+4. `stop()` 退出确认（加法；daemon 调用点语义未变）→ `writer-fencing.md` §10.6。
+
+### 10.3 启动／迁移窗口评估（调序影响）
+- `migrate()` 仍在四条 PRAGMA 之后执行，位置不变；变化只是**首条触盘语句从「不等锁」变「等锁 ≤5s」**。被真独占锁卡住时：
+  旧序 0ms 抛错，新序等锁后仍 fail-closed 抛同一错误（更晚；实测 busy 等待 ≈3.3×，最坏 ≈16s 才抛）。
+- daemon 启动 `openLedgerWriter` 先取写者租约（锁文件）再开库，无第二写者；合法连接中只有「末连接 checkpoint」
+  与 `locking_mode=EXCLUSIVE` 持有者会持独占库文件锁，备份 worker（`VACUUM INTO` 只读事务）不挡。guardian 启动宽限
+  ≥240s ≫ 16s。结论：无新增启动风险，代价是真卡住时报错更晚（仍在宽限内）。
+
+### 10.4 测试与变异口径（无 skip／retry）
+- store `readonly-open.test.ts` 用例 6：真实 worker 以回滚日志模式夹具持 `BEGIN EXCLUSIVE`，收到 release 后 150ms 放锁 →
+  `openSqlite` 等锁成功且耗时 ≥100ms。**变异「顺序反转」→ 红**（`database is locked`）。
+- daemon `lifecycle-limits.test.ts`：「回看走 D12 只读打开」（`query_only=1`、写被引擎拒、他连接持写锁时 <1s 完成）＋
+  「8 路并发 runServe × 3 轮，每路返回即刻只读回看」（≈3.3s）。**变异「去掉只读」（读写冒充）→ 4 用例红**（`query_only≠1`）。
+- store backstop 用例 8：`stop()` 退出确认；**变异「stop 不确认」→ 红**。
+- 三条变异逐条转红后复原，sha256 前后一致。负载实测结果见 §10.5。
+
+### 10.5 已登记限制
+- **外层 8 路并发 × 3 轮（24 车道，`lifecycle-limits`＋`writer-fence-boot` 同进程串跑）**：本单范围 `lifecycle-limits`
+  13/13 全绿、24 份日志**零**真实 `database is locked`。但同车道邻件 `writer-fence-boot` 的两条 task-174 **TTL 时序**用例
+  24/24 红（`STALL/writer-fence-expired`、过期 ≈1.2s；非锁错误）。**对照归因**：同 8 路负载只跑 `writer-fence-boot`
+  → 16/16 车道 3/3 全绿；即红来自本单新增进程内 8 路负载用例与外层 8 路**叠加**（≈64 个并发 runServe，CPU 饥饿把
+  task-174 的同步启动段拖过其 TTL=3s 余量——该件头部已登记对 8 路重载敏感），**不是** driver 调序／只读回看所致。
+- **风险登记（留 proposer）**：进程内 8 路 × 3 轮负载用例（单跑 ≈3.3s，叠加负载下 ≈52s）与 TTL 时序邻件**同池并行**时
+  可能再次饿死对方；`verify:v2` 常规并行度下量级 ≈ 对照场景（已绿），但未在 CI 实机验证。备选：该用例独占池／降为
+  2 轮／抬 task-174 TTL 余量（属判据变更，提案流）。
+- 并发负载用例是**概率性**证据（竞态形态）；确定性证据＝`query_only` 回读（只读）＋ store 顺序用例（driver）。
+- 落检查点夹具写入仍是读写打开，依赖 driver 顺序修复；兜底 worker 收口在 daemon 内仍即发即忘（`writer-fencing.md` §10.6）。
