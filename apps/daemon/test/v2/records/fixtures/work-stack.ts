@@ -19,7 +19,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { createRegistry } from '@studio-next/adapters'
-import type { EventRecord, ExecutorAdapter, FlowPlatform, IssueRecord, TaskBrief, TicketId } from '@studio-next/contract'
+import type { EventRecord, ExecutorAdapter, FlowPlatform, IssueRecord, PersonRef, TaskBrief, TicketId } from '@studio-next/contract'
 import { openLedger, type Ledger } from '@studio-next/store'
 import { createEngine, ENGINE_CONFIG_DEFAULTS, type Engine, type EngineConfig, type EngineSignatureDraft, type TickReport } from '../../../../src/engine/engine.ts'
 import type { RecordWirePort } from '../../../../src/engine/records/index.ts'
@@ -75,6 +75,8 @@ export async function createWorkStack(
     readonly gate?: { readonly gateRunner: GateRunner; readonly reverifyGate?: GateRunner }
     /** 执行体 launch 计数钩子（模型调用次数断言面；缺省不挂） */
     readonly onLaunch?: (task: TaskBrief) => void
+    /** 在册名册覆盖（task-202 D0 追加面：多员工/别名名册；缺省＝DEMO_SNAPSHOT.people，既有用例口径不变） */
+    readonly people?: readonly PersonRef[]
   } = {},
 ): Promise<WorkTestStack> {
   const root = await mkdtemp(path.join(tmpdir(), `sn-work-${label}-`))
@@ -110,6 +112,7 @@ interface StackParts {
     readonly recordsOf?: RecordWireFactory
     readonly signature?: EngineSignatureDraft
     readonly harvestRecordsOf?: (ledger: Ledger) => HarvestRecordSink
+    readonly people?: readonly PersonRef[]
   } & StackInjection
 }
 
@@ -150,7 +153,7 @@ function buildEngine(parts: StackParts): { engine: Engine; adapter: ExecutorAdap
       stallAfterMs: 60_000,
       ...overrides,
     },
-    people: DEMO_SNAPSHOT.people,
+    people: extra.people ?? DEMO_SNAPSHOT.people,
   })
   return { engine, adapter }
 }

@@ -7,10 +7,17 @@
  *   - 功能类 CLOSE 前验收闸：无 pass/waived 结论→HOLD（enforce）/告警（observe）；
  *   - 验收结论留痕复用既有事件词 `APPROVE`（note `ACCEPTANCE;status=...`），不新增事件词。
  * 默认 observe（提案 §7：先观察后强制）；daemon.yaml `acceptanceEnforce: off|observe|enforce` 切换。
+ *
+ * D0（task-202 评审 F1(a)；2026-12-02）：CLOSE 闸对**通过口径**结论（pass|waived）增「验收人须具名且
+ * 非交付者」——与 merge push 闸（R7）同一判定函数（./identity.ts），自批/别名自批/匿名词/空串的结论
+ * **不作 CLOSE 依据**：enforce HOLD、observe/legacy 告警放行（沿既有模式语义，不静默通过）。
+ * 不改四要件/报告类豁免/存量线/status 判据；`--by` 仍为自报串——冒名（F1(b)）无凭据不可判，不在
+ * 本单（凭据通道另提案：task-202 r2 §2.7／待裁 ③）。
  */
 import type { EventRecord, IssueRecord, TicketId } from '@studio-next/contract'
 import type { Ledger, ShadowKvLedgerLike } from '@studio-next/store'
 import { recordAcceptanceShadow, type AcceptReleaseShadowMode } from '../accept-release/shadow.ts'
+import { judgeVerifierIndependence, type PersonIdentityRef } from './identity.ts'
 
 export type AcceptanceEnforcement = 'off' | 'observe' | 'enforce'
 export type AcceptanceStatus = 'pass' | 'return' | 'need-evidence' | 'waived'
@@ -151,11 +158,24 @@ export interface AcceptanceGateConfig {
   readonly company: string
   /** 告警去重集（ticket+kind；进程内） */
   readonly warned?: Set<string>
+  /**
+   * 在册名册 thunk（D0）：CLOSE 闸同一人判定经名册归并 login/唯一 name/aliases（热替换经 thunk 取活值，
+   * L1 热载后零重绑）；缺省＝只比归一化串（id 字面/大小写/@ 前缀）。
+   */
+  readonly people?: (() => readonly PersonIdentityRef[] | undefined) | undefined
 }
 
 export interface AcceptanceGateResult {
   readonly allow: boolean
-  readonly kind: 'ok' | 'legacy' | 'observe-missing' | 'blocked-missing' | 'blocked-no-decision' | 'blocked-return'
+  readonly kind:
+    | 'ok'
+    | 'legacy'
+    | 'observe-missing'
+    | 'observe-independence'
+    | 'blocked-missing'
+    | 'blocked-no-decision'
+    | 'blocked-return'
+    | 'blocked-independence'
   readonly note?: string | undefined
 }
 
@@ -187,21 +207,62 @@ export function evaluateDispatchAcceptance(cfg: AcceptanceGateConfig, issue: Iss
   return { allow: false, kind: 'blocked-missing', note: `ACCEPTANCE_BLOCKED;ticket=${issue.id};${result.detail}（enforce：缺验收标准拒派——task-39）` }
 }
 
-/** CLOSE 前验收：功能类需 pass/waived 结论；return/need-evidence/缺失 → enforce HOLD，observe/legacy 告警放行 */
+/**
+ * 交付者候选集（CLOSE 闸同一人判定的对手方，D0）：该单**全部**工时单 person_id ∪ 平台 assignee。
+ * 取全部而非末位——任一 attempt 的施工者都算交付者（验者不得为本单任何施工者；比 R7 只比合并跑
+ * 本人更严，fail-closed）。两者皆无＝交付者不可判：只余匿名/具名判定（同 R7 deliverer 为空语义）。
+ */
+function deliverersOf(cfg: AcceptanceGateConfig, issue: IssueRecord): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const add = (value: string | undefined): void => {
+    if (value === undefined) return
+    const trimmed = value.trim()
+    if (trimmed !== '' && !seen.has(trimmed)) {
+      seen.add(trimmed)
+      out.push(trimmed)
+    }
+  }
+  add(issue.assignee)
+  for (const record of cfg.ledger.listWorkRecords({ issue: issue.id })) add(record.person_id)
+  return out
+}
+
+/** note 内联主体串净化（ESCALATE note 以 `;` 分隔字段——自报 by 不得注入/截断字段） */
+function noteActor(value: string): string {
+  return value.replace(/[;\r\n]/g, ',')
+}
+
+/**
+ * CLOSE 前验收：功能类需 pass/waived 结论；return/need-evidence/缺失 → enforce HOLD，observe/legacy 告警放行。
+ * D0：通过口径结论还须验收人**具名且非交付者**（judgeVerifierIndependence，与 R7 同函数）——否则该结论
+ * 不作 CLOSE 依据：enforce `blocked-independence`（HOLD），observe `observe-independence`／legacy 告警放行。
+ */
 export function evaluateCloseAcceptance(cfg: AcceptanceGateConfig, issue: IssueRecord): AcceptanceGateResult {
   const jobType = scheduledJobTypeOf(cfg, issue.id)
   if (cfg.mode === 'off' || !isFunctionalIssue(issue, jobType)) return { allow: true, kind: 'ok' }
   const events = cfg.ledger.queryEvents({ issue: issue.id })
   const decision = acceptanceDecisionOf(events)
-  if (decision !== undefined && PASSING.has(decision.status)) return { allow: true, kind: 'ok' }
+  const passing = decision !== undefined && PASSING.has(decision.status)
+  const independence = passing
+    ? judgeVerifierIndependence({ by: decision.by, deliverers: deliverersOf(cfg, issue), people: cfg.people?.() })
+    : undefined
+  if (passing && independence?.ok) return { allow: true, kind: 'ok' }
   const leg = legacyOf(cfg, issue.id)
   const status = decision === undefined ? 'missing' : decision.status
-  const note = `ACCEPTANCE_HOLD;ticket=${issue.id};status=${status};mode=close;${leg.legacy ? 'legacy=true;' : ''}（task-39：功能类 CLOSE 前需 pass/waived+证据）`
+  const rejected = independence !== undefined && !independence.ok
+  const independenceNote = rejected
+    ? `independence=${independence.code};by=${independence.by === '' ? 'empty' : noteActor(independence.by)}${independence.code === 'self-approved' ? `;deliverer=${noteActor(independence.deliverer)}` : ''};`
+    : ''
+  const note = `ACCEPTANCE_HOLD;ticket=${issue.id};status=${status};mode=close;${independenceNote}${leg.legacy ? 'legacy=true;' : ''}（task-39：功能类 CLOSE 前需 pass/waived+证据${rejected ? '；验收人须具名且非交付者（D0/task-202 F1a）' : ''}）`
   // F1（task-43）：legacy 判断必须在 enforce blocked-return 之前——存量单已有 return/need-evidence/
-  // 缺结论都不得阻塞 CLOSE（只告警）；新单 enforce 语义不变。
+  // 缺结论都不得阻塞 CLOSE（只告警）；新单 enforce 语义不变。（D0 独立性同此：legacy 只告警）
   if (leg.legacy) return { allow: true, kind: 'legacy', note: warnOnce(cfg, `${issue.id}|close`) ? note : undefined }
+  if (rejected && cfg.mode === 'enforce') return { allow: false, kind: 'blocked-independence', note }
   if (decision !== undefined && !PASSING.has(decision.status) && cfg.mode === 'enforce') return { allow: false, kind: 'blocked-return', note }
-  if (cfg.mode === 'observe') return { allow: true, kind: 'observe-missing', note: warnOnce(cfg, `${issue.id}|close`) ? note : undefined }
+  if (cfg.mode === 'observe') {
+    return { allow: true, kind: rejected ? 'observe-independence' : 'observe-missing', note: warnOnce(cfg, `${issue.id}|close`) ? note : undefined }
+  }
   return { allow: false, kind: 'blocked-no-decision', note }
 }
 

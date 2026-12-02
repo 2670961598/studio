@@ -12,12 +12,20 @@
  *       4. `deps.git.push` 失败时严禁迁已交付、严禁落 MERGE（落 `MERGE_PUSH_FAILED` 审计）。
  *
  * 纪律：不新增事件词（审计复用既有 ESCALATE）；不改契约包。
+ * 身份判定（匿名/系统主体词表、同一人归并）不在本件——`acceptance/identity.ts` 唯一实现，
+ * CLOSE 验收闸（task-202 D0）与本闸共用；本闸语义不变。
  */
 import path from 'node:path'
 import type { EventRecord, IssueRecord, ResultStats, TicketId } from '@studio-next/contract'
 import { flowAnchors } from '@studio-next/core'
 import type { Ledger } from '@studio-next/store'
 import { acceptanceDecisionOf } from '../acceptance/index.ts'
+import {
+  isNamedHumanActor,
+  isSamePersonActor,
+  judgeVerifierIndependence,
+  type PersonIdentityRef,
+} from '../acceptance/identity.ts'
 import { recordMergeShadow } from '../accept-release/shadow.ts'
 import { writeThroughHarvestUsage } from '../cost-guard/harvest.ts'
 import { removeInstructions } from '../instructions-store.ts'
@@ -29,15 +37,9 @@ import type { MergeRunHost } from './merge-run.ts'
 /** R7 显式跳过白名单环境变量（逗号/分号分隔具名主体；缺省空=一律拒绝） */
 export const MERGE_ACCEPTANCE_SKIP_WHITELIST_ENV = 'STUDIO_MERGE_ACCEPTANCE_SKIP_WHITELIST'
 
-const ANONYMOUS_ACTORS: ReadonlySet<string> = new Set([
-  'daemon',
-  'system',
-  'unknown',
-  'anonymous',
-  'auto',
-  'bot',
-  '*',
-])
+// 身份归一/同一人/匿名判定原在 R7 内联——task-202 D0 抽至 acceptance/identity.ts（语义逐字不变），
+// CLOSE 验收闸共用同一判定；本件保留原导出面（既有引用零改）。
+export { isSamePersonActor, type PersonIdentityRef }
 
 export interface MergeExplicitSkipRequest {
   readonly actor: string
@@ -65,69 +67,6 @@ export type MergePushGateVerdict =
         | 'r7-skip-reason-required'
       readonly detail: string
     }
-
-function isNamedHumanActor(actor: string): boolean {
-  const trimmed = actor.trim()
-  return trimmed !== '' && !ANONYMOUS_ACTORS.has(trimmed.toLowerCase())
-}
-
-/** 人员身份最小投影（PersonRef 结构子集 + 可选别名，供 R7 同一人判定） */
-export interface PersonIdentityRef {
-  readonly id: string
-  readonly login?: string | undefined
-  readonly name?: string | undefined
-  readonly aliases?: readonly string[] | undefined
-}
-
-function normalizeIdentityToken(raw: string): string {
-  return raw.trim().replace(/^@+/, '').toLowerCase()
-}
-
-function identityTokensOf(person: PersonIdentityRef): Set<string> {
-  const tokens = new Set<string>()
-  const add = (value: string | undefined): void => {
-    if (value === undefined) return
-    const norm = normalizeIdentityToken(value)
-    if (norm !== '') tokens.add(norm)
-  }
-  add(person.id)
-  add(person.login)
-  add(person.name)
-  if (person.aliases !== undefined) {
-    for (const alias of person.aliases) add(alias)
-  }
-  return tokens
-}
-
-function resolvePersonIdentity(actor: string, people: readonly PersonIdentityRef[]): PersonIdentityRef | undefined {
-  const norm = normalizeIdentityToken(actor)
-  if (norm === '') return undefined
-  const byIdOrLogin = people.find(
-    (p) => normalizeIdentityToken(p.id) === norm || (p.login !== undefined && normalizeIdentityToken(p.login) === norm),
-  )
-  if (byIdOrLogin !== undefined) return byIdOrLogin
-  const byAlias = people.find((p) => p.aliases?.some((a) => normalizeIdentityToken(a) === norm) === true)
-  if (byAlias !== undefined) return byAlias
-  const byName = people.filter((p) => p.name !== undefined && normalizeIdentityToken(p.name) === norm)
-  return byName.length === 1 ? byName[0] : undefined
-}
-
-/** R7 同一人判定：personId / login / aliases / 唯一 name 归一化归并为同一底层人（防 login 别名自验绕过） */
-export function isSamePersonActor(a: string, b: string, people?: readonly PersonIdentityRef[]): boolean {
-  const na = normalizeIdentityToken(a)
-  const nb = normalizeIdentityToken(b)
-  if (na === '' || nb === '') return false
-  if (na === nb) return true
-  if (people === undefined || people.length === 0) return false
-  const pa = resolvePersonIdentity(a, people)
-  const pb = resolvePersonIdentity(b, people)
-  if (pa !== undefined && pb !== undefined) {
-    return normalizeIdentityToken(pa.id) === normalizeIdentityToken(pb.id)
-  }
-  if (pa !== undefined && identityTokensOf(pa).has(nb)) return true
-  if (pb !== undefined && identityTokensOf(pb).has(na)) return true
-  return false
-}
 
 /** 解析具名白名单（剔除空白与匿名/系统占位；缺省空=拒绝全部跳过） */
 export function parseMergeSkipWhitelist(raw: string | undefined): string[] {
@@ -168,17 +107,19 @@ export function evaluateMergePushGate(input: {
   const decision = acceptanceDecisionOf(events)
 
   if (decision?.status === 'pass') {
-    const by = decision.by.trim()
-    if (!isNamedHumanActor(by)) {
-      return { allow: false, code: 'r7-anonymous-verifier', detail: `验收人 ${by || 'empty'} 为匿名或系统主体，拒绝放行 push（R7）` }
+    // 验收人独立性（匿名→同一人）＝acceptance/identity.ts 唯一实现，CLOSE 闸同一函数（D0）
+    const independence = judgeVerifierIndependence({ by: decision.by, deliverers: [input.deliverer], people: input.people })
+    if (!independence.ok && independence.code === 'anonymous-verifier') {
+      return { allow: false, code: 'r7-anonymous-verifier', detail: `验收人 ${independence.by || 'empty'} 为匿名或系统主体，拒绝放行 push（R7）` }
     }
-    if (isSamePersonActor(by, input.deliverer, input.people)) {
+    if (!independence.ok) {
       return {
         allow: false,
         code: 'r7-verifier-equals-deliverer',
-        detail: `验收人 ${by} 与交付者 ${input.deliverer.trim()} 为同一人（含 login/别名归并），验者不得等于交付者（R7）`,
+        detail: `验收人 ${independence.by} 与交付者 ${independence.deliverer} 为同一人（含 login/别名归并），验者不得等于交付者（R7）`,
       }
     }
+    const by = independence.by
     if (decision.evidence.trim() === '') {
       return { allow: false, code: 'r7-human-acceptance-required', detail: '人工验收缺少非空证据，拒绝放行 push（R7）' }
     }

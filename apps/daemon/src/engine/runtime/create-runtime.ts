@@ -77,6 +77,8 @@ export function createRuntime(deps: EngineDeps, seams: EngineSeams): EngineRunti
     ledger,
     company: config.company,
     warned: new Set<string>(),
+    // D0（task-202 评审 F1(a)）：CLOSE 闸验收人独立性经名册归并 login/别名——thunk 取活名册（L1 热载零重绑）
+    people: () => rt.people,
   }
 
   // 公司面可替换绑定（docs/38-§2 L1）：applyCompanyUpdate 整组换（拍边界）——
