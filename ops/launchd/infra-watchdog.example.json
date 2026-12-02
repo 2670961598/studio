@@ -47,6 +47,11 @@
       "launchctl",
       "kickstart",
       "-k"
+    ],
+    "portalKickstart": [
+      "launchctl",
+      "kickstart",
+      "-k"
     ]
   },
   "probes": {
@@ -68,6 +73,11 @@
       "url": "http://127.0.0.1:8788/healthz",
       "timeoutMs": 3000,
       "guardianLabel": "io.studionext.daemon"
+    },
+    "portal": {
+      "url": "http://127.0.0.1:8800",
+      "timeoutMs": 5000,
+      "guardianLabel": "io.studionext.portal"
     },
     "chatd": {
       "socket": "__WORKROOT__/companies/studio-dev/var/workbench/chat.sock",

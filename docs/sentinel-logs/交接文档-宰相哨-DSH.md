@@ -58,6 +58,16 @@ docker exec taiga-docker-taiga-db-1 psql -U taiga -d taiga -tA -c \
   "select status_id||':'||count(*) from userstories_userstory where project_id=3 and ref>=343 group by status_id order by status_id"
 ```
 
+**⑧ 公司门户 :8800 双端点（2026-12-02 事故后必做；事故-portal8800-DB连接失鲜）**——两个都要看，
+只看根页会漏「连接失鲜」（根页 200 而台账面 500 的形态）：
+```bash
+# 根页 200 且是 HTML；/api/stats 200 且 JSON ok:true。任一 5xx/超时：
+#   看 portal 日志有无「[portal] FATAL 台账读面不可自愈」（应已自行退出、launchd 重启）或「重开库」行；
+#   连续失败由 infra-watchdog portal 探针 kickstart（事件带 restartWindowSec≈30）；仍不起→手工 kickstart 并升级
+curl -s -o /dev/null -w 'root=%{http_code}\n' http://127.0.0.1:8800/
+curl -s http://127.0.0.1:8800/api/stats
+```
+
 ### 核心单跟踪
 ```sql
 -- 当前核心优化单（每次检查状态是否变化）

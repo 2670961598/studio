@@ -15,6 +15,14 @@ export function esc(value: unknown): string {
     .replaceAll("'", '&#39;')
 }
 
+/**
+ * 独立错误页（不经 portalShell）：shell 自身要读台账（daemonOnline）——台账不可用时再触库会二次抛错，
+ * 落成 listenHono 兜底的裸 500。本页零依赖：只含状态码/错误码/文案（全部转义）。
+ */
+export function standaloneErrorPage(status: number, code: string, message: string, hint: string): string {
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HTTP ${String(status)} · ${esc(code)}</title></head><body style="font-family:system-ui,-apple-system,sans-serif;max-width:40rem;margin:4rem auto;padding:0 1rem;line-height:1.6"><h1 style="font-size:1.25rem">门户暂时不可用（HTTP ${String(status)}）</h1><p><b>${esc(code)}</b> — ${esc(message)}</p><p>${esc(hint)}</p></body></html>`
+}
+
 /** URL 查询串编码（路径段/参数出口） */
 export function url(value: string): string {
   return encodeURIComponent(value)

@@ -19,12 +19,12 @@
  * 独立不并入、门户不出其链接（§七 不做项）。
  */
 import { readFileSync } from 'node:fs'
-import { Hono } from 'hono'
+import { Hono, type Context } from 'hono'
 import { listenHono, type HonoShellHandle } from '@studio-next/panel'
 import { createChatApp, type ChatAppOptions } from '@studio-next/panel/chat'
 import { loadCompanyDirectory, readDirectoryFiles } from '@studio-next/company'
 import type { CompanySnapshot } from '@studio-next/contract'
-import { openLedger } from '@studio-next/store'
+import { openLedger, type Ledger, type OpenLedgerTimingSink } from '@studio-next/store'
 import { chatPageRenderer, orgBody, REPORTS_DEFAULT_LIMIT, REPORTS_MAX_LIMIT, reportViewBody, reportsBody } from './pages-side.ts'
 import { activityJson, overviewBody, ticketDetailBody, ticketJson, ticketsBody } from './pages-core.ts'
 import { parseSessionsTab, sessionsDetailBody, sessionsFileBody, sessionsListBody } from './pages-sessions.ts'
@@ -32,7 +32,8 @@ import { SESSIONS_PERSON_RE, SESSIONS_TICKET_RE, type AttemptFileResult } from '
 import { createPortalData, extractMission, type ChatStatsView, type PortalData } from './data.ts'
 import { CONSOLE_SEND_BODY_MAX, consoleBody, consoleTemplate, parseConsoleSendBody, sendConsoleMessage } from './console.ts'
 import { parseDirParam, parseSortParam, parseStatesParam, ticketsCsv, ticketsExportJson, ticketsExportName, TICKETS_EXPORT_MAX_ROWS, type TicketSortDir, type TicketSortKey } from './tickets-view.ts'
-import { emptyState, esc, icon } from './html.ts'
+import { emptyState, esc, icon, standaloneErrorPage } from './html.ts'
+import { asPortalDbFailure, createSelfHealingLedgerReader, PORTAL_DB_CORRUPT_CODE, type PortalDbFatalInfo } from './ledger-selfheal.ts'
 import { portalShell, type ShellOptions } from './layout.ts'
 import {
   assertPortalBindPolicy,
@@ -197,14 +198,30 @@ export function createPortalApp(opts: PortalAppOptions): Hono {
     authenticatedActor,
     ...(opts.security?.verifiedActorHeader !== undefined ? { verifiedActorHeader: opts.security.verifiedActorHeader } : {}),
   })
+  const dbFailureResponse = (err: unknown, c: Context): Response | null => {
+    const failure = asPortalDbFailure(err)
+    if (failure === null) return null
+    // 503 + 稳定码（task-204 P1）：页面走独立错误页——shell 自身读台账，致命态再触库会落成裸 500
+    if (c.req.path.startsWith('/api/')) return c.json(jsonError(PORTAL_DB_CORRUPT_CODE, failure.message), 503)
+    return c.html(standaloneErrorPage(503, PORTAL_DB_CORRUPT_CODE, failure.message, '台账连接已不可自愈：进程即将自动重启（launchd），稍后刷新即可；持续出现请看门户日志与 infra-watchdog 告警。'), 503)
+  }
   app.onError((err, c) => {
+    const dbFailure = dbFailureResponse(err, c)
+    if (dbFailure !== null) return dbFailure
     const message = err instanceof Error ? err.message : String(err)
     if (c.req.path.startsWith('/api/')) return c.json(jsonError('portal-internal', message), 500)
     return c.html(shell('出错了', '', errorBody(500, 'portal-internal', message)), 500)
   })
   app.notFound((c) => {
     if (c.req.path.startsWith('/api/')) return c.json(jsonError('not-found', `无此端点：${c.req.path}`), 404)
-    return c.html(shell('未找到', '', errorBody(404, 'not-found', `页面不存在：${c.req.path}`)), 404)
+    try {
+      return c.html(shell('未找到', '', errorBody(404, 'not-found', `页面不存在：${c.req.path}`)), 404)
+    } catch (err) {
+      // shell 读台账在致命态抛 PortalDbUnavailableError：notFound 不走 onError，自行落 503 独立页
+      const dbFailure = dbFailureResponse(err, c)
+      if (dbFailure !== null) return dbFailure
+      throw err
+    }
   })
 
   // —— 页面 ——
@@ -485,6 +502,29 @@ export interface PortalServeOptions {
   readonly allowedOrigins?: readonly string[]
   /** ARCH-02 I6：写态读取器（缺省读台账 daemon_kv `runtime.write_mode`） */
   readonly writeMode?: () => WriteMode
+  /**
+   * 台账不可自愈时的处置覆盖（task-204 P1；测试注入）。缺省＝exitPortalOnDbFatal：给在途回包留 flush 窗 →
+   * 关监听 → exit(1)，由 launchd KeepAlive 重启（退避=launchd 缺省 10s 节流；已装 plist 无 ThrottleInterval 键）。
+   */
+  readonly onDbFatal?: (info: PortalDbFatalInfo) => void
+  /** 台账开库器覆盖（测试注入：制造 corrupt 类错误/重开失败；缺省=store openLedger＋分段计时日志） */
+  readonly ledgerOpener?: (dbPath: string) => Ledger
+}
+
+/** 致命处置：在途 503 回包 flush 窗 / 关监听硬上限（ms）——保证 exit(1) 必达且不被长连拖住 */
+export const PORTAL_DB_EXIT_FLUSH_MS = 500
+export const PORTAL_DB_EXIT_GRACE_MS = 3_000
+
+/** 缺省致命处置：flush 窗后关监听（在途请求跑完）→ exit(1)；硬上限兜底，exit 只落一次 */
+export function exitPortalOnDbFatal(handle: { close(): Promise<void> }, exit: (code: number) => void = (code) => process.exit(code)): void {
+  let done = false
+  const finish = (): void => {
+    if (done) return
+    done = true
+    exit(1)
+  }
+  setTimeout(finish, PORTAL_DB_EXIT_GRACE_MS)
+  setTimeout(() => void handle.close().then(finish, finish), PORTAL_DB_EXIT_FLUSH_MS)
 }
 
 /** 版本面：apps/daemon/package.json 单源（cli/main.ts cliVersion 同判例，不引 env 仿冒） */
@@ -512,7 +552,17 @@ export async function servePortal(opts: PortalServeOptions): Promise<HonoShellHa
   }
   const port = opts.port ?? PORTAL_DEFAULT_PORT
   const mounted = await mountCompany(opts.companyDir)
-  const ledger = openLedger(opts.dbPath)
+  // 首开保持零 stderr/横幅契约不变；**重开**才落分段计时（事故 2026-12-02 后续：量化「重开连接」成本——
+  // 重开与首开同路径：migrate 幂等＋链校验，耗时决定自愈期间的不可用窗口与 watchdog 重启窗口标注）
+  let opens = 0
+  const openPortalLedger = (): Ledger => {
+    opens += 1
+    const onTiming: OpenLedgerTimingSink | undefined = opens > 1 ? (phase, ms) => console.error(`[portal] 重开库 ${phase}：${String(Math.round(ms))}ms`) : undefined
+    const opener = opts.ledgerOpener ?? ((dbPath: string) => openLedger(dbPath, onTiming === undefined ? {} : { onTiming }))
+    return opener(opts.dbPath)
+  }
+  // task-204 P1：读面自愈——corrupt 类错误重开重试一次；仍失败 503 portal-db-corrupt + 退出交 launchd 重启
+  const ledger = createSelfHealingLedgerReader({ open: openPortalLedger })
   const data = createPortalData({
     company: mounted.snapshot,
     companyDir: opts.companyDir,
@@ -533,9 +583,15 @@ export async function servePortal(opts: PortalServeOptions): Promise<HonoShellHa
     ...(opts.writeMode !== undefined ? { writeMode: opts.writeMode } : {}),
     security: { allowedOrigins },
   })
-  return listenHono(app, port, {
+  const handle = await listenHono(app, port, {
     hostname: bind.hostname,
     label: 'portal',
     onClose: () => ledger.close(),
   })
+  ledger.onFatal((info) => {
+    console.error(`[portal] FATAL 台账读面不可自愈（stage=${info.stage}）：${info.message}——关监听并退出，交 launchd 重启（launchd 缺省 10s 节流退避）`)
+    if (opts.onDbFatal !== undefined) opts.onDbFatal(info)
+    else exitPortalOnDbFatal(handle)
+  })
+  return handle
 }

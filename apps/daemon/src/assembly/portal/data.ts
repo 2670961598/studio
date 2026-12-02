@@ -8,7 +8,9 @@
  *   - 单子：@studio-next/localplatform 只读出口（listIssues/getIssue/parseIssueEvents——
  *     绕开 createLocalPlatform 构造即 ensureDir 的写面）；平台根缺失→空列表＋available=false，
  *     绝不 mkdir。
- *   - 台账：store openLedger 只读查询（queryEvents；--db 缺失由装配层拒启，与 :8791 同判例）。
+ *   - 台账：store openLedger 查询面（queryEvents/kvGet）；生产装配经 ledger-selfheal 包装——corrupt 类
+ *     错误重开重试一次、仍失败 503 portal-db-corrupt 并退出重启（task-204 P1）；--db 缺失由装配层拒启，
+ *     与 :8791 同判例。
  *   - 公司目录：packages/company loadCompanyDirectory（校验不过由装配层拒启）；
  *     mission 单行提取与 cli/overview.ts extractMission 同口径（契约 CompanySnapshot 尚无
  *     mission 字段——拟稿注记，§三）。
@@ -83,7 +85,8 @@ export interface PortalDataOptions {
   readonly companyDir: string
   readonly mission: string
   readonly platformRoot: string | null
-  readonly ledger: Ledger
+  /** 台账读面（生产装配=ledger-selfheal 自愈读面；完整 Ledger 结构兼容；只用 queryEvents/kvGet） */
+  readonly ledger: Pick<Ledger, 'queryEvents' | 'kvGet'>
   /** 聊天统计（best-effort：装配层注入 transport 查询；失败/超时→available:false） */
   readonly chatStats: () => Promise<ChatStatsView>
   /** 会话轨迹解压面（缺省 zstd CLI；测试注入 fake——§九.1） */

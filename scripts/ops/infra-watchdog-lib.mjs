@@ -3,7 +3,7 @@
  * infra-watchdog-lib —— 基础设施守护纯面（studio-dev-774）
  *
  * 拆件理由：774 主脚本含 CLI/launchd 编排，受 600 行阈约束；探测/状态机/退避/限流全部
- * 纯函数或注入式 IO 放本件，测试经 `node --test scripts/ops/infra-watchdog.test.mjs` 覆盖。
+ * 纯函数或注入式 IO 放本件，测试经 `node --test scripts/ops/infra-watchdog*.test.mjs` 覆盖。
  *
  * 铁律：只依赖 node 标准库；不 import daemon/公司目录/契约；只探测与「按配置执行命令」，
  * 不修改业务逻辑/端口/契约。默认只读探测；恢复动作由调用方按配置启用（默认开、可关）。
@@ -30,11 +30,20 @@ export const DEFAULT_WATCHDOG_CONFIG = Object.freeze({
     /** M5-4a（plan/08 §1.B#8）：chatd=新装默认 IM 探针；socket=null 时不出现在目标集（安装侧替换路径） */
     chatd: { socket: null, tokenFile: null, timeoutMs: 3_000, guardianLabel: null },
     studioProfit: { processPattern: null, guardianLabel: null },
+    /**
+     * task-204 P1（事故-portal8800-DB连接失鲜）：公司门户 :8800 探针。url=null 时不进目标集（安装侧在
+     * infra-watchdog.json 打开——见 ops/launchd/infra-watchdog.example.json `portal`）；url 是**基址**，
+     * 双端点由 probePortal 内定：`/`（200+HTML）与 `/api/stats`（200+JSON ok:true）。
+     */
+    portal: { url: null, timeoutMs: 5_000, guardianLabel: null },
   },
   containers: [],
 })
 
-const TARGET_ORDER = ['docker', 'matrix', 'taiga', 'studioDev', 'chatd', 'studioProfit']
+/** 门户 kickstart 后的重启窗口（开库含全量链校验，生产 10–30s）：recovery-attempt 事件标注 restartWindowSec，哨班据此不误判 */
+export const PORTAL_RESTART_WINDOW_MS = 30_000
+
+const TARGET_ORDER = ['docker', 'matrix', 'taiga', 'studioDev', 'portal', 'chatd', 'studioProfit']
 
 /** docker 栈目标（M5-4a：docker CLI 缺席时整组让位——matrix/taiga 现役部署都在容器面） */
 const DOCKER_STACK_TARGET = /^(?:docker|matrix|taiga|container:)/u
@@ -217,9 +226,11 @@ export async function probeHttp(url, options = {}) {
   const startedAt = nowImpl()
   try {
     const response = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs), headers: { accept: 'application/json' } })
+    // expectHtml：读文本判「是 HTML 文档」（门户根页探针用；expectJson 必须同时为 false）
+    const html = options.expectHtml === true ? await response.text().catch(() => '') : null
     const body = options.expectJson !== false ? await response.json().catch(() => null) : null
     const okStatus = options.expectStatus === undefined ? response.status === 200 : options.expectStatus.includes(response.status)
-    const okBody = options.expectOkBody === true ? body !== null && typeof body === 'object' && body.ok === true : true
+    const okBody = html !== null ? /<html[\s>]/u.test(html) : options.expectOkBody === true ? body !== null && typeof body === 'object' && body.ok === true : true
     const ok = okStatus && okBody
     return {
       ok,
@@ -231,6 +242,27 @@ export async function probeHttp(url, options = {}) {
   } catch (err) {
     return { ok: false, status: null, reason: `unreachable:${err instanceof Error ? err.message : String(err)}`, latencyMs: nowImpl() - startedAt, body: null }
   }
+}
+
+/**
+ * 公司门户探活（task-204 P1；事故-portal8800-DB连接失鲜-2026-12-02）：同端口**双端点都要过**——
+ *   ① `/`：200 且为 HTML（台账读面失鲜时根页正是 500 malformed 的现场）；
+ *   ② `/api/stats`：200 且 JSON `ok:true`（哨班巡检口径同此两端点）。
+ * 任一不过=目标失败，reason 前缀点名端点：`root:http-500` / `root:body-not-ok` / `stats:body-not-ok` /
+ * `stats:unreachable:…` / `stats:timeout`（classifyProbe 按 unreachable 归瞬态 warn，其余 error）。
+ * 根页失败即短路（不再打 stats）；timeoutMs 对每个端点各算一次（根页含全树派生，生产 1–2s）。
+ * url 为空 → not-configured（缺省不进目标集；安装侧配置后恒在）。
+ */
+export async function probePortal(baseUrl, options = {}) {
+  const url = typeof baseUrl === 'string' ? baseUrl.trim().replace(/\/+$/u, '') : ''
+  if (url === '') return { ok: false, status: null, reason: 'not-configured', latencyMs: 0, body: null, endpoints: null }
+  const timeoutMs = options.timeoutMs ?? DEFAULT_WATCHDOG_CONFIG.probes.portal.timeoutMs
+  const shared = { timeoutMs, fetchImpl: options.fetchImpl, nowImpl: options.nowImpl }
+  const root = await probeHttp(`${url}/`, { ...shared, expectJson: false, expectHtml: true })
+  if (!root.ok) return { ok: false, status: root.status, reason: `root:${root.reason}`, latencyMs: root.latencyMs, body: null, endpoints: { root, stats: null } }
+  const stats = await probeHttp(`${url}/api/stats`, { ...shared, expectOkBody: true })
+  if (!stats.ok) return { ok: false, status: stats.status, reason: `stats:${stats.reason}`, latencyMs: root.latencyMs + stats.latencyMs, body: stats.body, endpoints: { root, stats } }
+  return { ok: true, status: 200, reason: 'ok', latencyMs: root.latencyMs + stats.latencyMs, body: stats.body, endpoints: { root, stats } }
 }
 
 /** Docker daemon 探活（unix socket `GET /_ping`；connect 注入；恒不抛） */

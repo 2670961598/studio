@@ -14,6 +14,10 @@
  *   - 连续 N 次失败 → 结构化告警（alerts.jsonl，info/warn/error 分级）＋按配置**自动恢复**：
  *     docker 卡死=杀 Docker 进程并重开；容器未起=docker start；studio-dev daemon 停=kickstart guardian；
  *     chatd 停=kickstart guardian（配 guardianLabel 时）；恢复动作有冷却/小时上限/开关（默认开启，可 `--alert-only` 只告警）
+ *   - 公司门户 :8800（task-204 P1，事故-portal8800-DB连接失鲜）：probes.portal.url 配置后进目标集，
+ *     双端点 `/`（200+HTML）＋`/api/stats`（200+JSON ok）任一不过即失败（reason 点名端点）；连续失败达阈值→
+ *     告警＋`launchctl kickstart -k <gui域>/io.studionext.portal`，recovery-attempt 事件带 restartWindowSec
+ *     （开库含全量链校验 10–30s，窗口内失败属预期）；健康进程不触发（只按阈值判，不看运行时长）
  *   - 恢复成功后记 `recovered`（info）；单次瞬态失败只 warn 不动作；失败重复告警按 alertRepeatMs 节流
  *
  * 边界（774）：零业务依赖（仅 node 标准库）；不 import daemon/契约/公司目录；不改端口/业务逻辑；
@@ -39,6 +43,8 @@ import {
   decideFailureActions,
   normalizeConfig,
   observabilityOf,
+  PORTAL_RESTART_WINDOW_MS,
+  probePortal,
   readDeployStateFile,
   suppressionOf,
   probeContainer,
@@ -148,6 +154,15 @@ export function recoveryPlan(target, config, probe) {
     const prefix = Array.isArray(commands.studioDevKickstart) ? commands.studioDevKickstart : ['launchctl', 'kickstart', '-k']
     return { commands: [[...prefix, `${guiDomain()}/${String(label)}`]], note: `guardian-kickstart:${String(label)}` }
   }
+  if (target === 'portal') {
+    // task-204 P1：门户停/失鲜=kickstart io.studionext.portal；标注重启窗口（开库含全量链校验）
+    const label = config.probes.portal?.guardianLabel
+    if (typeof label === 'string' && label !== '') {
+      const prefix = Array.isArray(commands.portalKickstart) ? commands.portalKickstart : ['launchctl', 'kickstart', '-k']
+      return { commands: [[...prefix, `${guiDomain()}/${label}`]], note: `guardian-kickstart:${label}`, restartWindowMs: PORTAL_RESTART_WINDOW_MS }
+    }
+    return { commands: [], note: 'no-recovery-configured（portal 未配 guardianLabel；见 ops/launchd/infra-watchdog.example.json）' }
+  }
   if (target === 'chatd') {
     const label = config.probes.chatd?.guardianLabel
     if (typeof label === 'string' && label !== '') {
@@ -172,6 +187,8 @@ function probeTarget(target, config) {
   if (target === 'matrix') return probeHttp(config.probes.matrix.url, { timeoutMs: config.probes.matrix.timeoutMs })
   if (target === 'taiga') return probeHttp(config.probes.taiga.url, { timeoutMs: config.probes.taiga.timeoutMs })
   if (target === 'studioDev') return probeHttp(config.probes.studioDev.url, { timeoutMs: config.probes.studioDev.timeoutMs, expectOkBody: true })
+  // portal（task-204 P1）：基址＋双端点（/ 与 /api/stats）由 probePortal 内定
+  if (target === 'portal') return probePortal(config.probes.portal.url, { timeoutMs: config.probes.portal.timeoutMs })
   if (target === 'chatd') {
     return probeChatd(config.probes.chatd.socket, { tokenFile: config.probes.chatd.tokenFile, timeoutMs: config.probes.chatd.timeoutMs })
   }
@@ -200,6 +217,8 @@ async function runRound(config, state, paths, options) {
     if (name === 'studioProfit' && (config.probes.studioProfit.processPattern === null || config.probes.studioProfit.processPattern === undefined)) return false
     // chatd：socket 未配置=安装侧未启用（缺省 null），不进目标集；一旦配置即恒在（不受 docker 裁剪影响）
     if (name === 'chatd' && (config.probes.chatd.socket === null || config.probes.chatd.socket === undefined || config.probes.chatd.socket === '')) return false
+    // portal（task-204 P1）：url 未配置=安装侧未启用（缺省 null），不进目标集——不探不告警更不会 kickstart
+    if (name === 'portal' && (typeof config.probes.portal.url !== 'string' || config.probes.portal.url === '')) return false
     return true
   })
   // M5-4a：docker CLI 缺席 → docker 栈整组 SKIP（缺栈≠故障）；转移沿各落一条（state 去重）
@@ -289,7 +308,17 @@ async function runRound(config, state, paths, options) {
       if (plan.commands.length === 0) {
         emit('warn', 'recovery-skipped', { target, reason: probe.reason, note: plan.note, ...observabilityOf(probe, targetState) })
       } else {
-        emit('warn', 'recovery-attempt', { target, reason: probe.reason, commands: plan.commands.map((argv) => argv.join(' ')), note: plan.note, ...observabilityOf(probe, targetState) })
+        // 重启窗口标注（task-204 P1）：有 restartWindowMs 的动作（portal kickstart）在 note 与结构化字段同时标出——
+        // 窗口内探针失败属预期，哨班不按「重启无效」二次处置
+        const windowSec = plan.restartWindowMs === undefined ? null : Math.round(plan.restartWindowMs / 1000)
+        emit('warn', 'recovery-attempt', {
+          target,
+          reason: probe.reason,
+          commands: plan.commands.map((argv) => argv.join(' ')),
+          note: windowSec === null ? plan.note : `${plan.note}（重启窗口≈${String(windowSec)}s，窗口内探测失败属预期）`,
+          ...(windowSec === null ? {} : { restartWindowSec: windowSec }),
+          ...observabilityOf(probe, targetState),
+        })
         for (const argv of plan.commands) {
           const result = runCommand(argv, { dryRun: config.dryRun === true || options['dry-run'] === true })
           if (result.dryRun === true) {

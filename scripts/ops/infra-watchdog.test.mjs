@@ -1,7 +1,7 @@
 /**
  * infra-watchdog.test —— 774 基础设施守护（纯面 + CLI 演练）
  *
- * 运行：node --test scripts/ops/infra-watchdog.test.mjs
+ * 运行：node --test scripts/ops/infra-watchdog*.test.mjs（门户 :8800 探活在 infra-watchdog-portal.test.mjs）
  *
  * 覆盖：
  *   - 配置归一化（缺省/非法 fail-fast/命令形状）
@@ -9,6 +9,8 @@
  *   - 决策：连续 N 次阈值、告警节流、恢复冷却/小时上限/alert-only/recovery 关闭
  *   - CLI 端到端（隔离，假 docker/launchctl 命令 + 假 HTTP 服务）：容器未起→docker start、
  *     daemon /healthz 连续失败→launchctl kickstart、alert-only 不执行、恢复成功记 recovered
+ *   - 公司门户 :8800（task-204 P1）在 infra-watchdog-portal.test.mjs；本件 example 实跑用例把 portal 探针
+ *     换成假服务（测试绝不打生产门户）
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -26,9 +28,11 @@ import {
   deploySuppressionReason,
   normalizeConfig,
   suppressionOf,
+  PORTAL_RESTART_WINDOW_MS,
   probeContainer,
   probeDockerSocket,
   probeHttp,
+  probePortal,
   probeProcess,
   pruneRecoveryTimes,
   readWatchdogState,
@@ -366,6 +370,16 @@ test('B1：shipped example 形状经 CLI --once 实跑 exit0（占位替换 + �
   })
   // M5-4a：docker CLI 在位探测需要 PATH 里有可答 --version 的 docker（不依赖宿主机装没装）
   const binDir = await writeFakeBin(dir, { docker: `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "Docker version 27.0.0-fake"; exit 0; fi\nexit 1\n` })
+  // task-204 P1：example 已含 portal 探针（:8800）——必须换假服务，测试绝不打生产门户
+  const portalBase = await startHttp((req, res) => {
+    if (req.url === '/') {
+      res.setHeader('content-type', 'text/html; charset=utf-8')
+      res.end('<!doctype html><html lang="zh-CN"><body>portal</body></html>')
+      return
+    }
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({ ok: true }))
+  })
   const cfg = {
     ...raw,
     probeIntervalMs: 20,
@@ -382,6 +396,7 @@ test('B1：shipped example 形状经 CLI --once 实跑 exit0（占位替换 + �
       matrix: { ...raw.probes.matrix, url: `${okBase}/versions` },
       taiga: { ...raw.probes.taiga, url: `${okBase}/api/` },
       studioDev: { ...raw.probes.studioDev, url: `${okBase}/healthz` },
+      portal: { ...raw.probes.portal, url: portalBase },
       studioProfit: { processPattern: null },
     },
   }

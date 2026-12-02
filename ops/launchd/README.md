@@ -147,6 +147,12 @@ node <主仓>/scripts/ops/deploy.mjs deploy --repo <主仓> --deploy <部署树>
 - `infra-watchdog.example.json`：配置模板（`__LOGDIR__`/`__WORKROOT__` 占位；安装时替换）。
 - 脚本：`scripts/ops/infra-watchdog.mjs`（=`--help`；纯 node 标准库，零业务依赖）。
 
+**公司门户 :8800 探针（task-204 P1，2026-12-02 事故后）**：`probes.portal`——`/` 200＋HTML **且**
+`/api/stats` 200＋JSON `ok:true` 才算健康（只看根页会漏「台账连接失鲜」）；连续失败达 `failureThreshold`
+→ 告警＋`launchctl kickstart -k gui/<uid>/<guardianLabel>`，事件带 `restartWindowSec≈30`（门户重开库＝
+migrate＋链校验，窗口内失败属预期）。**opt-in**：`url` 为空的门户不进目标集（缺省不探、不 kickstart）；
+已安装的 `infra-watchdog.json` 不会自动长出该探针，升级时须手工照 example 补 `portal` 段后重启 watchdog。
+
 **目标集（M5-4a，plan/08 §1.B#8）**：daemon（studioDev /healthz）与 chatd（workbench-transport/v1
 NDJSON health 帧，socket/tokenFile 配置后恒在）为**新装默认面**；docker/matrix/taiga/container:* 为
 docker 栈组——**docker CLI 不在 PATH 时整组 SKIP**（事件 `probe-set-trimmed` reason=unavailable，
