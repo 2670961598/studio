@@ -186,7 +186,10 @@ export interface TickReport {
     merge: { merged: number; queue: MergeQueueFace }
     recycle: {
       recycled: number
-      /** FIX-05①：本拍 CLOSE 完备性报告计数（shadow；仅有报告/失败时出现——逐单报告在 daemon_kv） */
+      /**
+       * FIX-05①：本拍 CLOSE 完备性报告计数（shadow；仅有报告/失败时出现——逐单报告在 daemon_kv）。
+       * 五分类互斥（complete/gapped/legacyWindow/undeterminable/badRow，和＝generated）；failed＝报告未落成，单列。
+       */
       closeReports?: import('../records/ticket-report.ts').CloseReportsTickReport
     }
     account: {

@@ -44,7 +44,7 @@ import type { TickReport } from '../tick-report/types.ts'
 import type { EngineRuntime } from '../runtime/types.ts'
 import type { CollectOutcome, StateDiffOutcome, TickCtx } from './ctx.ts'
 import { releaseTicketLane } from '../lanes/release.ts'
-import { recordCloseReport, tallyCloseReport, type CloseReportOutcome } from '../records/ticket-report.ts'
+import { recordCloseReport, resolveTicketPerson, tallyCloseReport, type CloseReportOutcome } from '../records/ticket-report.ts'
 
 /** FIX-05①：CLOSE 报告取该单首派发/派发计数的事件扫描上限（asc 前 200 条；超出不补扫——局限见文档） */
 const CLOSE_REPORT_EVENT_SCAN = 200
@@ -418,8 +418,9 @@ export async function stateDiffPhase(
       ...(roomClose !== undefined ? { closeRoom: roomClose } : {}),
       // FIX-05①：CLOSE 前完备性报告（shadow 只读观测；records 未装配＝挂点缺席，回收行为零变）。
       // 首派发/派发计数取该单最早 200 条事件（DISPATCH 过滤；缺省升序——首条即首派发）。
-      // 工号取平台单**原始** assignee（＝工号命名空间，与 LIFE-01/CAP-02 幂等键 subjectId 同域；不走
-      // resolvePerson 链——读面不引入在职/岗位推导）；无 assignee → null → 人域族标 undeterminable（不判齐不判缺）。
+      // 工号（task-201 P2）：work_records.person_id（实际执行者；本 attempt 段优先）> 平台单原始 assignee
+      // （拆单路径落值）> null → 人域族 undeterminable。解析体 resolveTicketPerson 零名册输入，不走
+      // resolvePerson 链、不兜底首人；assignee 原值并列入报告（派发链回退「指派≠执行」可见不静默）。
       // 成功/失败均累入 ctx.closeReports（拍尾拷入 tick 报告 recycle.closeReports；失败单列不折分类）。
       ...(records !== undefined
         ? {
@@ -427,6 +428,7 @@ export async function stateDiffPhase(
               const dispatches = ledger
                 .queryEvents({ company: config.company, issue: input.ticket, limit: CLOSE_REPORT_EVENT_SCAN })
                 .filter((event) => event.event === 'DISPATCH')
+              const assignee = input.carrier.assignee ?? null
               const outcome = recordCloseReport({
                 records,
                 kv: ledger,
@@ -435,7 +437,12 @@ export async function stateDiffPhase(
                 at: now(),
                 firstDispatchAt: dispatches[0]?.ts ?? null,
                 dispatchCount: dispatches.length,
-                person: input.carrier.assignee ?? null,
+                person: resolveTicketPerson({
+                  workRecords: ledger.listWorkRecords({ issue: input.ticket }),
+                  assignee,
+                  attempt: input.attempt,
+                }),
+                assignee,
               })
               tallyCloseReport(ctx.closeReports, outcome)
               return outcome

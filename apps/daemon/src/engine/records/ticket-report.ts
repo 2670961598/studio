@@ -16,20 +16,32 @@
  *   - `legacy-window`：首派发早于记录面首写时刻的单，其「应有生产者而在库无行」的缺口归窗口前欠账——
  *     仍逐族列出，不回填。
  *   - 口径备注（复审非阻断项，在此统一）：
- *     - 空库／无 DISPATCH 事件时，零行单**一律** `legacy-window`（`window.basis`＝`no-records-window`／
- *       `no-dispatch-event`，可审）——窗口未开无从判「真缺」，按欠账口径不误报 gapped；
- *     - `person` 取平台单原始 `assignee`（＝工号命名空间，与 LIFE-01/CAP-02 幂等键 subjectId 同域），不走
- *       `resolvePerson` 链（链含在职/岗位推导，读面不引入判定）；
+ *     - 空库／无 DISPATCH 事件时，零行单按欠账口径不误报 gapped（`window.basis`＝`no-records-window`／
+ *       `no-dispatch-event`，`legacyWindow` 位可审）——但若该单工号亦不可判，分类取 `undeterminable`
+ *       （task-201 P2：不可判优先于 legacy-window，见下）；
+ *     - **工号来源**（task-201 P2，差距分析 §九 ⑩）：`work_records.person_id`（本 attempt 的工时段，缺则最近
+ *       一段）> 平台单原始 `assignee`（拆单路径落值；无派发时唯一来源）> 不可判（`person=null`）。解析体
+ *       `resolveTicketPerson` 零名册输入——**结构上不可能**落到 defaultPersonId／首人；派发链自身的
+ *       `assignee→defaultPersonId→people[0]` 回退不改语义，但经报告 `person`（实际执行者）与 `assignee`
+ *       （平台指派）并列而**可见**。不走 `resolvePerson` 链（链含在职/岗位推导，读面不引入判定）；
+ *     - **分类五形与优先序**：`bad-row` > `undeterminable` > `legacy-window` > `gapped` > `complete`。
+ *       `undeterminable`＝有族不可判（工号缺位的人域族 LIFE-01/CAP-02）——既不判齐也不判缺，**不折进**
+ *       gapped/legacy-window；与之并存的缺族仍逐族列在 `missing`（不丢）。 tally 五分类互斥（和＝generated）；
  *     - 分类边界：`bad-row` 只覆盖**可解码行**（对账差异／幂等缺主体／id 离约／重复）；不可解码的真坏行
  *       使 `hist.query` 抛 CONFIG_INVALID → 挂点折 `ok:false` → tick 报告 `failed` 计数（与 bad-row 分列，
- *       不吞、不混）；此类属库级故障而非单级欠账，登记为已知风险。
+ *       不吞、不混）；此类属库级故障而非单级欠账，登记为已知风险（统一口径需改 hist 读面契约——提案，不实施）。
  */
 import type { ReadContext } from '@studio-next/contract'
-import type { HistFace, HistRecord } from '@studio-next/store'
+import type { HistFace, HistRecord, WorkRecord } from '@studio-next/store'
 
 export type TicketFamilyStatusKind = 'present' | 'missing' | 'bad-row' | 'not-expected' | 'undeterminable'
-/** 报告级分类（四形：全齐／缺族／历史无记录／坏行；坏行优先于缺族——坏行是现行违例，缺族是欠账） */
-export type TicketReportClassification = 'complete' | 'gapped' | 'legacy-window' | 'bad-row'
+/**
+ * 报告级分类（五形，优先序）：坏行 > 不可判 > 历史无记录 > 缺族 > 全齐。
+ *   - 坏行优先于缺族——坏行是现行违例，缺族是欠账；
+ *   - `undeterminable`（task-201 P2）：有 expected 族因归单主体缺位不可判（既不判齐也不判缺）——不折进
+ *     gapped/legacy-window；与之并存的缺族仍在 `missing` 逐族列出。
+ */
+export type TicketReportClassification = 'complete' | 'gapped' | 'legacy-window' | 'undeterminable' | 'bad-row'
 /**
  * 缺件码（拒写码来源分类）：
  *   no-producer＝写面/草案不存在；no-caller＝草案在库但生产无调用点；
@@ -48,8 +60,35 @@ export interface TicketReconcileArgs {
   readonly firstDispatchAt: number | null
   /** DISPATCH 事件计数（REC-WORK-10 回边代理：>1 视为该单有回边——见文档局限） */
   readonly dispatchCount: number
-  /** 执行工号（REC-LIFE-01／REC-CAP-02 按人归单）；null＝归单主体不可判 */
-  readonly person: string | null
+  /** 执行工号（REC-LIFE-01／REC-CAP-02 按人归单）：来源由 `resolveTicketPerson` 定；null＝不可判 */
+  readonly person: TicketPerson | null
+  /** 平台单原始 assignee（审计面：与 `person` 并列可见「指派≠执行」；不参与归单、不兜底成工号） */
+  readonly assignee: string | null
+}
+
+/** 工号来源：work-record＝work_records.person_id（实际执行者）；assignee＝平台单原始 assignee（无派发时唯一来源） */
+export type TicketPersonSource = 'work-record' | 'assignee'
+export interface TicketPerson {
+  readonly id: string
+  readonly source: TicketPersonSource
+}
+
+/**
+ * 工号解析（纯函数，零名册输入——结构上不可能落到 defaultPersonId／首人）：
+ *   ① 本单工时记录（`work_records`，按 started_at 升序）：优先本 attempt 的段，缺则最近一段的 person_id；
+ *   ② 否则平台单原始 assignee（拆单路径 materialize.ts 写入；无派发即无工时记录时的唯一来源）；
+ *   ③ 两者皆无 → null（报告标 `undeterminable`，不判齐不判缺）。
+ */
+export function resolveTicketPerson(sources: {
+  readonly workRecords: readonly Pick<WorkRecord, 'person_id' | 'attempt'>[]
+  readonly assignee: string | null
+  readonly attempt: number
+}): TicketPerson | null {
+  const records = sources.workRecords
+  const ofAttempt = [...records].reverse().find((record) => record.attempt === sources.attempt) ?? records[records.length - 1]
+  if (ofAttempt !== undefined) return { id: ofAttempt.person_id, source: 'work-record' }
+  if (sources.assignee !== null && sources.assignee !== '') return { id: sources.assignee, source: 'assignee' }
+  return null
 }
 
 export interface TicketFamilyStatus {
@@ -85,9 +124,15 @@ export interface TicketCloseReport {
     readonly basis: 'first-dispatch-before-window' | 'first-dispatch-in-window' | 'no-dispatch-event' | 'no-records-window'
   }
   readonly families: readonly TicketFamilyStatus[]
-  /** 缺口族（status＝missing／undeterminable 的 expected 族，按族清单序） */
+  /** 缺口族（status＝missing 的 expected 族——**确定缺**；不可判族另列 `undeterminable`，不折进本表），按族清单序 */
   readonly missing: readonly string[]
+  /** 不可判族（status＝undeterminable 的 expected 族：归单主体缺位——既不判齐也不判缺），按族清单序 */
+  readonly undeterminable: readonly string[]
   readonly badRows: readonly string[]
+  /** 执行工号及其来源（解析体 resolveTicketPerson）；null＝不可判 */
+  readonly person: TicketPerson | null
+  /** 平台单原始 assignee（与 person 并列：指派≠执行 时可见——派发链回退不静默） */
+  readonly assignee: string | null
   /** 记录写计数器快照（wire.ts 内存计数——进程级累计，非逐单） */
   readonly counters: Readonly<Record<string, number>>
   /** 环形序号（落 kv 时签发；读面未落盘时缺席） */
@@ -208,11 +253,11 @@ export function reconcileTicket(deps: TicketReportReaderDeps, args: TicketReconc
     if (Number.isFinite(at) && (recordsWindowStart === null || at < recordsWindowStart)) recordsWindowStart = at
   }
   // 归单：id 约定匹配（主体段精确比对——`PROJ-1` 不命中 `PROJ-12`）或幂等键 subjectId（后者命中而前者
-  // 未命中＝坏行 id-convention）。
+  // 未命中＝坏行 id-convention）。人域族主体＝工号 id（不可判＝null → 跳过匹配）。
   const matchedOf = new Map<string, readonly HistRecord[]>()
   let matchedTotal = 0
   for (const spec of CLOSE_REPORT_FAMILIES) {
-    const subject = spec.scope === 'person' ? args.person : args.ticket
+    const subject = spec.scope === 'person' ? (args.person?.id ?? null) : args.ticket
     if (subject === null) continue
     const matchesId = spec.idMatch(company, subject)
     const matched = (rowsByType.get(spec.type) ?? []).filter(
@@ -240,19 +285,21 @@ export function reconcileTicket(deps: TicketReportReaderDeps, args: TicketReconc
 
   const families: TicketFamilyStatus[] = []
   const missing: string[] = []
+  const undeterminable: string[] = []
   const badRows: string[] = []
   for (const spec of CLOSE_REPORT_FAMILIES) {
     if (spec.reworkOnly === true && args.dispatchCount <= 1) {
       families.push({ type: spec.type, expected: false, status: 'not-expected', recordIds: [] })
       continue
     }
-    const subject = spec.scope === 'person' ? args.person : args.ticket
+    const subject = spec.scope === 'person' ? (args.person?.id ?? null) : args.ticket
     if (subject === null) {
+      // 归单主体缺位（工号不可判）：既不判齐也不判缺——另列 undeterminable，不进 missing（不折缺族/legacy）
       families.push({
         type: spec.type, expected: true, status: 'undeterminable', recordIds: [],
         reason: { code: 'subject-unknown', source: spec.missing.source, ref: spec.missing.ref },
       })
-      missing.push(spec.type)
+      undeterminable.push(spec.type)
       continue
     }
     const matchesId = spec.idMatch(company, subject)
@@ -295,8 +342,12 @@ export function reconcileTicket(deps: TicketReportReaderDeps, args: TicketReconc
     })
     missing.push(spec.type)
   }
+  // 分类优先序：坏行 > 不可判 > 历史无记录 > 缺族 > 全齐（不可判不折 gapped/legacy-window；并存缺族仍在 missing）
   const classification: TicketReportClassification =
-    badRows.length > 0 ? 'bad-row' : missing.length > 0 ? (legacyWindow ? 'legacy-window' : 'gapped') : 'complete'
+    badRows.length > 0 ? 'bad-row'
+      : undeterminable.length > 0 ? 'undeterminable'
+        : missing.length > 0 ? (legacyWindow ? 'legacy-window' : 'gapped')
+          : 'complete'
   return {
     schema: 'records.close-report/1',
     company,
@@ -306,8 +357,11 @@ export function reconcileTicket(deps: TicketReportReaderDeps, args: TicketReconc
     classification,
     legacyWindow,
     window: { firstDispatchAt: args.firstDispatchAt, recordsWindowStart, basis },
+    person: args.person,
+    assignee: args.assignee,
     families,
     missing,
+    undeterminable,
     badRows,
     counters: { ...deps.counters },
   }
@@ -366,22 +420,29 @@ export function listCloseReports(kv: CloseReportKv, company: string, limit = CLO
 
 export type CloseReportOutcome = { readonly ok: true; readonly report: TicketCloseReport } | { readonly ok: false; readonly reason: string }
 
-/** 每拍 CLOSE 报告计数（tick 报告 `recycle.closeReports` 段） */
+/**
+ * 每拍 CLOSE 报告计数（tick 报告 `recycle.closeReports` 段）。
+ *   - `generated`＝本拍落成的报告数；`complete`/`gapped`/`legacyWindow`/`undeterminable`/`badRow`＝按分类计数
+ *     （五分类互斥，和＝generated）；`undeterminable`＝有族不可判的单（工号缺位的人域族）——不折 gapped/legacyWindow；
+ *   - `failed`＝报告**未落成**（读面抛异常：不可解码坏行使 `hist.query` 抛 CONFIG_INVALID、库级故障）——
+ *     与 `badRow`（可解码行的对账差异／离约／重复）分列，不吞不混。
+ */
 export interface CloseReportsTickReport {
   readonly generated: number
   readonly complete: number
   readonly gapped: number
   readonly legacyWindow: number
+  readonly undeterminable: number
   readonly badRow: number
   readonly failed: number
 }
 /** 拍内可变累加器（TickCtx 持有；拍尾只读拷入 tick 报告） */
 export type CloseReportsTally = { -readonly [K in keyof CloseReportsTickReport]: CloseReportsTickReport[K] }
 export const emptyCloseReportsTally = (): CloseReportsTally => ({
-  generated: 0, complete: 0, gapped: 0, legacyWindow: 0, badRow: 0, failed: 0,
+  generated: 0, complete: 0, gapped: 0, legacyWindow: 0, undeterminable: 0, badRow: 0, failed: 0,
 })
-const TALLY_KEY_OF: Record<TicketReportClassification, 'complete' | 'gapped' | 'legacyWindow' | 'badRow'> = {
-  complete: 'complete', gapped: 'gapped', 'legacy-window': 'legacyWindow', 'bad-row': 'badRow',
+const TALLY_KEY_OF: Record<TicketReportClassification, 'complete' | 'gapped' | 'legacyWindow' | 'undeterminable' | 'badRow'> = {
+  complete: 'complete', gapped: 'gapped', 'legacy-window': 'legacyWindow', undeterminable: 'undeterminable', 'bad-row': 'badRow',
 }
 /** 拍内累加（成功按分类计、失败单列——失败不折成任何分类，不吞） */
 export function tallyCloseReport(tally: CloseReportsTally, outcome: CloseReportOutcome): void {
@@ -405,18 +466,24 @@ export function recordCloseReport(args: {
   readonly at: number
   readonly firstDispatchAt: number | null
   readonly dispatchCount: number
-  readonly person: string | null
+  readonly person: TicketPerson | null
+  readonly assignee: string | null
   readonly log?: (line: string) => void
 }): CloseReportOutcome {
   try {
     const report = args.records.reconcileTicket({
       ticket: args.ticket, attempt: args.attempt, at: args.at,
-      firstDispatchAt: args.firstDispatchAt, dispatchCount: args.dispatchCount, person: args.person,
+      firstDispatchAt: args.firstDispatchAt, dispatchCount: args.dispatchCount, person: args.person, assignee: args.assignee,
     })
     const stored = appendCloseReport(args.kv, report)
+    const personOf = (person: TicketPerson | null): string =>
+      person === null ? '不可判' : `${person.id}(${person.source})`
+    const assigned = report.assignee === null ? '无' : report.assignee === report.person?.id ? '同工号' : report.assignee
     args.log?.(
       `[records] CLOSE 完备性 ${args.ticket}@${args.attempt}：${report.classification}` +
-        `（缺 ${report.missing.length} 族${report.missing.length > 0 ? ' ' + report.missing.map(shortTypeOf).join(',') : ''}` +
+        `（工号=${personOf(report.person)}；平台指派=${assigned}` +
+        `；缺 ${report.missing.length} 族${report.missing.length > 0 ? ' ' + report.missing.map(shortTypeOf).join(',') : ''}` +
+        `${report.undeterminable.length > 0 ? `；不可判 ${report.undeterminable.length} 族 ${report.undeterminable.map(shortTypeOf).join(',')}` : ''}` +
         `${report.badRows.length > 0 ? `；坏行 ${report.badRows.length}` : ''}；legacy-window=${report.legacyWindow}）`,
     )
     return { ok: true, report: stored }
