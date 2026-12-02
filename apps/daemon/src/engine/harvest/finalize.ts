@@ -137,9 +137,14 @@ export async function finalizeHarvest(
   }
   // 收割批次登记（IMPL-06-03 / REC-EVD-01 观察面）：区间幂等键/证据项草案/gaps/结构位——
   // 零事件零迁移零预算动作（判定与收口仍在下文与 failHarvest）
-  harvestBatches.record({ ticket, attempt: entry.attempt, deliverer: entry.personId }, requirements, { reportPath: gate.reportPath })
-  // 记录族生产写面·相位 4 收割尾（studio-dev-605 刀B）：出工段 LIFE-04 → 收割批次 EVD-01
-  // （前件＝生效任命/计划锁/授权结果/资格；缺一即拒，不臆造段与批次——拒写只计数+日志，不打断拍）
+  // FIX-04 ②：补终态单自述槽不改写（terminal 仍记 error）——来源另记于批次 gaps（随权威 EVD-01 落库）
+  harvestBatches.record(
+    { ticket, attempt: entry.attempt, deliverer: entry.personId },
+    requirements,
+    { reportPath: gate.reportPath, ...(backfill?.ok === true ? { gaps: [TERMINAL_BACKFILL_GAP] } : {}) },
+  )
+  // 记录族生产写面·相位 4 收割尾（studio-dev-605 刀B）：出工段 LIFE-04（前件＝生效任命/计划锁/授权
+  // 结果/资格；缺一即拒，不臆造段——拒写只计数+日志，不打断拍）。REC-EVD-01 归封批面（FIX-05②）
   if (records !== undefined) {
     recordHarvest({
       records,
@@ -147,9 +152,6 @@ export async function finalizeHarvest(
       attempt: entry.attempt,
       personId: entry.personId,
       at: now(),
-      // FIX-04 ②：补终态单自述槽不改写（terminal 仍记 error）——来源另记于 gaps
-      terminal: requirements.fourOk ? 'completed' : 'error',
-      ...(backfill?.ok === true ? { gaps: [TERMINAL_BACKFILL_GAP] } : {}),
       ...(entry.workspace !== undefined ? { workspace: entry.workspace } : {}),
       ...(entry.briefPath !== undefined ? { briefRef: entry.briefPath } : {}),
     })
@@ -175,7 +177,6 @@ export async function finalizeHarvest(
         personId: entry.personId,
         fromState: fresh.state,
         toState: anchors.evidenceReady,
-        terminal: 'completed',
         workspace: entry.workspace,
         briefRef: entry.briefPath,
         ...(facts !== undefined ? { facts } : {}),

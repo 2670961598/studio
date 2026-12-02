@@ -24,12 +24,24 @@
  *   ③ 幂等：recordId/幂等键由（出工段×采集区间＋证据项序）确定性导出——同键同内容重放返回既有
  *      （零第二副作用），同键异内容由 PORT-HIST 拒（v2/11 §0.4-5）；
  *   ④ fail-closed：终态未采集到（ENU-53 五值不含 `unknown`）＝整批拒写（不臆造终态、不落半套）；
- *      写口异常＝状态 failed 并具名理由；`acceptanceInputOf` 对未落库批次一律判不可作验收输入。
+ *      写口异常＝状态 failed 并具名理由；`acceptanceInputOf` 对未落库批次一律判不可作验收输入；
+ *   ⑤ 引用止血（FIX-05②，2026-12-02；docs/v2/11 §六 首项＋§十五-2）：封批前校验 `segment_ref`
+ *      指向**真实存在**的 REC-LIFE-04（id 唯一源＝records/life.ts `workSegmentRecordId`）；
+ *      不存在/在库类型不符＝整批拒写（REC-EVD-02×N＋REC-EVD-01 零落库）并留具名缺口，不写悬空引用；
+ *      目标行**在库但坏**（PORT-HIST 读面抛 `store/hist:corrupt-row`）同样走拒写具名（`corrupt-life04-row`），
+ *      不抛到主循环——「不可判定」不得读成「在库」。
+ *
+ * 生产者收敛（FIX-05②）：本件是 REC-EVD-01 的**唯一权威生产者**；观察面（records/drafts.ts
+ * `harvestBatchDraft`／wire.harvest）已退役——理由：①本件携完整观察面（REC-EVD-02 逐项＋完整性＋
+ * gaps＋终态），观察面草案恒 `collected_items:[]`/`completeness:unknown`；②本件记录 id/幂等键按
+ * §0.4-5 登记的「出工段×采集区间」导出，观察面只按单×attempt（不含区间）；③本件已接生产
+ * （assembly/harvest/records-wire.ts）。docs/17-§2 映射表同行。
  *
  * 边界：零权限判定、零验收/结清判断（落库≠接受——acceptance/settlement 恒 not_judged）；不新增
  * 记录类/端口（74 类/20 端口不变）；不改四要件判据（判据唯一实现仍在 batch.ts）。
  */
 import type { TerminalState, TicketId } from '@studio-next/contract'
+import { workSegmentRecordId } from '../records/life.ts'
 import {
   FRAMEWORK_HARVESTER,
   HARVEST_INDEPENDENCE_DECLARATION,
@@ -73,7 +85,7 @@ const EVIDENCE_ELEMENT_BY_PORT_ID: Readonly<Record<string, string>> = {
   open_items: 'EVD-ELM-08',
 }
 
-/** 出工段引用（→REC-LIFE-04；refId＝单号@誓号——本件不臆造版本，类型版本取初始 1.0.0） */
+/** 出工段引用类型（→REC-LIFE-04；本件不臆造版本，类型版本取初始 1.0.0） */
 const SEGMENT_REF_TYPE = 'REC-LIFE-04'
 const RECORD_TYPE_VERSION = '1.0.0'
 
@@ -102,9 +114,13 @@ export interface HarvestRecordEnvelope {
   }
 }
 
-/** 出工段引用（REC-LIFE-04 记录引用形） */
-export function harvestSegmentRef(segment: HarvestSegment): { refType: string; refId: string; refVersion: string } {
-  return { refType: SEGMENT_REF_TYPE, refId: `${segment.ticket}@att${segment.attempt}`, refVersion: RECORD_TYPE_VERSION }
+/**
+ * 出工段引用（REC-LIFE-04 记录引用形）。refId＝**life.ts 产物约定**的 LIFE-04 记录 id
+ * （`workSegmentRecordId`＝唯一 id 源）——不得另造 `<单号>@att<n>` 形：该形不指向任何 LIFE-04 行，
+ * 即悬空引用（FIX-05② 止血对象；v2/11 §六 首项/§十五-2）。
+ */
+export function harvestSegmentRef(segment: HarvestSegment, company: string): { refType: string; refId: string; refVersion: string } {
+  return { refType: SEGMENT_REF_TYPE, refId: workSegmentRecordId(company, segment.ticket, segment.attempt), refVersion: RECORD_TYPE_VERSION }
 }
 
 /**
@@ -199,7 +215,7 @@ export function harvestBatchEnvelope(
   },
 ): HarvestRecordEnvelope {
   const to = batch.interval.to ?? context.at
-  const segmentRef = harvestSegmentRef(batch.segment)
+  const segmentRef = harvestSegmentRef(batch.segment, context.company)
   const recordId = harvestBatchRecordId(batch.segment, { from: batch.interval.from, to })
   return {
     recordId,
@@ -246,9 +262,14 @@ export function harvestBatchEnvelope(
 
 // ————————————————————————— 三、落库口（写口注入；本件零 IO） —————————————————————————
 
-/** PORT-HIST 批量写口（同域多记录一事务：要么整批落库、要么零落库） */
+/** PORT-HIST 批量写口（同域多记录一事务：要么整批落库、要么零落库）＋记录存在性读 */
 export interface HarvestRecordSink {
   appendMany(records: readonly unknown[]): readonly { readonly recordId: string; readonly appended: boolean }[]
+  /**
+   * 记录类型存在性读（只读；PORT-HIST `get` 的存在性投影）。封批面据此判 `segment_ref` 是否指向
+   * **真实存在**的 REC-LIFE-04——engine 侧零 IO，存在事实唯一在此取；调用方不得自填「存在」。
+   */
+  recordTypeOf(recordId: string): string | undefined
 }
 
 /** 落库状态（pending＝收集中/未封批；refused＝按规矩拒写；failed＝写口异常） */
@@ -360,6 +381,24 @@ export function createHarvestRecordingLedger(inner: HarvestBatchLedger, options:
       if (terminal === 'unknown') {
         // ENU-53 五值不含 unknown：终态未采集到＝不臆造、不落半套（批次＋证据项整批拒写）
         refuse(cell, '执行终态未采集到（ENU-53 五值不含 unknown）——不臆造终态、不落半套')
+        return sealed
+      }
+      // 引用止血（FIX-05②；§六 首项/§十五-2）：segment_ref 只认在库的 REC-LIFE-04（id＝life.ts 约定）
+      const segmentRef = harvestSegmentRef(segment, options.company)
+      // 存在性读同样不得抛到主循环（D1）：目标行坏（payload 非 JSON／形状不合契约）时 PORT-HIST 读面
+      // fail-closed 抛 `store/hist:corrupt-row`——目标类型**不可判定**≠「未落库」也≠「在库」：按拒写具名
+      // 处置（不停 pending、不落半套），底层 subcause 随理由同行（不吞）
+      let segmentType: string | undefined
+      try {
+        segmentType = options.sink.recordTypeOf(segmentRef.refId)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        refuse(cell, `corrupt-life04-row：segment_ref → ${SEGMENT_REF_TYPE}（${segmentRef.refId}）在库行不可读（${message}）——引用目标不可判定，不得落库；批次＋证据项整批拒写`)
+        return sealed
+      }
+      if (segmentType !== SEGMENT_REF_TYPE) {
+        const where = segmentType === undefined ? '未落库' : `在库类型=${segmentType}（非出工段）`
+        refuse(cell, `segment_ref → ${SEGMENT_REF_TYPE}（${segmentRef.refId}）${where}——悬空引用不得落库；批次＋证据项整批拒写`)
         return sealed
       }
       const to = batch.interval.to ?? at

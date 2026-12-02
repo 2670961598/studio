@@ -296,9 +296,11 @@ export interface HarvestBatchView {
 export type HarvestRecordOutcomeName = 'recorded' | 'duplicate' | 'conflict' | 'missing'
 export type HarvestSealOutcomeName = 'sealed' | 'duplicate' | 'conflict' | 'missing'
 
-/** 证据项登记附加面（已观测值透传；不猜路径） */
+/** 证据项登记附加面（已观测值透传；不猜路径、不补缺口） */
 export interface HarvestEvidenceExtra {
   readonly reportPath?: string
+  /** 调用方已观测的批次缺口（如 FIX-04② 补终态来源）——并入 REC-EVD-01.gaps，随四要件缺口同落 */
+  readonly gaps?: readonly string[]
 }
 
 export interface HarvestRecordOutcome {
@@ -428,7 +430,7 @@ export function createHarvestBatchLedger(): HarvestBatchLedger {
       cell.signature = signature
       cell.completeness = completenessOf(requirements)
       cell.executionTerminal = requirements.executionTerminal
-      cell.gaps = [...requirements.gaps]
+      cell.gaps = [...requirements.gaps, ...(extra?.gaps ?? [])]
       cell.items = [...evidenceItemsOf({ segment: cell.segment, requirements, ...(extra?.reportPath !== undefined ? { reportPath: extra.reportPath } : {}) })]
       cell.status = 'recorded'
       return { status: 'recorded', batch: viewOf(cell) }

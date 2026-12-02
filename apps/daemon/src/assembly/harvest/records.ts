@@ -15,9 +15,14 @@
  *
  * fail-closed：写口异常一律抛回调用方（decorator 记 failed＋具名理由，验收输入闸拒）；
  * 三不入·库闸（生产=runtime 的 outbound.gate.guardStoreRecord）拒写＝整批未落库。
+ *
+ * 引用止血（FIX-05②）：落口另暴露 `recordTypeOf`（PORT-HIST `get` 的存在性投影，程序读上下文
+ * 公司维＝装配公司）——封批面据此判 REC-EVD-01 `segment_ref` 是否指向真实存在的 REC-LIFE-04；
+ * 本件不判定、只供事实（判定归 engine/harvest/records.ts）。
  */
+import type { ReadContext } from '@studio-next/contract'
 import { createHistFace, type HistFace, type Ledger } from '@studio-next/store'
-import type { HarvestRecordSink } from '../../engine/harvest/records.ts'
+import { HARVEST_RECORD_WRITTEN_BY, type HarvestRecordSink } from '../../engine/harvest/records.ts'
 
 /** 装配面（sink＝引擎注入的落库口；hist＝读回/对账句柄，读写同出一句柄——v2/14 §1.6） */
 export interface HarvestRecordAssembly {
@@ -27,6 +32,8 @@ export interface HarvestRecordAssembly {
 
 export interface AssembleHarvestRecordsDeps {
   readonly ledger: Ledger
+  /** 装配公司（程序读上下文公司维；与引擎 records 写面同一 `config.company`） */
+  readonly company: string
   /** 三不入·库闸（生产=runtime 的 outbound.gate.guardStoreRecord；测试可省） */
   readonly guardRecord?: (record: unknown) => unknown
   /** 装配/写口失败观测行（软失败：只记日志，不改写口结论） */
@@ -39,7 +46,19 @@ export interface AssembleHarvestRecordsDeps {
  */
 export function assembleHarvestRecords(deps: AssembleHarvestRecordsDeps): HarvestRecordAssembly {
   const hist = createHistFace(deps.ledger.db)
+  // 程序读上下文（v2/14 §0.2-1 读方法必带；公司维两槽同填——与 engine/records/wire.ts 同口径）
+  const readContext: ReadContext = {
+    readScope: {
+      company: { companyId: deps.company, slug: deps.company },
+      fields: ['records.record_type'],
+      purpose: '收割证据封批面 segment_ref 存在性读（assembly/harvest/records）',
+    },
+    caller: { callerId: HARVEST_RECORD_WRITTEN_BY, kind: 'program', programRef: HARVEST_RECORD_WRITTEN_BY },
+  }
   const sink: HarvestRecordSink = {
+    recordTypeOf(recordId) {
+      return hist.get(recordId, readContext)?.recordType
+    },
     appendMany(records) {
       const tx = hist.begin()
       try {

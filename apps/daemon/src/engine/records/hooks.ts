@@ -147,8 +147,11 @@ export function recordRosterLoad(args: {
 }
 
 /**
- * 相位 4 收割：出工段 REC-LIFE-04（前件＝生效任命/计划锁/授权结果/资格）→ 收割批次 REC-EVD-01
- * （segment_ref 只认已落库 LIFE-04）。两写面均 fail-closed：前件未落即拒，不臆造段/批次。
+ * 相位 4 收割：出工段 REC-LIFE-04（前件＝生效任命/计划锁/授权结果/资格；缺一即拒，不臆造段）。
+ *
+ * 生产者收敛（FIX-05②）：本钩子**不再写 REC-EVD-01**——收割批次的唯一权威生产者＝封批面
+ * `engine/harvest/records.ts`（携 REC-EVD-02×N＋完整性＋gaps；segment_ref 只认在库 LIFE-04）。
+ * 旧观察面草案（drafts.harvestBatchDraft／wire.harvest）已退役，避免同单双写与 recordId 两形。
  */
 export function recordHarvest(args: {
   readonly records: RecordWirePort
@@ -156,12 +159,8 @@ export function recordHarvest(args: {
   readonly attempt: number
   readonly personId: string
   readonly at: number
-  readonly terminal: 'completed' | 'error' | 'blocked' | 'aborted' | 'limit_exceeded'
   readonly workspace?: string
   readonly briefRef?: string
-  readonly usage?: readonly { readonly item: string; readonly amount: number; readonly unit: string }[]
-  readonly cost?: readonly { readonly item: string; readonly amount: number; readonly unit: string }[]
-  readonly gaps?: readonly string[]
 }): void {
   args.records.workSegment({
     ticket: args.ticket,
@@ -170,16 +169,6 @@ export function recordHarvest(args: {
     at: args.at,
     ...(args.workspace !== undefined ? { workspace: args.workspace } : {}),
     ...(args.briefRef !== undefined ? { briefRef: args.briefRef } : {}),
-  })
-  args.records.harvest({
-    ticket: args.ticket,
-    attempt: args.attempt,
-    at: args.at,
-    actor: args.personId,
-    terminal: args.terminal,
-    gaps: args.gaps ?? [],
-    usage: args.usage ?? [],
-    cost: args.cost ?? [],
   })
 }
 
@@ -216,7 +205,7 @@ export function recordStartChain(args: {
   })
 }
 
-/** 相位 4 收割：B 面收割批次（LIFE-04→EVD-01）＋ C 面 EVD-03→WORK-08＋M-10；事实缺省回落刀A 迁移缝 */
+/** 相位 4 收割：B 面出工段（LIFE-04）＋ C 面 EVD-03→WORK-08＋M-10；事实缺省回落刀A 迁移缝 */
 export function recordHarvestChain(args: {
   readonly records: RecordWirePort
   readonly ticket: string
@@ -226,7 +215,6 @@ export function recordHarvestChain(args: {
   readonly personId: string
   readonly fromState: string
   readonly toState: string
-  readonly terminal: 'completed' | 'error' | 'blocked' | 'aborted' | 'limit_exceeded'
   readonly workspace?: string
   readonly briefRef?: string
   readonly facts?: HarvestChainFacts | undefined
@@ -237,7 +225,6 @@ export function recordHarvestChain(args: {
     attempt: args.attempt,
     personId: args.personId,
     at: args.at,
-    terminal: args.terminal,
     ...(args.workspace !== undefined ? { workspace: args.workspace } : {}),
     ...(args.briefRef !== undefined ? { briefRef: args.briefRef } : {}),
   })

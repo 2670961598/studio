@@ -321,14 +321,14 @@ describe('刀B 前件闸：LIFE-04 出工段 / EVD-01 收割批次（缺件即�
     }
   })
 
-  it('写面同一闸：workSegment/harvest 拒写且 records 零行（LIFE-04/EVD-01 不落臆造行）', async () => {
+  it('写面同一闸：workSegment 拒写且 records 零行（LIFE-04 不落臆造行）；观察面已无 EVD-01 写面（FIX-05② 收敛）', async () => {
     const { ledger, wire } = await wireWith('segment-refuse', { roster: ROSTER, rootGrant: ROOT_FACT })
     wire.rosterLoad({ at: T0, reason: 'boot' })
     const segment = wire.workSegment({ ticket: 'DEMO-1', attempt: 1, personId: 'ENG-1', at: T0 })
     expect(segment.ok).toBe(false)
-    const harvest = wire.harvest({ ticket: 'DEMO-1', attempt: 1, at: T0, actor: 'ENG-1', terminal: 'completed', gaps: [], usage: [], cost: [] })
-    expect(harvest.ok).toBe(false)
-    if (!harvest.ok) expect(harvest.reason).toContain('segment_ref')
+    // FIX-05②：REC-EVD-01 唯一权威生产者＝封批面 engine/harvest/records.ts（segment_ref 只认在库 LIFE-04）；
+    // 观察面旧 harvest 写面已退役——端口上不存在该方法，不再有第二写者
+    expect('harvest' in wire).toBe(false)
     expect(rowsOf(ledger, 'REC-LIFE-04')).toHaveLength(0)
     expect(rowsOf(ledger, 'REC-EVD-01')).toHaveLength(0)
   })

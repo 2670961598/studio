@@ -11,7 +11,9 @@
  *   - docs/v2/08 §1.4（批次是 EX-2+ 验收强制输入；完整性存疑不得判接受）、§1.3/§2.4-4（来源锚两级）；
  *     §1.5（执行观察≠验收≠结清）；
  *   - docs/v2/09 ENU-48（八要素 ID）/ENU-49（来源两级）/ENU-50（要素三态）/ENU-53（终态五值）/
- *     ENU-60（完整性三态）。
+ *     ENU-60（完整性三态）；
+ *   - docs/v2/11 §十五-2（跨记录不变量：segment_ref 不得悬空——FIX-05②：正例用例先种在库 LIFE-04，
+ *     `segment_ref.refId`＝life.ts `workSegmentRecordId` 产物约定；悬空止血负例见 harvest-records-segment-ref）。
  *
  * 断言纪律：台账＝真 SQLite（openLedger）＋真 PORT-HIST 面（createHistFace）＋真引擎（第 4 相位）；
  * fake 只替代平台与执行体；不 mock LLM、不重试。负例断言**拒绝面**（不落半套、不臆造终态、
@@ -41,9 +43,11 @@ import {
   type HarvestRecordingLedger,
 } from '../../src/engine/harvest/records.ts'
 import { acceptanceInputOf } from '../../src/engine/harvest/stages.ts'
+import { workSegmentRecordId } from '../../src/engine/records/life.ts'
 import { assembleHarvestRecords } from '../../src/assembly/harvest/records.ts'
 import { validateEvidenceItem, validateHarvestBatch } from '../../../../packages/contract/src/records/evd.ts'
 import { createTicket, createWorkStack, disposeWorkStacks, eventsNamed, runTicks } from './records/fixtures/work-stack.ts'
+import { seedWorkSegment } from './records/fixtures/seed-life04.ts'
 
 const COMPANY = 'demo'
 /** 读上下文（v2/14 §0.2-1：读方法必带；公司维=被测公司，两槽同填——V2 身份表落位前同值） */
@@ -67,6 +71,12 @@ async function openStores(label: string): Promise<{ ledger: Ledger; hist: HistFa
   roots.push(root)
   const ledger = openLedger(path.join(root, 'ledger.sqlite'))
   return { ledger, hist: createHistFace(ledger.db) }
+}
+
+/** 真台账＋真记录面＋**在库出工段**（REC-EVD-01 segment_ref 只认真实 LIFE-04 行——FIX-05②） */
+async function seededStores(label: string): Promise<{ ledger: Ledger; hist: HistFace; segmentRecordId: string }> {
+  const stores = await openStores(label)
+  return { ...stores, segmentRecordId: seedWorkSegment(stores.hist, COMPANY, SEGMENT.ticket, SEGMENT.attempt) }
 }
 
 /** 四要件齐（EX-0/1 常态；终态自报 completed——仅作观察） */
@@ -127,8 +137,8 @@ function iso(ms: number): string {
 
 describe('批次落库：REC-EVD-01（批次）＋REC-EVD-02（证据项）真写口可读回', () => {
   it('封批整批原子落库：1 条批次＋4 条证据项，契约判定件全绿，结构位随记录同行', async () => {
-    const { ledger: db, hist } = await openStores('positive')
-    const assembly = assembleHarvestRecords({ ledger: db })
+    const { ledger: db, hist } = await seededStores('positive')
+    const assembly = assembleHarvestRecords({ ledger: db, company: COMPANY })
     const batches = createHarvestRecordingLedger(createHarvestBatchLedger(), {
       sink: assembly.sink,
       company: COMPANY,
@@ -149,6 +159,9 @@ describe('批次落库：REC-EVD-01（批次）＋REC-EVD-02（证据项）真�
     expect(record.effectiveState).toBe('effective')
     expect(record.effectiveTime).toEqual({ from: iso(1500) })
     expect(record.basisRefs).toEqual([])
+    // 形状钉死（FIX-05② 收尾加厚；字面值——不从被测函数导出）：批次 id＝出工段×采集区间，
+    // 非观察面旧形 `rec-evd-01:<公司>:<单>:<attempt>`（旧形必红）
+    expect(record.recordId).toBe('REC-EVD-01.T-1.att1.1000-1500')
 
     // ② 收割者≠交付者结构位：声明与关系要件随证明边界同行（DEC-OPEN-13 未裁不读成已独立）
     expect(record.proofBoundary).toContain('收割者≠交付者')
@@ -158,13 +171,18 @@ describe('批次落库：REC-EVD-01（批次）＋REC-EVD-02（证据项）真�
 
     // ③ payload：四要件观察面＋区间幂等键（REC-EVD-01 不变量）
     const payload = record.payload as Record<string, unknown>
-    expect(payload['segment_ref']).toEqual({ refType: 'REC-LIFE-04', refId: 'T-1@att1', refVersion: '1.0.0' })
+    // FIX-05②：refId＝life.ts 产物约定（真 LIFE-04 行 id），不再写 `<单号>@att<n>` 悬空形
+    const segmentRecordId = workSegmentRecordId(COMPANY, SEGMENT.ticket, SEGMENT.attempt)
+    // 形状钉死（字面值）：LIFE-04 记录 id＝life.ts 产物约定 `rec-life-04:<公司>:<单>:<attempt>`，非 `<单>@att<n>`
+    expect(segmentRecordId).toBe('rec-life-04:demo:T-1:1')
+    expect(payload['segment_ref']).toEqual({ refType: 'REC-LIFE-04', refId: segmentRecordId, refVersion: '1.0.0' })
+    expect(hist.get(segmentRecordId, READ_CTX)?.recordType).toBe('REC-LIFE-04')
     expect(payload['harvest_completeness']).toBe('complete')
     expect(payload['execution_terminal']).toBe('completed')
     expect(payload['gaps']).toEqual([])
     expect(payload['source_cursor']).toBe(harvestIntervalKey(SEGMENT, { from: 1000, to: 1500 }))
     expect(payload['idempotency_key']).toEqual({
-      segment_ref: { refType: 'REC-LIFE-04', refId: 'T-1@att1', refVersion: '1.0.0' },
+      segment_ref: { refType: 'REC-LIFE-04', refId: segmentRecordId, refVersion: '1.0.0' },
       collection_from: iso(1000),
       collection_to: iso(1500),
     })
@@ -197,8 +215,8 @@ describe('批次落库：REC-EVD-01（批次）＋REC-EVD-02（证据项）真�
   })
 
   it('重复封批幂等：同键同内容零第二副作用（批次 1 行、证据项 4 行不增）', async () => {
-    const { ledger: db, hist } = await openStores('idem')
-    const assembly = assembleHarvestRecords({ ledger: db })
+    const { ledger: db, hist } = await seededStores('idem')
+    const assembly = assembleHarvestRecords({ ledger: db, company: COMPANY })
     const batches = createHarvestRecordingLedger(createHarvestBatchLedger(), { sink: assembly.sink, company: COMPANY, now: () => 2000 })
     runBatch(batches, completeRequirements())
     const firstId = batches.recordingOf(SEGMENT)?.batchRecordId
@@ -214,8 +232,8 @@ describe('批次落库：REC-EVD-01（批次）＋REC-EVD-02（证据项）真�
   })
 
   it('不完整批次如实落库：harvest_completeness=incomplete＋gaps 非空，不冒充 complete', async () => {
-    const { ledger: db, hist } = await openStores('incomplete')
-    const assembly = assembleHarvestRecords({ ledger: db })
+    const { ledger: db, hist } = await seededStores('incomplete')
+    const assembly = assembleHarvestRecords({ ledger: db, company: COMPANY })
     const batches = createHarvestRecordingLedger(createHarvestBatchLedger(), { sink: assembly.sink, company: COMPANY, now: () => 2000 })
     runBatch(batches, missingReportRequirements())
 
@@ -246,8 +264,9 @@ describe('批次落库：REC-EVD-01（批次）＋REC-EVD-02（证据项）真�
 
 describe('fail-closed：缺证不落半套、写口异常不冒已落库', () => {
   it('终态未采集到（unknown）：整批拒写（零记录）、状态 refused 具名理由、验收输入闸拒', async () => {
-    const { ledger: db, hist } = await openStores('refused')
-    const assembly = assembleHarvestRecords({ ledger: db })
+    // 出工段已在库：本例只验终态闸（与 segment_ref 止血闸互不掩盖）
+    const { ledger: db, hist } = await seededStores('refused')
+    const assembly = assembleHarvestRecords({ ledger: db, company: COMPANY })
     const batches = createHarvestRecordingLedger(createHarvestBatchLedger(), { sink: assembly.sink, company: COMPANY, now: () => 2000 })
     runBatch(batches, terminalNotCollectedRequirements())
 
@@ -271,6 +290,7 @@ describe('fail-closed：缺证不落半套、写口异常不冒已落库', () =>
   it('写口异常：状态 failed、具名理由、零记录（不把写失败读成已落库）', async () => {
     const { ledger: db, hist } = await openStores('failed')
     const brokenSink: HarvestRecordSink = {
+      recordTypeOf: () => 'REC-LIFE-04',
       appendMany: () => {
         throw new Error('store/hist:unavailable（模拟写口故障）')
       },
@@ -301,20 +321,22 @@ describe('fail-closed：缺证不落半套、写口异常不冒已落库', () =>
 // ————————————————————————— 三、真机接线：第 4 相位写记录（真引擎真台账） —————————————————————————
 
 describe('真机接线：引擎第 4 相位（收割）写 REC-EVD-01/02 到真实记录面', () => {
-  it('成功收割 → 记录面 1 条批次＋4 条证据项，引用本单出工段', async () => {
-    const stack = await createWorkStack('evd-rec', {}, { harvestRecordsOf: (ledger) => assembleHarvestRecords({ ledger }).sink })
+  it('成功收割（出工段在库）→ 记录面 1 条批次＋4 条证据项，segment_ref 引用真 LIFE-04 行', async () => {
+    const stack = await createWorkStack('evd-rec', {}, { harvestRecordsOf: (ledger) => assembleHarvestRecords({ ledger, company: COMPANY }).sink })
     try {
       const ticket = await createTicket(stack, 'V2 证据批次落库单')
+      // 出工段先在库（v0 任职链未落时生产 LIFE-04 写面恒拒——夹具按 life.ts 约定种行）
+      const hist = createHistFace(stack.ledger.db)
+      seedWorkSegment(hist, COMPANY, ticket, 1)
       await runTicks(stack, 2)
       expect(eventsNamed(stack.ledger, ticket, 'GATE_PASS')).toHaveLength(1)
 
-      const hist = createHistFace(stack.ledger.db)
       const rows = hist.query({ company: COMPANY, type: 'REC-EVD-01' }, READ_CTX)
       expect(rows).toHaveLength(1)
       const record = rows[0]
       if (record === undefined) throw new Error('真机收割批次未落库')
       const payload = record.payload as { segment_ref: { refId: string }; harvest_completeness: string; execution_terminal: string }
-      expect(payload.segment_ref.refId).toBe(`${ticket}@att1`)
+      expect(payload.segment_ref.refId).toBe(workSegmentRecordId(COMPANY, ticket, 1))
       expect(payload.harvest_completeness).toBe('complete')
       expect(payload.execution_terminal).toBe('completed')
       expect(hist.query({ company: COMPANY, type: 'REC-EVD-02' }, READ_CTX)).toHaveLength(4)
@@ -324,7 +346,7 @@ describe('真机接线：引擎第 4 相位（收割）写 REC-EVD-01/02 到真�
   })
 
   it('缺 REPORT 的收割 → 批次如实 incomplete；终态未采到的批次不落库（fail-closed 真机面）', async () => {
-    const stack = await createWorkStack('evd-rec-neg', {}, { harvestRecordsOf: (ledger) => assembleHarvestRecords({ ledger }).sink })
+    const stack = await createWorkStack('evd-rec-neg', {}, { harvestRecordsOf: (ledger) => assembleHarvestRecords({ ledger, company: COMPANY }).sink })
     try {
       const ticket = await createTicket(stack, 'V2 证据批次缺证单')
       stack.mode.value = 'incomplete' // turn_end.completed=false：四要件缺终态、终态观察细分不可得=unknown

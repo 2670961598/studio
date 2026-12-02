@@ -359,7 +359,7 @@ export function buildServeRuntime(
     notify: costNotifyOutlet,
     ...(catalog !== undefined ? { catalog } : {}),
     // 收割证据落库口（REC-EVD-01/02 → PORT-HIST）：第 4 相位封批整批原子写（assembly/harvest/records-wire.ts）
-    harvestRecords: wireServeHarvestRecords({ ledger, guardRecord: outbound.gate.guardStoreRecord, log }),
+    harvestRecords: wireServeHarvestRecords({ ledger, company: config.company, guardRecord: outbound.gate.guardStoreRecord, log }),
     // 批示归一层（studio-dev-171，docs/18-§2.5）：恒注入（装配缝=engine/directive/
     // serve-config.ts——leader 表随快照，热重载整组换）
     directives: buildServeDirectiveDeps(

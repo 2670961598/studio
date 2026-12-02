@@ -12,8 +12,11 @@
  *
  * 本件核心纪律：**请求型/事件型可直写，决定型必须先有权源/前置记录**——
  *   - 可直接写：REC-WORK-01（请求型，无决定面，v2/11 §0.2）；
- *   - 条件可写：REC-WORK-06（决定型：边序列前置记录齐＋规则依据齐＋决定面）、REC-EVD-01
- *     （事件型：需 REC-LIFE-04 出工段引用）；
+ *   - 条件可写：REC-WORK-06（决定型：边序列前置记录齐＋规则依据齐＋决定面）；
+ *   - **REC-EVD-01 不在本件**（FIX-05② 生产者收敛）：收割批次唯一权威生产者＝封批面
+ *     `engine/harvest/records.ts`（携 REC-EVD-02×N＋完整性＋gaps；segment_ref 只认在库 LIFE-04）；
+ *     本件旧草案 `harvestBatchDraft`（恒空采集项/完整性 unknown、recordId 不含采集区间）已退役，
+ *     `PENDING_PREREQ_FAMILIES` 仍登记该族供只读识别/前件点名；
  *   - 刀D（studio-dev-561）已解除的族：WORK-12/17、ACC-01/02、CHG-01、REV-01、MEM-03、
  *     EVD-04 的草案在 `close-drafts.ts`/`governance-drafts.ts`；族不在本表阻断清单内，
  *     但前置件未落时仍由契约校验器＋被引记录存在性闸拒写（fail-closed）。
@@ -23,7 +26,7 @@
  * 路径拒写（不写半条）——拒绝日志逐边点名缺件，不再以「无对应边」笼统拒写。
  */
 import type { IssueRecord } from '@studio-next/contract'
-import { legalWorkExits, validateHarvestBatch } from '@studio-next/contract/records'
+import { legalWorkExits } from '@studio-next/contract/records'
 import type { DraftDecisionFaceInput, DraftRecordRef, RecordDraft, RecordDraftGate } from './types.ts'
 import { EDGE_PRODUCER_TYPE, requiredEvidenceOf, workEdgesOf, workStateOf } from './state-map.ts'
 
@@ -285,74 +288,6 @@ export function workTransitionDrafts(args: {
 }
 
 /**
- * 收割 → REC-EVD-01 收割批次草案（相位 4；事件型）。必需 `segmentRef`＝REC-LIFE-04 出工段
- * （§六 字段表首项）——v0 任职/出工链无生产者时由调用方判缺并走 blockedDraftFor。
- */
-export function harvestBatchDraft(args: {
-  readonly ticket: string
-  readonly attempt: number
-  readonly at: number
-  readonly company: string
-  readonly actor: string
-  readonly terminal: 'completed' | 'error' | 'blocked' | 'aborted' | 'limit_exceeded'
-  readonly gaps: readonly string[]
-  readonly usage: readonly { readonly item: string; readonly amount: number; readonly unit: string }[]
-  readonly cost: readonly { readonly item: string; readonly amount: number; readonly unit: string }[]
-  readonly segmentRef?: DraftRecordRef
-  readonly sourceCursor?: string
-  readonly windowFrom?: number
-  readonly windowTo?: number
-}): DraftOutcome {
-  if (args.segmentRef === undefined) {
-    return {
-      ok: false,
-      recordType: 'REC-EVD-01',
-      code: 'record-prereq-missing',
-      reason:
-        'REC-EVD-01 首项 segment_ref（→REC-LIFE-04 出工段）未落——LIFE-04 写面已接（刀B）但『生效任命／REC-WORK-05／REC-AUTH-02／CAP-02』前件未落，' +
-        '收割批次不臆造（§六 首项）；前件到货即按记录 id 约定自动转绿',
-    }
-  }
-  const at = isoAt(args.at)
-  return {
-    ok: true,
-    // 族不变量二道闸：收割批次三不变量（§六）——判据唯一源=contract，本件不复制
-    gate: { validate: (record) => validateHarvestBatch(record) },
-    draft: {
-      recordType: 'REC-EVD-01',
-      recordId: `rec-evd-01:${args.company}:${args.ticket}:${args.attempt}`,
-      producedAt: at,
-      decidedBy: args.actor,
-      effectiveState: 'effective',
-      effectiveFrom: at,
-      idempotencyKey: {
-        recordType: 'REC-EVD-01',
-        subjectId: args.ticket,
-        operationClass: 'harvest',
-        requesterSequence: `${args.attempt}`,
-      },
-      proofBoundary: '本记录证明：执行面收割批次已登记（出工段/来源游标/所收集项/完整度/缺口/执行面自报终态/用量与成本）；不证明执行结果合格（判断归四要件与验收）。',
-      payload: {
-        segment_ref: args.segmentRef,
-        source_cursor: args.sourceCursor ?? `attempt-${args.attempt}`,
-        collected_items: [],
-        harvest_completeness: 'unknown',
-        gaps: [...args.gaps],
-        // ENU-53 执行终态五值（执行面自报仅作观察，不压布尔）
-        execution_terminal: args.terminal,
-        usage_and_cost: { usage: [...args.usage], cost: [...args.cost] },
-        // §0.4-5 特化键：（出工段×采集区间）
-        idempotency_key: {
-          segment_ref: args.segmentRef,
-          collection_from: isoAt(args.windowFrom ?? args.at),
-          collection_to: isoAt(args.windowTo ?? args.at),
-        },
-      },
-    },
-  }
-}
-
-/**
  * 现阶段拒写族清单（生产写面已接、前置链未注册——逐类给阻断件；不臆造）。
  * 键＝记录类型，值＝{ 相位, 阻断件, 依据 }；docs/17-§2 映射表与本表同源。
  */
@@ -391,9 +326,9 @@ export const PENDING_PREREQ_FAMILIES: Readonly<
     ref: 'v2/11 §3.1',
   },
   'REC-EVD-01': {
-    phase: '收割尾',
-    missing: ['REC-LIFE-04 出工段（segment_ref 只认已落库记录）'],
-    ref: 'v2/11 §六',
+    phase: '收割封批',
+    missing: ['REC-LIFE-04 出工段（segment_ref 只认在库记录，id＝life.ts workSegmentRecordId；唯一生产者＝engine/harvest/records.ts 封批面）'],
+    ref: 'v2/11 §六/§十五-2',
   },
 }
 

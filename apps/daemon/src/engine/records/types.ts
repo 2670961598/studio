@@ -158,18 +158,6 @@ export interface RecordPhaseFactsPort {
   acceptance(args: RecordChainPhaseArgs): AcceptanceChainFacts | undefined
 }
 
-/** 收割批次入参（相位 4 收割；REC-EVD-01 事件型，但仍需出工段引用） */
-export interface RecordHarvestArgs {
-  readonly ticket: string
-  readonly attempt: number
-  readonly at: number
-  readonly actor: string
-  readonly terminal: 'completed' | 'error' | 'blocked' | 'aborted' | 'limit_exceeded'
-  readonly gaps: readonly string[]
-  readonly usage: readonly { readonly item: string; readonly amount: number; readonly unit: string }[]
-  readonly cost: readonly { readonly item: string; readonly amount: number; readonly unit: string }[]
-}
-
 // —— 刀D（studio-dev-561）：结清/复盘/问责/变更链/记忆分流/价值评估 ——
 //
 // 入参一律取 contract 的 payload 类型（形状唯一源=v2/11 §一 74 类），本件只补
@@ -340,7 +328,6 @@ export interface RecordWirePort {
   }
   intake(args: RecordIntakeArgs): RecordWriteResult
   transition(args: RecordTransitionArgs): RecordWriteResult
-  harvest(args: RecordHarvestArgs): RecordWriteResult
   /** 刀B 相位 0：名册 → LIFE-05 禁配申报 → AUTH-01 授权链 → LIFE-01 任命（逐条三态，不打断拍） */
   rosterLoad(args: RecordRosterLoadArgs): readonly RecordWriteResult[]
   /** 刀B 相位 4：出工段 LIFE-04（生效任命／WORK-05／AUTH-02／CAP-02 前件缺一即拒——不臆造段） */

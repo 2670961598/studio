@@ -40,6 +40,9 @@
  *     字段维（ReadScope.fields）本单只校验「非空声明」，payload 字段级遮罩仍归 IMPL-04-08/port 完整刀
  *     （get/query 直返原 payload——字段级越权不在本单冒充已闭合）。
  *   - 零 `Date.now` 依赖：created_at 由注入时钟（缺省 Date.now）供，测试可复现。
+ *   - 载荷引用完整性**最小面**（FIX-05②；hist/refs.ts）：append 对登记位（REC-EVD-01.segment_ref→
+ *     REC-LIFE-04）悬空＝拒写（store/hist:dangling-ref）；reconcile 对历史悬空行只读报 missing
+ *     （零回填）。其余族 payload 引用位归各生产闸，本面不越权重判（范围与风险见 refs.ts 头注）。
  */
 import type { DatabaseSync } from 'node:sqlite'
 import { configInvalid, type MemoryDomain, type ReadContext, type ReconcileDifferenceKind } from '@studio-next/contract'
@@ -60,6 +63,7 @@ import {
   type HistReadMethod,
   type HistRecord,
 } from './hist/read.ts'
+import { assertPayloadRefsExist, correctsTarget, danglingRefDifferences } from './hist/refs.ts'
 import {
   classifyRowForRead,
   createUnknownRecordTracker,
@@ -291,22 +295,17 @@ function assertLandable(record: HistRecord): void {
   }
 }
 
-/** REC-COR-01 修正目标链接：payload.corrects 须含目标记录（不覆盖原行的机械前提） */
-function correctsTarget(payload: unknown, targetRecordId: string): boolean {
-  if (typeof payload !== 'object' || payload === null) return false
-  const corrects = (payload as { corrects?: unknown }).corrects
-  return (
-    Array.isArray(corrects) &&
-    corrects.some((item) => typeof item === 'object' && item !== null && (item as { refId?: unknown }).refId === targetRecordId)
-  )
-}
-
 /**
  * v14 记录面工厂（db 须已 migrate 到 v15；本面只读写 `records`，不触 events/cost_daily）。
  * 写面唯一：append/correct；读面 get/query/reconcile/memory 均 fail-closed 于坏行。
  */
 export function createHistFace(db: DatabaseSync, options: HistFaceOptions = {}): HistFace {
   const clock = options.now ?? (() => Date.now())
+  /** 记录存在性投影（引用位判定用；写面/对账面的库内事实——不经读面闸，公司维由外层调用方读上下文把守） */
+  const typeOfRecord = (recordId: string): string | undefined => {
+    const row = db.prepare('SELECT record_type FROM records WHERE record_id = ?').get(recordId) as SqlRow | undefined
+    return row === undefined ? undefined : str(row, 'record_type')
+  }
   // 读面闸/审计（缺省/越权＝拒；onRead 缺省＝不落审计行，闸行为不变）
   const read = createHistReadGuards(options.onRead === undefined ? { now: clock } : { now: clock, onRead: options.onRead })
   const forwardCompat = options.forwardCompatUnknownTypes !== false
@@ -388,6 +387,7 @@ export function createHistFace(db: DatabaseSync, options: HistFaceOptions = {}):
     assertTx(tx)
     const checked = requireRecord(record)
     assertLandable(checked)
+    assertPayloadRefsExist(checked, typeOfRecord)
     return insertRow(columnsOf(checked), tx)
   }
 
@@ -534,6 +534,8 @@ export function createHistFace(db: DatabaseSync, options: HistFaceOptions = {}):
               add('disorder', recordId, `修正/新版本先于被修正记录（revises → ${revises.refId}，§0.4-3 时间轴乱序）`)
             }
           }
+          // 历史悬空引用只读识别（FIX-05②）：登记位目标不存在/类型不符＝missing；零回填、零改写
+          for (const difference of danglingRefDifferences(record, typeOfRecord)) add(difference.kind, difference.recordId, difference.detail)
         }
         return {
           query: q,

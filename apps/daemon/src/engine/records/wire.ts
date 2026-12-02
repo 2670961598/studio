@@ -28,7 +28,6 @@ import type { EventRecord, ReadContext } from '@studio-next/contract'
 import type { HistFace, HistRecordRef } from '@studio-next/store'
 import { buildEnvelope } from './envelope.ts'
 import {
-  harvestBatchDraft,
   workIntakeDraft,
   workTransitionDrafts,
   type DraftOutcome,
@@ -44,7 +43,7 @@ import {
   valueEvaluationDraft,
 } from './governance-drafts.ts'
 import { coveringGrantOf, type RootGrantFact } from './authority.ts'
-import { appointmentRecordId, workSegmentDraft, workSegmentRecordId } from './life.ts'
+import { appointmentRecordId, workSegmentDraft } from './life.ts'
 import { resolveAuthorityRef, runRosterLoad } from './lifecycle.ts'
 import { personOf, positionRefIdOf, type RosterPort } from './roster.ts'
 import { reconcileProjection, type ProjectionReconciliation } from './projection.ts'
@@ -56,7 +55,6 @@ import {
   type RecordDraft,
   type RecordDraftGate,
   type RecordExceptionArgs,
-  type RecordHarvestArgs,
   type RecordIntakeArgs,
   type RecordMemoryDisposalArgs,
   type RecordRefusalCode,
@@ -361,24 +359,6 @@ export function createRecordWire(deps: RecordWireDeps): RecordWire {
           ...(args.ruleBasisRef !== undefined ? { ruleBasisRef: args.ruleBasisRef } : {}),
           ...(authorityRef !== undefined ? { authorityRef } : {}),
           ...(args.decision !== undefined ? { decision: args.decision } : {}),
-        }),
-      )
-    },
-    /** 相位 4 收割尾：REC-EVD-01（事件型；segment_ref 只认已落库 LIFE-04） */
-    harvest(args: RecordHarvestArgs): RecordWriteResult {
-      const segment = refOf(workSegmentRecordId(company, args.ticket, args.attempt))
-      return write(
-        harvestBatchDraft({
-          ticket: args.ticket,
-          attempt: args.attempt,
-          at: args.at,
-          actor: args.actor,
-          company,
-          terminal: args.terminal,
-          gaps: args.gaps,
-          usage: args.usage,
-          cost: args.cost,
-          ...(segment !== undefined ? { segmentRef: segment } : {}),
         }),
       )
     },

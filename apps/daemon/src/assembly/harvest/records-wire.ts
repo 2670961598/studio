@@ -20,6 +20,8 @@ import type { Ledger } from '@studio-next/store'
 
 export interface WireServeHarvestRecordsArgs {
   readonly ledger: Ledger
+  /** 装配公司（segment_ref 存在性读的程序读上下文公司维；与 records 写面同 `config.company`） */
+  readonly company: string
   /** 三不入·库闸（生产=runtime 的 outbound.gate.guardStoreRecord；测试可省） */
   readonly guardRecord?: (record: unknown) => unknown
   /** 装配/写口失败观测行（软失败：只记日志，不改写口结论） */
