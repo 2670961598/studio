@@ -29,6 +29,15 @@
   缺目录/缺文件自动 SKIP 不报错；产物 core-platform|core-ledger|core-company-&lt;slug&gt;-&lt;ts&gt;.*
   （全 600）与既有面同 manifest/同 7 天保留策略；SUMMARY 记 core.backed/core.skipped；
   两个同名公司目录（同 slug 冲突）用法错退出，绝不静默覆盖。
+  异地副本（task-194 P1，2026-12-02；GOV-04 演练缺口 G1）：ProgramArguments 追加
+      <string>--offsite-dir</string><string>&lt;第二位置&gt;</string>
+  或 EnvironmentVariables 设 OFFSITE_BACKUP_DIR（已挂载的另一块盘 / NAS 挂载点，**须预先存在、不自动创建**——
+  未挂载＝FAIL offsite rc=1，不在本机盘建伪异地；与备份目录同目录/嵌套/**同设备号（同盘）**=用法错 exit 2）。
+  保留策略之后由同目录 backup-offsite.sh 复制核心产物（core-platform|core-ledger|core-company / chatd）
+  并逐件 sha256 校验，异地保留同 keep-days；异地失败 → backup.log `FAIL offsite`、SUMMARY ok:false、
+  **launchd last exit 非 0**（本地备份产物不受影响）；未配置 → backup.log 与 StandardErrorPath 出
+  `WARN offsite not-configured`、SUMMARY offsite.skipped=true（明示跳过，不算成功）。
+  目标端复核：/bin/bash __REPO__/scripts/ops/backup-offsite.sh --src __BACKUP_DIR__ --dst &lt;第二位置&gt; --verify-only
 -->
 <plist version="1.0">
 <dict>

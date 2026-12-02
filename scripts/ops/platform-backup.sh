@@ -30,12 +30,19 @@
 #     产物全 600、入 manifest、同一 7 天保留策略；**缺目录/缺文件=SKIP 不算失败**（该公司
 #     未部署该面是正常态）；slug=公司目录名；同一 run 两个不同目录同名（同 slug 冲突）=用法错
 #     exit 2。SUMMARY 增 core 段（backed/skipped）。
+#   - 异地副本（task-194 P1；GOV-04 演练缺口 G1）：`--offsite-dir DIR` / env OFFSITE_BACKUP_DIR
+#     配置时，保留策略之后调同目录 backup-offsite.sh，把本地 manifest 内的核心产物
+#     （core-platform|core-ledger|core-company / chatd）复制到第二位置并逐件 sha256 校验；
+#     异地失败 → backup.log `FAIL offsite`、SUMMARY ok:false、**非零退出**（launchd last exit 可见）；
+#     本地已校验产物不受影响。**未配置 → backup.log/stderr `WARN offsite not-configured`、
+#     SUMMARY offsite.skipped=true（不算成功）**，退出码仍以本地备份为准。
 #
-# 用法：platform-backup.sh [--dry-run] [--skip-docker] [--backup-dir DIR] [--keep-days N] [--chatd-db <chat.db>]... [--core-company <companyDir>]...
+# 用法：platform-backup.sh [--dry-run] [--skip-docker] [--backup-dir DIR] [--keep-days N] [--chatd-db <chat.db>]... [--core-company <companyDir>]... [--offsite-dir DIR]
 #   环境：PLATFORM_BACKUP_DIR（缺省 $HOME/backups/studio-next；生产建议显式指向备份盘，如 <backupDir>）
 #         PLATFORM_BACKUP_CHATD_DBS（冒号分隔多个 chat.db；与 --chatd-db 合并去重）
 #         PLATFORM_BACKUP_CORE_COMPANIES（冒号分隔多个公司目录；与 --core-company 合并去重）
-#   退出：0=成功；1=备份/校验/锁失败；2=用法错误。
+#         OFFSITE_BACKUP_DIR（异地副本目录；与 --offsite-dir 二者取其一即可）
+#   退出：0=成功（未配置异地时=本地成功且 WARN 跳过异地）；1=备份/校验/锁/**异地副本**失败；2=用法错误。
 set -euo pipefail
 umask 077
 
@@ -43,23 +50,30 @@ BACKUP_DIR="${PLATFORM_BACKUP_DIR:-$HOME/backups/studio-next}"
 KEEP_DAYS=7
 DRY_RUN=0
 SKIP_DOCKER=0
+OFFSITE_DIR="${OFFSITE_BACKUP_DIR:-}"
 TAIGA_DB_CONTAINER="taiga-docker-taiga-db-1"
 MATRIX_CONTAINER="matrix-synapse"
+# 异地副本执行面（与本脚本同目录的兄弟件；部署树整体分发，缺失而配置了异地=fail）
+OFFSITE_SCRIPT="$(cd "$(dirname "$0")" 2>/dev/null && pwd -P)/backup-offsite.sh"
 
 usage() {
   cat <<'USAGE'
-用法：platform-backup.sh [--dry-run] [--skip-docker] [--backup-dir DIR] [--keep-days N] [--chatd-db <chat.db>]... [--core-company <companyDir>]...
+用法：platform-backup.sh [--dry-run] [--skip-docker] [--backup-dir DIR] [--keep-days N] [--chatd-db <chat.db>]... [--core-company <companyDir>]... [--offsite-dir DIR]
   --dry-run        只打印将执行命令，不创建目录/不写备份/不取锁
   --skip-docker    跳过 Taiga/Matrix/Matrix-config 段（不备份、不算失败；chatd 照常）。
                    不传时自动探测：docker CLI 缺失 或 docker info 失败 → 视为不可用并同样 SKIP
   --backup-dir     备份目录（缺省 $PLATFORM_BACKUP_DIR 或 $HOME/backups/studio-next）
-  --keep-days      保留天数（缺省 7；仅清理本脚本 manifest 记录的产物）
+  --keep-days      保留天数（缺省 7；仅清理本脚本 manifest 记录的产物；异地副本同此值）
   --chatd-db       chatd SQLite 路径（可重复；缺省布局 <companyDir>/var/workbench/chat.db；
                    文件缺失=SKIP 不报错；建议每公司一条）
   --core-company   core 事实源公司目录（可重复；备份 <dir>/platform、<dir>/ledger.sqlite、
                    <dir>/company 三面；缺目录/缺文件=SKIP 不报错；同一 run 同 slug 冲突 fail）
+  --offsite-dir    异地副本目录（已挂载的第二位置，须预先存在、不自动创建，与备份目录不同设备；缺省 env OFFSITE_BACKUP_DIR；未配置=WARN 跳过）：
+                    保留策略后调 backup-offsite.sh 复制核心产物（core-*/chatd-*）并逐件 sha256 校验；
+                    异地失败 → FAIL offsite + 非零退出（本地产物不受影响）
 环境：PLATFORM_BACKUP_DIR、PLATFORM_BACKUP_CHATD_DBS（冒号分隔，与 --chatd-db 合并去重）、
-      PLATFORM_BACKUP_CORE_COMPANIES（冒号分隔公司目录，与 --core-company 合并去重）
+      PLATFORM_BACKUP_CORE_COMPANIES（冒号分隔公司目录，与 --core-company 合并去重）、
+      OFFSITE_BACKUP_DIR（异地副本目录）
 USAGE
 }
 
@@ -73,6 +87,7 @@ while [ $# -gt 0 ]; do
     --keep-days) KEEP_DAYS="${2:-}"; shift 2 ;;
     --chatd-db) CHATD_DBS+=("${2:-}"); shift 2 ;;
     --core-company) CORE_COMPANIES+=("${2:-}"); shift 2 ;;
+    --offsite-dir) OFFSITE_DIR="${2:-}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "platform-backup: 未知参数 $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -307,6 +322,17 @@ EOF
     cmiss=$([ -d "${cdir}/company" ] || echo '（缺失→SKIP）')
     echo "  core company=${cdir} slug=${cslug} platform→${BACKUP_DIR}/core-platform-${cslug}-${TS}.tgz${pmiss} ledger→${BACKUP_DIR}/core-ledger-${cslug}-${TS}.db.gz${lmiss} company→${BACKUP_DIR}/core-company-${cslug}-${TS}.tgz${cmiss}"
   done <<< "$CORE_COMPANY_LIST"
+  # 异地副本计划（task-194）：未配置=WARN 跳过（明确、不算成功）；已配置=兄弟件 dry-run 逐件计划
+  if [ -z "$OFFSITE_DIR" ]; then
+    echo "  offsite: WARN not-configured（OFFSITE_BACKUP_DIR/--offsite-dir 未设→异地副本跳过，不算成功）"
+  else
+    echo "  offsite: ${OFFSITE_DIR}（keep-days 同上 ${KEEP_DAYS}；sha256 逐件校验；失败=FAIL+非零退出）"
+    if [ -f "$OFFSITE_SCRIPT" ]; then
+      "$OFFSITE_SCRIPT" --src "$BACKUP_DIR" --dst "$OFFSITE_DIR" --keep-days "$KEEP_DAYS" --dry-run | sed 's/^/    /' || echo "    offsite: dry-run 探测失败 rc=$?（正式运行将 FAIL）"
+    else
+      echo "    offsite: 执行面缺失 ${OFFSITE_SCRIPT}（正式运行将 FAIL）"
+    fi
+  fi
   exit 0
 fi
 
@@ -430,11 +456,44 @@ done < "$MANIFEST"
 mv "$TMP_MANIFEST" "$MANIFEST"
 log_line "OK retention deleted=${DELETED} keepDays=${KEEP_DAYS}"
 
-END_EPOCH="$(date +%s)"
-if [ "$DOCKER_MODE" = run ]; then
-SUMMARY="{\"ok\":true,\"ts\":\"${TS}\",\"backupDir\":\"${BACKUP_DIR}\",\"taiga\":{\"file\":\"$(basename "$TAIGA_GZ")\",\"size\":${TAIGA_SIZE},\"lines\":${TAIGA_LINES}},\"matrix\":{\"file\":\"$(basename "$MATRIX_GZ")\",\"size\":${MATRIX_SIZE}},\"matrixConfig\":{\"file\":\"$(basename "$MATRIX_CONFIG")\",\"size\":${CONFIG_SIZE}},\"chatd\":{\"backed\":${CHATD_BACKED},\"skipped\":${CHATD_SKIPPED}},\"core\":{\"backed\":${CORE_BACKED},\"skipped\":${CORE_SKIPPED}},\"retentionDeleted\":${DELETED},\"durationMs\":$(((END_EPOCH - START_EPOCH) * 1000))}"
+# —— 异地副本（task-194 P1；GOV-04 G1）：未配置=WARN 跳过（不伪成功）；配置=兄弟件复制+sha256；
+#    失败=FAIL+SUMMARY ok:false+非零退出（本地已校验产物不受影响） ——
+OFFSITE_JSON='{"configured":false,"skipped":true,"reason":"not-configured"}'
+OFFSITE_RC=0
+if [ -z "$OFFSITE_DIR" ]; then
+  log_line "WARN offsite not-configured（OFFSITE_BACKUP_DIR/--offsite-dir 未设：异地副本未做，备份仍为本机单点——GOV-04 G1）"
+  echo "platform-backup: WARN offsite not-configured（异地副本未做；配置 --offsite-dir 或 OFFSITE_BACKUP_DIR）" >&2
+elif [ ! -f "$OFFSITE_SCRIPT" ]; then
+  OFFSITE_RC=1
+  log_line "FAIL offsite 执行面缺失：${OFFSITE_SCRIPT}（已配置 --offsite-dir=${OFFSITE_DIR}）"
+  echo "platform-backup: FAIL offsite 执行面缺失：${OFFSITE_SCRIPT}" >&2
+  OFFSITE_JSON="{\"configured\":true,\"ok\":false,\"error\":\"offsite-script-missing\"}"
 else
-SUMMARY="{\"ok\":true,\"ts\":\"${TS}\",\"backupDir\":\"${BACKUP_DIR}\",\"docker\":{\"skipped\":true,\"reason\":\"${DOCKER_SKIP_REASON}\",\"sections\":[\"taiga\",\"matrix\",\"matrix-config\"]},\"chatd\":{\"backed\":${CHATD_BACKED},\"skipped\":${CHATD_SKIPPED}},\"core\":{\"backed\":${CORE_BACKED},\"skipped\":${CORE_SKIPPED}},\"retentionDeleted\":${DELETED},\"durationMs\":$(((END_EPOCH - START_EPOCH) * 1000))}"
+  OFFSITE_OUT="${BACKUP_DIR}/.offsite-out.$$"
+  set +e
+  "$OFFSITE_SCRIPT" --src "$BACKUP_DIR" --dst "$OFFSITE_DIR" --keep-days "$KEEP_DAYS" > "$OFFSITE_OUT" 2>&1
+  OFFSITE_RC=$?
+  set -e
+  while IFS= read -r oline; do [ -n "$oline" ] && log_line "OFFSITE ${oline}"; done < "$OFFSITE_OUT"
+  grep -v '^offsite OK ' "$OFFSITE_OUT" >&2 || true   # WARN/FAIL 行进 launchd err（告警面）
+  OFFSITE_LAST="$(tail -n 1 "$OFFSITE_OUT")"; rm -f "$OFFSITE_OUT"
+  case "$OFFSITE_LAST" in
+    '{'*) OFFSITE_JSON="{\"configured\":true,${OFFSITE_LAST#{}" ;;
+    *) OFFSITE_JSON="{\"configured\":true,\"ok\":false,\"error\":\"no-summary\"}" ;;
+  esac
+  if [ "$OFFSITE_RC" -ne 0 ]; then
+    log_line "FAIL offsite rc=${OFFSITE_RC}（本地备份产物完好；异地副本未完成——检查挂载/权限/空间后重跑 backup-offsite.sh）"
+    echo "platform-backup: FAIL offsite rc=${OFFSITE_RC}（本地备份完好；异地副本未完成）" >&2
+  fi
+fi
+
+END_EPOCH="$(date +%s)"
+OK=true; [ "$OFFSITE_RC" -eq 0 ] || OK=false
+if [ "$DOCKER_MODE" = run ]; then
+SUMMARY="{\"ok\":${OK},\"ts\":\"${TS}\",\"backupDir\":\"${BACKUP_DIR}\",\"taiga\":{\"file\":\"$(basename "$TAIGA_GZ")\",\"size\":${TAIGA_SIZE},\"lines\":${TAIGA_LINES}},\"matrix\":{\"file\":\"$(basename "$MATRIX_GZ")\",\"size\":${MATRIX_SIZE}},\"matrixConfig\":{\"file\":\"$(basename "$MATRIX_CONFIG")\",\"size\":${CONFIG_SIZE}},\"chatd\":{\"backed\":${CHATD_BACKED},\"skipped\":${CHATD_SKIPPED}},\"core\":{\"backed\":${CORE_BACKED},\"skipped\":${CORE_SKIPPED}},\"offsite\":${OFFSITE_JSON},\"retentionDeleted\":${DELETED},\"durationMs\":$(((END_EPOCH - START_EPOCH) * 1000))}"
+else
+SUMMARY="{\"ok\":${OK},\"ts\":\"${TS}\",\"backupDir\":\"${BACKUP_DIR}\",\"docker\":{\"skipped\":true,\"reason\":\"${DOCKER_SKIP_REASON}\",\"sections\":[\"taiga\",\"matrix\",\"matrix-config\"]},\"chatd\":{\"backed\":${CHATD_BACKED},\"skipped\":${CHATD_SKIPPED}},\"core\":{\"backed\":${CORE_BACKED},\"skipped\":${CORE_SKIPPED}},\"offsite\":${OFFSITE_JSON},\"retentionDeleted\":${DELETED},\"durationMs\":$(((END_EPOCH - START_EPOCH) * 1000))}"
 fi
 log_line "SUMMARY ${SUMMARY}"
 printf '%s\n' "$SUMMARY"
+[ "$OK" = true ] || exit 1   # 异地副本失败：SUMMARY 已落盘（ok:false），非零退出供 launchd/巡检告警

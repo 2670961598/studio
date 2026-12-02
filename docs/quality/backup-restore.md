@@ -1,4 +1,4 @@
-# 平台备份与恢复（Taiga/Matrix/chatd/core；ops，2026-11-17；2026-11-20 M5-2 增无 Docker 支持与 core 事实源）
+# 平台备份与恢复（Taiga/Matrix/chatd/core；ops，2026-11-17；2026-11-20 M5-2 增无 Docker 支持与 core 事实源；2026-12-02 task-194 增异地副本 §八、再供给清单 §九、RPO §十）
 
 > **状态（2026-11-24，M5-4a）**：Taiga/Matrix（Docker 栈）章节=历史归档，非新装默认路径；chatd/台账/公司
 > 目录备份=现役默认（`--local-only`）。新装默认=localfile＋chatd 零 Docker（plan/08）；兼容键未删——回滚零成本。
@@ -175,3 +175,99 @@ tar -xzf core-company-<slug>-<ts>.tgz -C <companyDir>   # 回 company/ git 目�
 - 备份计划任务**不能**由 launchd 直接 `/bin/bash` 启动：bash/sqlite3 子进程无外置卷 TCC 授权，`sqlite3 .backup` 失败（实测 `FAIL chatd ... .backup 失败`）。
 - 修法同 profit daemon：**launchd → node（FDA）→ spawn('/bin/bash',[script,...])**，见 `scripts/ops/backup-wrapper.mjs`；plist ProgramArguments = node + wrapper + 脚本实例路径。
 - 首跑核对（2026-11-21 06:17）：`SUMMARY ok:true, docker.skipped=true, chatd.backed=1, core.backed=3, durationMs=56000`（Docker 已退役，SKIP 属预期）。
+
+## 八、异地副本（task-194 P1；GOV-04 演练缺口 G1；2026-12-02）
+
+执行面 `scripts/ops/backup-offsite.sh`，由 `platform-backup.sh` 在**保留策略之后**调用（亦可独立重跑补齐）。
+范围＝核心四类产物 `core-platform|core-ledger|core-company-<slug>-<ts>.*`、`chatd-<slug>-<ts>.db.gz`；
+Taiga/Matrix 历史产物与 `matrix-config-*.tgz`（含 signing key）**不同步**（不把密钥再扩散一份）。
+
+| 面 | 口径 |
+|---|---|
+| 配置 | `platform-backup.sh --offsite-dir DIR` 或 env `OFFSITE_BACKUP_DIR`（**已挂载的第二位置**：另一块物理盘 / NAS 挂载点，**须预先存在、脚本不自动创建**）；与备份目录同目录/互相嵌套/**同设备号**（`stat -f %d`，兄弟目录亦然；dst 不存在时取最近存在的祖先）＝用法错 exit 2（同盘「异地」是伪副本）；dst 不存在/非目录（未挂载）＝`FAIL dst 不存在或非目录`、exit 1——不在本机盘建空目录伪报 ok |
+| 复制 | 只认本地 `.platform-backup-manifest` 内条目；逐件 src sha256 → cp 到 `.offsite-tmp.*` → **副本 sha256 相等才 rename 落位**（原子，半成品永不出现在正式名下）→ 600。dst 已有同名：sha256 相等＝已同步跳过（幂等、可重跑补齐）；**不等＝不覆盖、记 FAIL**（介质/传输损坏或外来同名文件，交人判） |
+| 清单/保留 | 异地 `<dst>/.platform-backup-offsite-manifest`（`epoch|name|sha256`，600）；保留＝同 `--keep-days`、**只删清单内且命名匹配**的产物；非脚本文件一律不动 |
+| 失败 | 单件失败不中断其余件（最大化受保护集）；`backup.log` `FAIL offsite rc=N`、SUMMARY `ok:false`、**退出码 1 → launchd `last exit code` 非 0**；WARN/FAIL 行同时进 `backup.launchd.err`。本地已校验产物不受影响 |
+| 未配置 | `backup.log` + stderr `WARN offsite not-configured`、SUMMARY `offsite:{"configured":false,"skipped":true,"reason":"not-configured"}`——**明示跳过，不算成功**；退出码仍以本地备份为准 |
+| 目标端复核 | `backup-offsite.sh --src <backupDir> --dst <dst> --verify-only`：按异地清单逐件复算 sha256，任一缺失/不符 exit 1（演练/巡检用） |
+
+```sh
+# 安装（Lead/ops 窗口执行；本次未动现役实例）：已装 plist 的 ProgramArguments 追加
+#   <string>--offsite-dir</string><string>&lt;第二位置&gt;</string>
+# 前提：异地盘已挂载且目录已手工建好（脚本不再 mkdir -p；未挂载＝FAIL offsite rc=1，不落本机盘）。
+#   现役实例跑 ~/Library/Application Support/StudioNext/bin/ 下的手工副本（不经 deploy.mjs）——
+#   backup-offsite.sh 必须随同手工落入 bin/（与 platform-backup.sh 同目录），否则每日
+#   `FAIL offsite 执行面缺失` exit 1；异地盘首跑的 TCC 授权需在窗口内实跑验证（§七同理）。
+# 首跑/补齐（不等 04:30）：
+/bin/bash scripts/ops/backup-offsite.sh --src <backupDir> --dst <第二位置> [--dry-run]
+tail -5 <backupDir>/backup.log        # 期望 OFFSITE offsite OK copied … ×N + SUMMARY offsite ok:true
+/bin/bash scripts/ops/backup-offsite.sh --src <backupDir> --dst <第二位置> --verify-only
+```
+
+SUMMARY 新增 `offsite` 段：`{"configured":true,"ok":true,"synced":N,"alreadySynced":N,"missing":N,"failed":N,"retentionDeleted":N,"keepDays":7}`。
+成本：复制＝读+写各一份保留窗内集合（现 1.8G）＋ sha256 复算；磁盘级约 10–30s（首次全量），之后只增量。
+边界：只认挂载路径，不内置网络传输；跨机（restic/rclone over ssh、对象存储）见 §十 建议；
+异地盘若与本地同机箱/同电源，仍不覆盖「整机失窃/火灾」场景——RPO 承诺按实际拓扑声明。
+**异地清单不与本地对账**：两侧 manifest 互不比对，异地中断期间本地保留段删掉的产物其副本**永久缺失且无 WARN**
+（中断超 keep-days 即发生）；只有 `--verify-only`（仅按异地清单）或人工对账能发现。
+测试：`node --test scripts/ops/backup-offsite.test.mjs`（成功/幂等补齐/sha 不符不覆盖/复制失败回退/保留/verify-only/未配置 WARN/接入 FAIL/同盘伪异地/dst 未预先存在/路径穿越守卫，12 例；正向用例的 dst 须落在与 tmpdir 不同设备的卷——取仓根所在卷 `node_modules/.cache`，同设备机器上显式失败不 skip）。
+
+## 九、密钥 / 运行配置再供给清单（GOV-04 演练缺口 G3；不含任何真实值）
+
+备份集（§1）只含**数据面**（ledger/company/platform/chatd）；下列**密钥与运行配置不在备份集**，
+整机重建时须从各自来源再供给。权限列＝guardian/守护进程的 fail-closed 要求（演练 §十一 D3 实测 0644 被拒）。
+
+| # | 项 | 位置（占位） | 来源 / 再供给 | 权限 | 备注 |
+|---|---|---|---|---|---|
+| K1 | daemon 凭据文件 | `<companyDir>/credentials/daemon.env`（guardian `daemon.envFile`） | 密码管理器 / 秘密源（ops 持有）；逐键 `KEY=VALUE` | **0600** | 键名：`STUDIO_GATEWAY_SECRET`（网关签根：**换值＝历史网关签名/在途 wkey 全部失效**，优先原值恢复）、Taiga/Matrix 口令（Docker 退役后可选）、各 executor 供应商 API key、面板 producer token。**值不入文档/日志/台账/公司 git** |
+| K2 | kimi token 文件 | `STUDIO_KIMI_TOKEN_FILE` 指向 | `scripts/ops/kimi-token-refresh.mjs` 重新登录刷新 | 0600 | 可再生；丢失只需重登 |
+| K3 | 根授权包（可选） | `STUDIO_ROOT_DELEGATION_FILE` | ops 签发 JSON 授权包 | 0600 | 未启用可略 |
+| K4 | executor CLI 登录态 | 各 CLI 自己的 home（dsh 隔离 home 见 agent.yaml） | 各 CLI 重新登录 | 按 CLI | 不在备份集；重建机逐个登录 |
+| K5 | Matrix signing key（历史） | `matrix-config-<ts>.tgz`（**在备份集**） | 备份集解出 | 600 | 备份集内唯一含密钥的产物——异地/外发须加密处置 |
+| C1 | daemon 运行配置 | `<companyDir>/daemon.yaml`（guardian.command 参数） | ops 维护的副本（git 外）；`db/platform/company/companyDir/rootDir` 等 | 644 | 不在备份集（core 三面不含它）；路径值随机器改写 |
+| C2 | executor 注册 | `<home>/.config/studio-next/agent.yaml` | ops 副本；schema=`packages/adapters/src/agentconfig.ts`（只认 `executors:` 段） | 644 | 不含密钥 |
+| C3 | 模型三档/角色/价目 | `<home>/.config/studio-next/models.yaml` | ops 副本（docs/17-§4：`tiers`/`roles`） | 644 | 不含密钥；改动走批示 |
+| C4 | 看护配置 | `<home>/.config/studio-next/guardian.json` | ops 副本；`daemon.cwd/command/envFile/preflight`、`health.url`、`paths.logDir/alertsFile` | 0600 | 787 后**不含 inline secret**（inline env 仅非敏感键） |
+| C5 | 巡检看护配置 | `<home>/.config/studio-next/infra-watchdog.json` | ops 副本 | 0600 | 告警面 |
+| C6 | 计划任务 | `~/Library/LaunchAgents/io.studionext.{daemon,platform-backup,infra-watchdog,panel,overview,portal,…}.plist` | 仓内草案 `scripts/ops/io.studionext.platform-backup.plist` 等＋`sed` 占位 | 644 | 安装＝`launchctl bootstrap`（窗口内） |
+| C7 | 部署树 | `<deploy>`（git checkout 稳定 tag ＋ `node_modules` ＋ `.deploy-state.json`） | `git clone` → checkout tag → `bun install --frozen-lockfile` → `node scripts/ops/deploy.mjs check` | — | 回滚对象＝上一稳定 tag（gov04 §4 已验） |
+| C8 | 运行时 | Node（`engines >=24`；生产 guardian 实测 25.x）、bun、git、sqlite3 CLI | 本机包管理器 | — | 升级前同版本 verify:v2（AGENTS §三） |
+| C9 | 身份注入文件 | `STUDIO_NEXT_INSTRUCTIONS` 指向的文件 | **daemon 自生成**（instructions-store） | 0600 | 无需再供给 |
+
+**恢复顺序（整机重建）**：C8 运行时 → C7 部署树 → 停 daemon 前提下恢复数据面（§5/§6：company git → platform → `ledger.sqlite` → `chat.db`）→ C1–C5 配置落位（路径按新机改写）→ K1–K4 密钥再供给（0600）→ C6 plist 落位但**先不 bootstrap** → guardian preflight / `deploy.mjs check` 过 → bootstrap → `healthz` 核对 pid/tick/`chain.events` 与备份 SUMMARY 对账 → 再接 C6 其余常驻项。
+最小重建＝K1＋C1＋C4＋C6(daemon)＋C7＋数据面；缺任一项 guardian 启动即拒（fail-closed，不静默）。
+
+## 十、RPO 上限与提速评估（GOV-04 演练缺口 G2）
+
+**现状**：launchd 每日 04:30 一次 → **RPO 上限 24h**；若某日运行失败且无人察觉，上限退化为 48h＋（检测面见下）。
+实测：12-02 备份 `durationMs=84000`，ledger 归档 218MB（解压 715MB），公司 43MB，平台 0.8MB，chatd 0.16MB；保留 7 天 1.8G。
+
+| 面 | 可接受承诺（现） | 丢失后果 |
+|---|---|---|
+| 台账 ledger（events 事实源） | ≤24h | 事件链末段丢失——不可从别处重建（报表是投影可重建，事件不是） |
+| 公司 git 目录 | ≤24h | ≤24h 的章程/人事/报表提交（daemon 唯一写入者，低频） |
+| 平台 jsonl | ≤24h | ≤24h 的 done.json 等收割件 |
+| chatd | ≤24h | 对话记录 |
+
+**提速选项**（按成本递增）：
+
+| 选项 | RPO | 改动 | 成本/风险 | 建议 |
+|---|---|---|---|---|
+| A. launchd `StartCalendarInterval` 改 4 条（00:30/06:30/12:30/18:30） | ≤6h | **只改 plist**，脚本零改动（保留按 epoch 自适应 28 份） | 每日 4×84s CPU（gzip 单核）＋读 2.8G/写 1G；`.backup` 期间 WAL 读锁数十秒（不阻塞写者，WAL 暂涨）；空间 1.8G→7.3G（本、异地各） | **推荐**：在异地盘就位后的窗口执行 |
+| B. 关键表增量（WAL 增量/仅 events 追加段） | ≤1h | 新采集器＋链校验对账逻辑 | 事件链完整性依赖全链校验，增量拼接引入新失败面；收益低于 A 的性价比 | 不做（「不做什么」） |
+| C. 压缩换 zstd（多线程） | 不改 RPO | 脚本压缩命令 | 消耗换 CPU 时间；与 gzip 兼容面要改校验步骤 | 待 A 落地后视耗时再议 |
+| D. 跨机/对象存储（restic/rclone，加密） | 同 A | 下游同步 job＋仓库密钥 | 多一个凭据（入 §九 清单）；去重可抵空间 | 第二阶段 |
+
+**检测面（与 RPO 同等重要）**：现 `infra-watchdog` 不看备份新鲜度；失败只落 `backup.log`/launchd `last exit`。
+建议（未实施，立单）：watchdog 增「`backup.log` 最近 SUMMARY 超 26h 或 `ok:false` → alert」，否则「连续失败 N 日」无人知。
+
+## 十一、再供给清单可执行性演练（2026-12-02 16:25 CST；只读；无真实值）
+
+| 步 | 做什么 | 结果 |
+|---|---|---|
+| D1 | §九 各路径逐项 **stat（存在/权限/大小）**，不读内容 | K1 0600/494B、C1 644、C2 644、C3 644、C4 0600、C5 0600 —— 全部存在且与清单权限列一致 |
+| D2 | C2/C3 用仓内 `yaml` 解析，只打印顶层键名 | `agent.yaml` ok（`executors`：dsh）；`models.yaml` ok（`tiers`：high/mid/low；`roles`）—— 可解析、键面与 docs/17-§4 一致 |
+| D3 | 权限列可执行：`guardian.mjs validateConfig` 对夹具 env 文件 | 0600 → 通过并注入 env；0644 → `daemon.envFile 权限过宽（644；须 0600）` 拒绝（文案为节写、非逐字）—— fail-closed 成立 |
+| D4 | 现役 launchd platform-backup 实例 `launchctl print`（只读） | 未含 offsite 参数（`last exit code = 0`）—— 与「本次不动生产配置」一致；安装待窗口 |
+
+结论：清单路径/权限/恢复顺序与真机一致；未验证项＝整机重建本身（需独立机器，不在本时间盒）。
