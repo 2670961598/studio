@@ -514,3 +514,54 @@ SOAK_FAIL 回滚。即生产那次后台复核本身 77.1s 跑完并 verified；
   2 轮／抬 task-174 TTL 余量（属判据变更，提案流）。
 - 并发负载用例是**概率性**证据（竞态形态）；确定性证据＝`query_only` 回读（只读）＋ store 顺序用例（driver）。
 - 落检查点夹具写入仍是读写打开，依赖 driver 顺序修复；兜底 worker 收口在 daemon 内仍即发即忘（`writer-fencing.md` §10.6）。
+- **生产实证（2026-12-03 00:33:46）**：task-205 验证在**生产同宿主**跑上述 24 路并发 ⇒ 生产 daemon
+  `lastStall={ms:10935, seq:1240918, point:account.todo-queue, gapMs:8300}`（`[loop-lag] stall lagMs=10935`），围栏续期同期
+  停摆（TTL 120s 未过期、worker 兜底未触发、无重启）。归因同上条（CPU 饥饿，非生产回归）；处置如下（task-206）。
+- **处置（机制化，缺省安全）**：vitest 入口统一经 `scripts/verify/heavy-test-isolation.mjs`（根 `test`／`test:v2` 已串接，
+  `verify:v2` 经 `test:v2` 继承；`required-checks` 无 bun 兜底步同路）：
+  - 缺省 `nice -n 19` 起 vitest（worker fork 与用例内 spawn 的子进程继承；`-n` 是**增量**语义，钳到上限）＋ 文件级并发封顶
+    `min(8, 核数−1)`（经 `VITEST_MAX_FORKS`／`VITEST_MAX_THREADS`；10 核＝8，2–9 核机器与 vitest run 态缺省同值＝零变化）。
+    只改「怎么跑」：用例集／断言／超时／`retry: 0` 不变，vitest 参数原样透传，退出码原样回传（红照红）。
+  - 开关（显式才解除；**取值非法＝exit 2**，不静默放行）：`SN_TEST_NICE=0` 不降优先级（＝00:33 事故形态，stderr 告警）；
+    `SN_TEST_MAX_WORKERS=<N|0>` 定并发／不封顶；调用方自带 `--maxWorkers／--maxForks／--maxThreads`／`VITEST_MAX_*` 等**上限**时
+    不覆盖（vitest 3.2.7 让 `VITEST_MAX_FORKS` 盖过 `poolOptions.maxForks`／`maxWorkers`，注入即吞掉调用方的值）；`--min*` 只是
+    下界、与封顶不冲突，**不**解除封顶（返工修正：此前 `--minWorkers` 亦被当作显式上限）；`SN_TEST_BG=1`（darwin
+    `taskpolicy -b`，评估结论见下）。自测 `node --test scripts/verify/heavy-test-isolation.test.mjs`（含真 vitest 端到端：worker 内
+    实测优先级、封顶透传、退出码回传、孤儿守卫；以及假 spawn 的进程组分支：POSIX 整组负 pid／win32 跳过）。
+  - **未改接（登记，另立单经批示）**：16 个包级 `"test": "vitest run"`（`apps/boot`＋15 个 `packages/*`）仍**裸起** vitest——
+    裸起＝不 nice、不封顶、无进程组＝00:33 事故形态；本单只串了根入口（`test`／`test:v2`／`verify:v2`／`required-checks`）。
+    改接前同宿主**不得**直接跑包级 `test` 脚本；要跑包级套件一律经 `node scripts/verify/heavy-test-isolation.mjs vitest run
+    --root <pkg>`（或根 `test:v2`），**同宿主纪律同样适用**：避开整点批（`:55–:15`）与 04:30 备份窗，且不叠加起多个 vitest 进程。
+  - **重负载窗口纪律**：避开整点批（每小时 `:55–:15`，出单／收口／对账拍集中）与 04:30 备份窗；**不得叠加起多个 vitest
+    进程**（文件级封顶管不到跨进程叠加，见下「24 车道」实测）。跑前跑后各读一次 `curl :8788/healthz` 的 `loop.lastStall`，
+    窗口内对 `daemon.log` 增量段 `grep '\[loop-lag\]'`（窗 max>1000ms 一行；`stall` 行＝单次 >10s）。
+  - **哨班巡检加项**：与上一班对比 `loop.lastStall.{at,seq}`——**有新增**即登记 ms／point／gapMs，并与同宿主测试／验证窗口
+    对时归因（负载 vs 回归）；无新增写「lastStall 仍为 <时刻> <ms>」。
+- **前后实测（同宿主，2026-12-03 06:25–06:37；均为生产 daemon 自报，零伪造；重负载均在 07:00 整点批前结束）**：
+
+  | 臂 | 负载形态 | 隔离 | daemon 窗 max 漂移 | healthz 外部往返 p50／p95／max | lastStall 新增 |
+  |---|---|---|---|---|---|
+  | 启用前 | 8 路×3 轮＝24 车道（00:33:46） | 无 | **10,935ms**（stall 行） | — | 是（即事故） |
+  | A1b | `serve` 全目录（24 件 160 例，8 forks，35s） | 缺省 | **2,836ms** | 2／13／2,884ms | 否（仍 00:33:46） |
+  | A2 | 复刻 24 车道（8 进程×3 轮，各轮 75s 到点终止；load 峰 35.8） | 缺省 | **7,735ms**／6,123ms（`[loop-lag]` 4 行） | 4／315／2,971ms；5s 探针超时 3 次 | 否 |
+  | A4 | 同 A2 形态 ×2 轮 | 缺省＋`SN_TEST_BG=1` | 7,740ms（**不可比**：起跑 load 21、基线 healthz 4s 超时、non-200(503)×25——两臂都叠着 A2 孤儿 worker 残留） | 35／202／4,359ms；5s 探针超时 2 次 | 否 |
+  | A3 | `serve` 全目录 | 缺省＋`SN_TEST_BG=1` | 6,724ms（**不可比**：起跑时 1 分钟负载 25＝前臂孤儿 worker 残留） | 20／179／2,504ms | 否 |
+
+  - 读法：常规入口（A1b）2.8s 落在本机**无测试负载**时的本底噪声带内（跑前 `[loop-lag]` 1,643／1,897ms；哨班日志常态
+    1.3–3.6s）；刻意的 24 车道跨进程叠加（A2）由 10.9s 降到 7.7s——**缓解非消除**，仍逼近 10s 卡顿线。两臂 fence `lateMs=0`、
+    `graceExhausted=false`。A1b 中 `writer-fence-boot` 3/3、8 路×3 轮负载用例绿；A2 叠加下两条 TTL 时序用例照上条登记转红。
+  - `taskpolicy -b` **评估结论＝未做干净对照**（darwin 后台 QoS，`SN_TEST_BG=1` 显式开）：A4 与 A2 两臂都叠着 A2 孤儿 worker
+    残留（A4 起跑 load 21、基线 healthz 4s 超时、non-200(503)×25），「7,740 vs 7,735ms 持平」**不可核**——既不能据此说无增益，
+    也不能说有增益。**仅有「缺省关」这一保守处置可接受**：无增益证据就不开；且 A3 观察 `serve` 全目录慢 3.2×（112s vs 35s）
+    并多拖红 1 条时序用例（`chain-full-verifier` 慢复核稳定性）——同属残留污染窗，仅作方向参考。要立「有／无增益」须制作人
+    授权干净对照轮（先清残留、基线 healthz 连续 200 再起跑，两臂同形态同轮次）。
+  - A1b/A3 中 `seatbelt-company-roots` 2 条红＝执行会话文件沙箱拒写仓外兄弟目录（`EPERM mkdtemp /Volumes/BigDisk/.sn-787v4-*`），
+    属环境、与隔离无关；serve 全目录其余 158/158 绿。
+  - **中断纪律**：到点收车道时只杀 vitest main 会留孤儿 fork worker（main 已退、worker 仍在跑；12-03 实测残留 8 个、1 分钟负载
+    25 持续 5 分钟以上，已按 pid 清理）。入口现起**独立进程组**：信号整组转发＋退出后有界回收（自测覆盖；win32 无 POSIX 进程组，
+    明确跳过整组逻辑——只发 vitest 主进程、不回收，stderr 如实标注）；手工叠跑一律走入口，不裸起 `vitest`。
+  - **未重跑未保护对照轮**（遵守「避免再次饿死生产 daemon」；「启用前」取 daemon 自记的事故值）。需新鲜对照须制作人显式授权：
+    `SN_TEST_NICE=0 SN_TEST_MAX_WORKERS=0 node scripts/verify/heavy-test-isolation.mjs vitest run …`（预期再现同量级停摆）。
+- **剩余边界**：`nice` 只降 CPU 争用，不隔离内存带宽／GC 压力／磁盘 I/O（外置盘同盘），文件级封顶不约束用例内并发，也管不到
+  跨进程叠加——**同宿主重负载仍可能造成秒级停摆**。根治＝重负载验证移到**独立机**（或独立公司目录副本＋限流的隔离副本）；
+  同宿主仅限常规入口单进程、避开整点批，并按上条巡检 `lastStall` 变化。

@@ -57,7 +57,8 @@ const V2_FALLBACK_STEPS = [
   { label: 'margin:watch', argv: ['node', 'scripts/guards/margin-watch.mjs'] },
   { label: 'typecheck', argv: ['npx', 'tsc', '--noEmit'] },
   { label: 'typecheck:v2', argv: ['npx', 'tsc', '--noEmit', '-p', 'tsconfig.v2.json'] },
-  { label: 'test:v2', argv: ['npx', 'vitest', 'run', '--config', 'vitest.v2.config.ts'] },
+  // 重负载测试隔离入口（task-206；与根 package.json test:v2 同路——nice 19 ＋ 并发封顶；见 event-loop-stall-bound §10.5）
+  { label: 'test:v2', argv: ['node', 'scripts/verify/heavy-test-isolation.mjs', 'vitest', 'run', '--config', 'vitest.v2.config.ts'] },
   { label: 'hr-gate-audit', argv: ['node', 'scripts/verify/hr-gate-audit.mjs'] },
   { label: 'v2-suite-manifest', argv: ['node', 'scripts/verify/v2-suite-manifest.mjs'] },
   { label: 'old-test-ledger', argv: ['node', 'scripts/verify/old-test-ledger.mjs'] },
