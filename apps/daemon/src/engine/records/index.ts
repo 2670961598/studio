@@ -17,7 +17,8 @@
  *   - `life.ts`：REC-LIFE-05 禁配申报／REC-LIFE-01 任命／REC-LIFE-04 出工段派生（五条件逐面判，刀B）；
  *   - `work-chain.ts` / `work-chain-wire.ts`：开工/完成/验收链八族草案与链编排（studio-dev-560 刀C）；
  *   - `wire.ts`：写面实现（PORT-HIST append；幂等/去重/失败不打断拍；族不变量二道闸；对账读者）；
- *   - `projection.ts`：records ↔ events 双向对账（记录为事实源，events 为可重建投影）。
+ *   - `projection.ts`：records ↔ events 双向对账（记录为事实源，events 为可重建投影）；
+ *   - `ticket-report.ts`：FIX-05① 每 CLOSE 完备性报告（只读读面＋daemon_kv 环形落点＋shadow 挂点）。
  */
 export {
   RECORD_SCHEMA_REF,
@@ -173,3 +174,24 @@ export {
   type ProjectionReconciliation,
   type RecordProjectionRow,
 } from './projection.ts'
+export {
+  CLOSE_REPORT_FAMILIES,
+  CLOSE_REPORT_RING_SIZE,
+  appendCloseReport,
+  closeReportHeadKey,
+  closeReportSlotKey,
+  emptyCloseReportsTally,
+  listCloseReports,
+  recordCloseReport,
+  reconcileTicket,
+  tallyCloseReport,
+  type CloseReportKv,
+  type CloseReportOutcome,
+  type CloseReportsTickReport,
+  type CloseReportsTally,
+  type TicketCloseReport,
+  type TicketFamilyStatus,
+  type TicketReconcileArgs,
+  type TicketReportClassification,
+  type TicketReportReaderDeps,
+} from './ticket-report.ts'

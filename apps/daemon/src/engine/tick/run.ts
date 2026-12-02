@@ -19,6 +19,7 @@ import { TICK_SEQ_KEY, type TickCtx } from './ctx.ts'
 import { runPhases } from './phases.ts'
 import { stateDiffPhase } from './state-diff.ts'
 import { markActivity } from '../tools/activity-point.ts'
+import { emptyCloseReportsTally } from '../records/ticket-report.ts'
 
 /** 引擎一拍的七相位主循环（docs/17-§2；相位实现见同目录各件） */
 export async function runTick(rt: EngineRuntime): Promise<TickReport> {
@@ -37,6 +38,7 @@ export async function runTick(rt: EngineRuntime): Promise<TickReport> {
     actionResults: [],
     errors: [],
     mutations: 0,
+    closeReports: emptyCloseReportsTally(),
   }
 
   // studio-dev-812 后续单：lane 租约每拍续租（在 state-diff 决策前——长跑 worker 跨 TTL
@@ -100,7 +102,11 @@ export async function runTick(rt: EngineRuntime): Promise<TickReport> {
       },
       harvest: run.harvest,
       merge: { merged: run.merged, queue: mergeQueueFace(rt.mergeHost, run.mergeWaiting, rt.now()) }, // 202-P4 合并队列栏（只读投影）
-      recycle: { recycled: run.recycled },
+      recycle: {
+        recycled: run.recycled,
+        // FIX-05①：本拍有 CLOSE 报告（含落报告失败）才出现——零 CLOSE 拍字段缺席，golden 不加字段
+        ...(ctx.closeReports.generated + ctx.closeReports.failed > 0 ? { closeReports: { ...ctx.closeReports } } : {}),
+      },
       account: {
         eventsAppended: ctx.tickEvents.length + (account.hrSync?.eventsAppended ?? 0),
         heartbeat: account.heartbeat,

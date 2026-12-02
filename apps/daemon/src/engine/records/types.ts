@@ -342,6 +342,8 @@ export interface RecordWirePort {
   acceptanceChain(args: RecordAcceptanceChainArgs): readonly RecordWriteResult[]
   /** #559 验收项：records ↔ events 双向对账（生产对账循环的读面消费者，只读不写） */
   reconcile(since?: number): import('./projection.ts').ProjectionReconciliation
+  /** FIX-05①：CLOSE 前逐单完备性读面（只读；shadow 观测，不阻断） */
+  reconcileTicket(args: import('./ticket-report.ts').TicketReconcileArgs): import('./ticket-report.ts').TicketCloseReport
   settlement(args: RecordSettlementArgs): RecordWriteResult
   exception(args: RecordExceptionArgs): RecordWriteResult
   accountability(args: RecordAccountabilityArgs): RecordWriteResult

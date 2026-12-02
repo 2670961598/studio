@@ -21,6 +21,7 @@ import type { EventIndex } from '../sentinel/events-index.ts'
 import type { CompanyWriteTickReport } from '../company-write/runtime.ts'
 import type { TickActionResult, TickDecisionEntry, TickPhaseHarvest, TickReport } from '../tick-report/types.ts'
 import type { WorkPhaseHost, WorkRecycleHost } from '../work/transition.ts'
+import type { CloseReportsTally } from '../records/ticket-report.ts'
 
 /** daemon_kv 键：活动游标 / 拍序（store v4 正式面——迁移与语义见 migrations v4 头注） */
 export const CURSOR_KEY = 'activity.cursor'
@@ -37,6 +38,8 @@ export interface TickCtx {
   errors: string[]
   /** 本拍机器动作计数（零动作拍落 HEARTBEAT——拆前 `let mutations`） */
   mutations: number
+  /** FIX-05①：本拍 CLOSE 完备性报告计数（shadow 观测；拍尾拷入 tick 报告 recycle.closeReports） */
+  closeReports: CloseReportsTally
 }
 
 /** 相位 1 出参（报告 collect 面 + 后续相位依赖） */

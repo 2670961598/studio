@@ -47,6 +47,7 @@ import { appointmentRecordId, workSegmentDraft } from './life.ts'
 import { resolveAuthorityRef, runRosterLoad } from './lifecycle.ts'
 import { personOf, positionRefIdOf, type RosterPort } from './roster.ts'
 import { reconcileProjection, type ProjectionReconciliation } from './projection.ts'
+import { reconcileTicket, type TicketCloseReport, type TicketReconcileArgs } from './ticket-report.ts'
 import {
   RECORD_WRITTEN_BY,
   type RecordAccountabilityArgs,
@@ -508,6 +509,14 @@ export function createRecordWire(deps: RecordWireDeps): RecordWire {
         )
       }
       return reconciled
+    },
+    /**
+     * FIX-05①：CLOSE 前逐单完备性读面（只读；shadow 观测——不写记录、不改决策、不阻断）。
+     * 逐族 {expected, present(refId), missing(拒写码来源)}＋legacy-window 判定＋坏行点名；
+     * 计数器快照＝本面内存计数（进程级累计）。判定体见 ticket-report.ts。
+     */
+    reconcileTicket(args: TicketReconcileArgs): TicketCloseReport {
+      return reconcileTicket({ hist, company, readContext, counters }, args)
     },
   }
 }

@@ -29,7 +29,7 @@
 import type { EventRecord, FlowPlatform, IssueRecord, TicketId } from '@studio-next/contract'
 import { flowAnchors, type Action, type StateFlow } from '@studio-next/core'
 import type { TickActionResult } from '../tick-report/types.ts'
-import type { RecordPhaseFactsPort, RecordWirePort } from '../records/index.ts'
+import type { CloseReportOutcome, RecordPhaseFactsPort, RecordWirePort } from '../records/index.ts'
 import type { AcceptanceGateResult } from '../acceptance/index.ts'
 
 // ————————————————————————— 事件面 —————————————————————————
@@ -240,6 +240,15 @@ export interface WorkRecycleHost extends WorkPhaseHost {
   readonly acceptanceWarned?: Set<string> | undefined
   /** 单据房间归档（失败 ESCALATE 不阻回收；缺省＝面未开） */
   readonly closeRoom?: (ticket: TicketId, carrier: IssueRecord, attempt: number) => Promise<void>
+  /**
+   * FIX-05①：CLOSE 前完备性报告挂点（shadow 只读观测——逐族点名落 daemon_kv；缺省＝面未装配，
+   * 行为零变；失败由本件推进 errors 明报，**不阻断 CLOSE**）。
+   */
+  readonly closeReport?: (input: {
+    readonly ticket: TicketId
+    readonly carrier: IssueRecord
+    readonly attempt: number
+  }) => CloseReportOutcome
 }
 
 /**
@@ -278,6 +287,15 @@ export async function runRecycleTransitions(
       host.releaseLane(action.ticket, lane)
       const wkeyRevoked = host.revokeCredential(action.ticket)
       const attempt = attemptNo
+      // FIX-05①：CLOSE 前完备性报告（shadow 只读观测；缺件逐族点名，不伪造不吞——失败只明报，不阻断）
+      if (host.closeReport !== undefined) {
+        try {
+          const outcome = host.closeReport({ ticket: action.ticket, carrier: fresh, attempt })
+          if (!outcome.ok) host.errors.push(`CLOSE 完备性报告失败 ${action.ticket}：${outcome.reason}`)
+        } catch (err) {
+          host.errors.push(`CLOSE 完备性报告失败 ${action.ticket}：${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
       await applyWorkTransition(host, {
         ticket: action.ticket,
         attempt,

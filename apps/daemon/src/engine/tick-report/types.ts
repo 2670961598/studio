@@ -184,7 +184,11 @@ export interface TickReport {
     harvest: TickPhaseHarvest
     /** 合并队列栏（202-P4，studio-dev-234）：只读投影——等待单（merge-lease-busy 顺延）/在跑单/租约态 */
     merge: { merged: number; queue: MergeQueueFace }
-    recycle: { recycled: number }
+    recycle: {
+      recycled: number
+      /** FIX-05①：本拍 CLOSE 完备性报告计数（shadow；仅有报告/失败时出现——逐单报告在 daemon_kv） */
+      closeReports?: import('../records/ticket-report.ts').CloseReportsTickReport
+    }
     account: {
       eventsAppended: number
       heartbeat: boolean
