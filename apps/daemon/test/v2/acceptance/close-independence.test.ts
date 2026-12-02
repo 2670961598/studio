@@ -12,7 +12,10 @@
  *   - 交付者候选＝该单全部工时单 person_id ∪ assignee；
  *   - R7／CLOSE 同向（D0 与 R7 无独立影子挂点、同一 pure 函数——r2 §4.1：两闸判定须逐元一致）；
  *   - 真栈 CLOSE：自批（经名册 login 别名＝runtime `people` 接线）→ 不 CLOSE、ESCALATE 留 independence=；
- *     他人具名后 CLOSE；他人具名在先则零 HOLD 直接 CLOSE（既有 CLOSE 行为不回归）。
+ *     他人具名后 CLOSE；他人具名在先则零 HOLD 直接 CLOSE（既有 CLOSE 行为不回归）；
+ *   - HOLD 台账痕（task-203；acceptance.md §8 差距 6 收口）：回收口去重键＝单＋闸类别——「缺结论 HOLD
+ *     已发→录入自批」序列下独立性 HOLD **另落** ESCALATE；同类跨拍只一条（不刷屏、既有去重不回归）；
+ *     类别变化（缺结论→return→独立性）各落一条。
  *
  * 纪律：真 SQLite 台账＋真引擎（fixtures/work-stack.ts）；无 LLM/网络件；断言只认闸返回值与库内事实。
  */
@@ -37,6 +40,7 @@ import {
   createWorkStack,
   disposeWorkStacks,
   eventsNamed,
+  runTicks,
   tick,
   type WorkTestStack,
 } from '../records/fixtures/work-stack.ts'
@@ -335,12 +339,16 @@ async function deliveredTicket(stack: WorkTestStack, title: string): Promise<Tic
   return (await stack.platform.issues.create({ title, description: MARKER, type: 'task', level: 0 })).id
 }
 
-function stackRecord(stack: WorkTestStack, ticket: TicketId, by: string): void {
-  recordAcceptance({ ledger: stack.ledger, company: DEMO_SNAPSHOT.slug, ticket, status: 'pass', by, evidence: 'REPORT.md', signoff: 'lead-verifier', at: stack.clock.now(), makeId: (ts) => makeUlid(ts) })
+function stackRecord(stack: WorkTestStack, ticket: TicketId, by: string, status: AcceptanceStatus = 'pass'): void {
+  recordAcceptance({ ledger: stack.ledger, company: DEMO_SNAPSHOT.slug, ticket, status, by, evidence: 'REPORT.md', signoff: 'lead-verifier', at: stack.clock.now(), makeId: (ts) => makeUlid(ts) })
 }
 
+/** 该单全部 ACCEPTANCE_HOLD 类 ESCALATE——HOLD 的台账痕（note 即闸 note） */
+const acceptanceHoldEscalates = (stack: WorkTestStack, ticket: TicketId): EventRecord[] =>
+  eventsNamed(stack.ledger, ticket, 'ESCALATE').filter((e) => e.note?.includes('ACCEPTANCE_HOLD') === true)
+
 const holdsOf = (stack: WorkTestStack, ticket: TicketId, code: string): EventRecord[] =>
-  eventsNamed(stack.ledger, ticket, 'ESCALATE').filter((e) => e.note?.includes('ACCEPTANCE_HOLD') === true && e.note.includes(`independence=${code}`))
+  acceptanceHoldEscalates(stack, ticket).filter((e) => e.note?.includes(`independence=${code}`) === true)
 
 /** 推拍到 CLOSE 为止（上限内未 CLOSE＝夹具前提破坏，直接红） */
 async function runUntilClosed(stack: WorkTestStack, ticket: TicketId): Promise<void> {
@@ -352,6 +360,13 @@ async function runUntilClosed(stack: WorkTestStack, ticket: TicketId): Promise<v
 async function runUntilHold(stack: WorkTestStack, ticket: TicketId, code: string): Promise<void> {
   for (let i = 0; i < 24 && holdsOf(stack, ticket, code).length === 0; i += 1) await tick(stack)
   expect(holdsOf(stack, ticket, code).length, '24 拍内未出现独立性 HOLD——夹具前提破坏').toBeGreaterThan(0)
+}
+
+/** 推拍到该单出现 note 含指定串的 ACCEPTANCE_HOLD 为止（上限内未出现＝夹具前提破坏，直接红） */
+async function runUntilHoldNote(stack: WorkTestStack, ticket: TicketId, needle: string): Promise<void> {
+  const matching = (): EventRecord[] => acceptanceHoldEscalates(stack, ticket).filter((e) => e.note?.includes(needle) === true)
+  for (let i = 0; i < 24 && matching().length === 0; i += 1) await tick(stack)
+  expect(matching().length, `24 拍内未出现 HOLD note 含「${needle}」——夹具前提破坏`).toBeGreaterThan(0)
 }
 
 describe('真栈 CLOSE：独立性 HOLD → ESCALATE → 他人具名后 CLOSE（runtime 名册接线）', () => {
@@ -387,6 +402,59 @@ describe('真栈 CLOSE：独立性 HOLD → ESCALATE → 他人具名后 CLOSE�
     const ticket = await deliveredTicket(stack, 'D0 独立验收单')
     stackRecord(stack, ticket, 'QA-1')
     await runUntilClosed(stack, ticket)
-    expect(eventsNamed(stack.ledger, ticket, 'ESCALATE').filter((e) => e.note?.includes('ACCEPTANCE_HOLD') === true)).toHaveLength(0)
+    expect(acceptanceHoldEscalates(stack, ticket)).toHaveLength(0)
+  })
+})
+
+describe('真栈 CLOSE HOLD 台账痕（task-203：回收口去重键＝单＋闸类别；acceptance.md §8 差距 6 收口）', () => {
+  it('缺结论 HOLD 已发 → 录入自批：独立性 HOLD 另落 ESCALATE（independence= 可从台账审计）；同类跨拍只一条；QA 具名后 CLOSE', async () => {
+    const stack = await createWorkStack('t203-missing-then-self', { ...STACK_CFG }, { people: STACK_ROSTER })
+    const ticket = await deliveredTicket(stack, 'T203 缺结论→自批单')
+    // ① 缺结论 HOLD：ESCALATE 一条（status=missing）——旧键已占
+    await runUntilHoldNote(stack, ticket, 'status=missing')
+    expect(acceptanceHoldEscalates(stack, ticket)).toHaveLength(1)
+    // ② 录入自批（login 别名）→ 独立性 HOLD：类别变化，须再落一条（变异面：去类别键→此处 0 条）
+    stackRecord(stack, ticket, 'zhang.san')
+    await runUntilHoldNote(stack, ticket, 'independence=self-approved')
+    expect(eventsNamed(stack.ledger, ticket, 'CLOSE')).toHaveLength(0)
+    expect(holdsOf(stack, ticket, 'self-approved')[0]!.note).toContain('independence=self-approved;by=zhang.san;deliverer=ENG-1;')
+    // ③ 同类重复：再推 6 拍，两类各仍只 1 条（不逐拍刷屏）
+    await runTicks(stack, 6)
+    expect(acceptanceHoldEscalates(stack, ticket).filter((e) => e.note?.includes('status=missing') === true)).toHaveLength(1)
+    expect(holdsOf(stack, ticket, 'self-approved')).toHaveLength(1)
+    expect(acceptanceHoldEscalates(stack, ticket)).toHaveLength(2)
+    expect(eventsNamed(stack.ledger, ticket, 'CLOSE')).toHaveLength(0)
+    // ④ QA 具名 → CLOSE；HOLD 痕定格为 2 条
+    stackRecord(stack, ticket, 'QA-1')
+    await runUntilClosed(stack, ticket)
+    expect(acceptanceHoldEscalates(stack, ticket)).toHaveLength(2)
+  })
+
+  it('不回归：缺结论 HOLD 跨拍只一条（既有每单一次去重在同类内不变）；补他人 pass 后 CLOSE、痕不增', async () => {
+    const stack = await createWorkStack('t203-missing-only', { ...STACK_CFG }, { people: STACK_ROSTER })
+    const ticket = await deliveredTicket(stack, 'T203 缺结论单')
+    await runUntilHoldNote(stack, ticket, 'status=missing')
+    await runTicks(stack, 6)
+    expect(acceptanceHoldEscalates(stack, ticket)).toHaveLength(1)
+    expect(eventsNamed(stack.ledger, ticket, 'CLOSE')).toHaveLength(0)
+    stackRecord(stack, ticket, 'QA-1')
+    await runUntilClosed(stack, ticket)
+    expect(acceptanceHoldEscalates(stack, ticket)).toHaveLength(1)
+  })
+
+  it('原因变化再落：缺结论 → return → 独立性 三类别各一条（每单按类别计、不逐拍）；QA 具名后 CLOSE', async () => {
+    const stack = await createWorkStack('t203-three-kinds', { ...STACK_CFG }, { people: STACK_ROSTER })
+    const ticket = await deliveredTicket(stack, 'T203 三类别单')
+    await runUntilHoldNote(stack, ticket, 'status=missing')
+    stackRecord(stack, ticket, 'QA-1', 'return')
+    await runUntilHoldNote(stack, ticket, 'status=return')
+    expect(acceptanceHoldEscalates(stack, ticket).filter((e) => e.note?.includes('independence='))).toHaveLength(0)
+    stackRecord(stack, ticket, 'zhang.san')
+    await runUntilHoldNote(stack, ticket, 'independence=self-approved')
+    await runTicks(stack, 6)
+    expect(acceptanceHoldEscalates(stack, ticket).map((e) => /(?:^|;)status=([^;]+)/.exec(e.note ?? '')?.[1])).toEqual(['missing', 'return', 'pass'])
+    expect(eventsNamed(stack.ledger, ticket, 'CLOSE')).toHaveLength(0)
+    stackRecord(stack, ticket, 'QA-1')
+    await runUntilClosed(stack, ticket)
   })
 })

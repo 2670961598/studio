@@ -236,7 +236,7 @@ export interface WorkRecycleHost extends WorkPhaseHost {
   readonly revokeCredential: (ticket: TicketId) => boolean
   /** 验收口径门（task-39）：功能类 CLOSE 前检查；缺省=面关 */
   readonly acceptanceOf?: (issue: IssueRecord) => AcceptanceGateResult
-  /** 验收告警去重集（与派发闸共用 rt.acceptance.warned） */
+  /** 验收告警去重集（与派发闸共用 rt.acceptance.warned；HOLD 键＝`<ticket>|acceptance-close-hold|<kind>`，每单每类一次） */
   readonly acceptanceWarned?: Set<string> | undefined
   /** 单据房间归档（失败 ESCALATE 不阻回收；缺省＝面未开） */
   readonly closeRoom?: (ticket: TicketId, carrier: IssueRecord, attempt: number) => Promise<void>
@@ -275,7 +275,10 @@ export async function runRecycleTransitions(
         const detail = acceptanceGate.note ?? 'ACCEPTANCE_HOLD（功能类缺验收结论，task-39）'
         host.errors.push(`回收 HOLD ${action.ticket}：${detail}`)
         host.actionResults.push({ ticket: action.ticket, actionType: action.type, ok: false, detail })
-        const holdKey = `${action.ticket}|acceptance-close-hold`
+        // task-203：去重键＝单＋闸类别（kind）。同类跨拍只发一次（不刷屏）；类别变化（缺结论→独立性等）
+        // 再发一次——HOLD 原因在台账可审计（note 即闸 note，`independence=` 落账）。旧键只按单去重，
+        // 「缺结论 HOLD 已发→录入自批」序列下独立性 HOLD 无痕（docs/quality/acceptance.md §8 差距 6）。
+        const holdKey = `${action.ticket}|acceptance-close-hold|${acceptanceGate.kind}`
         if (!host.acceptanceWarned?.has(holdKey)) {
           host.acceptanceWarned?.add(holdKey)
           host.emit('ESCALATE', fresh, attemptNo, { note: detail })

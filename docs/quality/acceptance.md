@@ -88,6 +88,8 @@ localfile `IssueRecord` 自 task-43 F2 起回传 description（测试设施补�
 独立性（D0）：自批/别名自批/匿名词/空串的 pass 在 enforce 下 HOLD（不 CLOSE、ESCALATE 留 `independence=`），
 换他人具名后 CLOSE；observe 只告警、legacy 放行；与 R7 push 闸对同一 (by, 交付者, 名册) 判定同向
 （`apps/daemon/test/v2/acceptance/close-independence.test.ts`）。
+HOLD 台账痕（task-203）：「缺结论 HOLD 已发→录入自批」序列下独立性 HOLD 另落 ESCALATE（台账可查 `independence=`）；
+同类别跨拍只一条（缺结论 HOLD 去重不回归）；类别变化（缺结论→return→独立性）各落一条（同上测试文件末组）。
 
 ## 8. D0 施工记录与差距（2026-12-02；task-202 r2 §4.1 D0 单；在途未提交、待 Lead 追认）
 
@@ -109,7 +111,8 @@ enforce＝HOLD）。F1(b) 冒名不在本单（凭据通道另提案，r2 §2.7�
 **判定口径**（CLOSE 闸，仅对通过口径 `pass|waived`，在 PASSING 命中后、放行前）：`by` trim →
 非具名（空／匿名词）＝`anonymous-verifier`；与任一交付者候选（该单**全部**工时单 `person_id` ∪ assignee）
 同一人＝`self-approved`；否则放行。enforce：HOLD（`blocked-independence`——不释放泳道／不吊销／不 CLOSE，
-ESCALATE 每单一次，note `ACCEPTANCE_HOLD;ticket=…;status=…;mode=close;independence=<code>;by=…[;deliverer=…];`，
+ESCALATE **每单每类别一次**（task-203：回收口去重键＝`<ticket>|acceptance-close-hold|<kind>`，同类跨拍不重发、
+类别变化再发一条——见下差距 6 收口），note `ACCEPTANCE_HOLD;ticket=…;status=…;mode=close;independence=<code>;by=…[;deliverer=…];`，
 主体串过 `;`/换行净化）；observe：`observe-independence` 告警放行一次；legacy：只告警；off：零行为。
 return/need-evidence/缺失、报告类豁免、最新结论生效均不变。
 
@@ -135,12 +138,26 @@ return/need-evidence/缺失、报告类豁免、最新结论生效均不变。
    后者会同时放开既有四要件 HOLD）。代码缺省与生产无关，且分两层：引擎层 `?? 'observe'`（`engine/runtime/create-runtime.ts`），
    daemon.yaml 缺键时解析器字面 `off`（`DEFAULT_SERVE_CONFIG`）。**随强制一并上线、未因 enforce 收口的既有缺口**：
    CLI `--by` 为自报裸串，本闸防自批/匿名自动化、**不防冒名**（差距 1）；`@`＋匿名词两闸同判「具名」（差距 2）。
-6. **独立性 HOLD 台账无痕**：CLOSE 回收口的 HOLD 告警按单去重——`engine/work/transition.ts:278` 键
+6. **独立性 HOLD 台账无痕**（修复前记录）：CLOSE 回收口的 HOLD 告警**原**按单去重——`engine/work/transition.ts`（原 :278）键
    `${ticket}|acceptance-close-hold`，每单只发一次 ESCALATE（集合 `rt.acceptance.warned` 跨拍常驻、不因 note 变化重置）。
    故「缺结论 HOLD（ESCALATE 已发、键已占）→ 录入自批/匿名结论 → 独立性 HOLD」序列下**不落新 ESCALATE**，
    `independence=` 只见于当拍执行面（`actionResults` detail／tick errors→daemon.log），台账查不到。HOLD 本身有效
    （不 CLOSE／不释放泳道），但**不可从台账审计、无告警面**；上段「ESCALATE 每单一次…`independence=<code>`」与 §7
-   「ESCALATE 留 `independence=`」仅在独立性 HOLD 为该单**首个** HOLD 时成立。另单处理：task-204。
+   「ESCALATE 留 `independence=`」仅在独立性 HOLD 为该单**首个** HOLD 时成立。~~另单处理：task-203。~~
+   （引用核对：此处原误记 task-204——团队板任务号为 task-203，无 task-204 HOLD 单，已统一。）
+   **已收口（task-203 P2，2026-12-02；不新增事件词、零契约／零 yaml）**：回收口 HOLD 去重键由按单改为
+   **单＋闸类别**——`engine/work/transition.ts`：`${ticket}|acceptance-close-hold|${kind}`（kind＝
+   `blocked-no-decision`／`blocked-return`／`blocked-independence`，即 `AcceptanceGateResult.kind`）。效果：同类别跨拍
+   仍只发一次（既有每单一次去重在同类内**不回归**，且此前无测试钉住——本次补钉）；类别变化（缺结论→独立性、
+   缺结论→return→独立性）各再落一条 ESCALATE，note 即闸 note（`independence=` 可从台账查询）；每单上限＝
+   类别数（3），不逐拍刷屏。**同类内不再细分**：独立性码／by 变化（如 self-approved→anonymous-verifier）不重发
+   ——其变化已由 `APPROVE`（`ACCEPTANCE;status=…;by=…`）事件留痕；如需按码重发须 Lead 另裁。去重集仍为进程内
+   `rt.acceptance.warned`：daemon 重启后每类别可再发一次（既有口径，未改）。
+   **验证**：`test/v2/acceptance/close-independence.test.ts` 新增 3 例（缺结论已发→自批另落／缺结论跨拍一条不回归／
+   三类别各一条），定向 22/22 绿；变异「去类别键」**实测 2 红（用例 1 与 3）**（既有 19 不动；原文「新增 1 红」为误记，
+   验收 must-fix 更正——用例 2 按单去重仍成立故不红）、「去 ESCALATE 记录」5 红；加做变异 C「去 `set.add`」
+   （去重集不落键）→ **3 红**（新组全红），证「不逐拍刷屏」断言真（同类 HOLD 若逐拍重发，用例可捕）；
+   各变异还原逐字节一致。
 
 ---
 
