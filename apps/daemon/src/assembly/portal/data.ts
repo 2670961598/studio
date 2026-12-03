@@ -5,8 +5,8 @@
  * 三事实源纪律不破：平台单子/公司目录/台账均零写（§七 不做项）。
  *
  * 只读口径：
- *   - 单子：@studio-next/localplatform 只读出口（listIssues/getIssue/parseIssueEvents——
- *     绕开 createLocalPlatform 构造即 ensureDir 的写面）；平台根缺失→空列表＋available=false，
+ *   - 单子：@studio-next/localplatform 只读出口（listIssues——经 ticket-scanner worker 线程，
+ *     §十一／getIssue/parseIssueEvents——绕开 createLocalPlatform 构造即 ensureDir 的写面）；平台根缺失→空列表＋available=false，
  *     绝不 mkdir。
  *   - 台账：store openLedger 查询面（queryEvents/kvGet）；生产装配经 ledger-selfheal 包装——corrupt 类
  *     错误重开重试一次、仍失败 503 portal-db-corrupt 并退出重启（task-204 P1）；--db 缺失由装配层拒启，
@@ -19,11 +19,14 @@
 import { closeSync, existsSync, openSync, readdirSync, readSync, statSync, type Stats } from 'node:fs'
 import path from 'node:path'
 import type { CompanySnapshot, EventRecord, IssueRecord, TicketId } from '@studio-next/contract'
-import { getIssue, listIssues, parseIssueEvents, type IssueEvent } from '@studio-next/localplatform'
+import { getIssue, parseIssueEvents, type IssueEvent } from '@studio-next/localplatform'
 import type { Ledger } from '@studio-next/store'
 import { readPersistedWriteMode, type WriteMode } from '../../engine/fencing/write-mode.ts'
 import { createSessionArchive, type DecompressFn, type SessionArchive } from './sessions.ts'
 import { queryTickets, type TicketQuery, type TicketSortDir, type TicketSortKey } from './tickets-view.ts'
+import { addLedgerMs } from './req-timing.ts'
+import { createSwrCache, type SwrLoadInfo } from './swr-cache.ts'
+import { createTicketScanner } from './ticket-scanner.ts'
 
 /** 单据事件时间线项（渲染面 view model） */
 export interface TicketEventView {
@@ -91,10 +94,18 @@ export interface PortalDataOptions {
   readonly chatStats: () => Promise<ChatStatsView>
   /** 会话轨迹解压面（缺省 zstd CLI；测试注入 fake——§九.1） */
   readonly sessionDecompress?: DecompressFn
+  /** 单子全树扫描器覆盖（缺省＝worker 线程 listIssues；测试注入可控时序替身——§十一） */
+  readonly ticketScan?: () => Promise<IssueRecord[]>
+  /** 缓存装载观测回调（缺省不记；生产装配落 stderr） */
+  readonly onCacheLoad?: (info: SwrLoadInfo) => void
+  /** 时钟覆盖（测试注时钟推 TTL；缺省 Date.now） */
+  readonly now?: () => number
 }
 
-/** 单子列表 TTL（全树派生秒级；人看页面可接受——§三） */
+/** 单子列表新鲜窗（全树派生秒级；人看页面可接受——§三）；过期先回旧值、后台刷新（§十一） */
 const TICKET_TTL_MS = 5_000
+/** 单子列表旧值硬上限：龄超此值不再回旧值，改为等刷新完成（数据不假——§十一） */
+const TICKET_MAX_STALE_MS = 30_000
 /** daemon 在线：最近 HEARTBEAT 龄上限（engine/jobs/freshness 同族口径） */
 const HEARTBEAT_FRESH_MS = 10 * 60_000
 /** 报表占位件（cli/overview.ts scanReportFiles 同口径） */
@@ -124,48 +135,55 @@ export function extractMission(orgConfigSrc: string | undefined): string {
 }
 
 export function createPortalData(opts: PortalDataOptions) {
-  // —— 单子面（TTL 缓存；平台根缺失=空列表 available=false） ——
-  let ticketCache: { at: number; list: IssueRecord[] } | null = null
-  const allTickets = (): IssueRecord[] => {
+  // —— 单子面（SWR 缓存：5s 新鲜／过期回旧值＋worker 线程后台刷新／单飞；平台根缺失=空列表 available=false） ——
+  // task-210 P2：原为请求路径同步全树扫（生产 2399 文件；页缓存冷时 2.3–8.5s，期间事件循环停摆）
+  const ticketCache = createSwrCache<IssueRecord[]>({
+    label: 'tickets',
+    ttlMs: TICKET_TTL_MS,
+    maxStaleMs: TICKET_MAX_STALE_MS,
+    segment: 'platform',
+    ...(opts.now !== undefined ? { now: opts.now } : {}),
+    ...(opts.onCacheLoad !== undefined ? { onLoad: opts.onCacheLoad } : {}),
+    load: opts.ticketScan ?? (opts.platformRoot === null ? async () => [] : createTicketScanner(opts.platformRoot)),
+  })
+  const allTickets = async (): Promise<IssueRecord[]> => {
     if (opts.platformRoot === null) return []
-    if (ticketCache !== null && Date.now() - ticketCache.at < TICKET_TTL_MS) return ticketCache.list
     try {
-      const list = listIssues(opts.platformRoot, {})
-      ticketCache = { at: Date.now(), list }
-      return list
+      return (await ticketCache.get()).value
     } catch {
-      // 平台根损坏（如坏 id-floor）：不缓存失败，本面降级空列表（API available:false 不冒充）
+      // 冷启动首扫即败（如坏 id-floor）且无上一好值：本面降级空列表（API available 不冒充；上一好值在时由缓存回旧值）
       return []
     }
   }
   const byUpdatedDesc = (list: readonly IssueRecord[]): IssueRecord[] => [...list].sort((a, b) => b.updated.localeCompare(a.updated))
 
-  const stateCounts = (): { state: string; count: number }[] => {
+  const stateCounts = (list: readonly IssueRecord[]): { state: string; count: number }[] => {
     const counts = new Map<string, number>()
-    for (const t of allTickets()) counts.set(t.state, (counts.get(t.state) ?? 0) + 1)
+    for (const t of list) counts.set(t.state, (counts.get(t.state) ?? 0) + 1)
     return [...counts.entries()].map(([state, count]) => ({ state, count })).sort((a, b) => b.count - a.count || a.state.localeCompare(b.state))
   }
 
   // 筛选/排序单源在 tickets-view.ts（§十.2）——既有单 state 语义逐字节不变（updated 倒序）
-  const ticketList = (q: { state?: string | undefined; search?: string | undefined }): TicketListResult => {
-    const filtered = queryTickets(allTickets(), {
+  const ticketList = async (q: { state?: string | undefined; search?: string | undefined }): Promise<TicketListResult> => {
+    const all = await allTickets()
+    const filtered = queryTickets(all, {
       states: q.state !== undefined ? [q.state] : [],
       assignee: undefined,
       search: q.search ?? '',
       sort: 'updated',
       dir: 'desc',
     })
-    return { available: opts.platformRoot !== null, total: filtered.length, items: filtered, states: stateCounts() }
+    return { available: opts.platformRoot !== null, total: filtered.length, items: filtered, states: stateCounts(all) }
   }
 
   /** 多选筛选＋负责人＋排序（§十.2：/tickets /api/tickets /api/tickets/export 共用） */
-  const ticketQuery = (q: {
+  const ticketQuery = async (q: {
     readonly states?: readonly string[]
     readonly assignee?: string | undefined
     readonly search?: string | undefined
     readonly sort?: TicketSortKey
     readonly dir?: TicketSortDir
-  }): TicketListResult => {
+  }): Promise<TicketListResult> => {
     const query: TicketQuery = {
       states: q.states ?? [],
       assignee: q.assignee,
@@ -173,8 +191,9 @@ export function createPortalData(opts: PortalDataOptions) {
       sort: q.sort ?? 'updated',
       dir: q.dir ?? 'desc',
     }
-    const filtered = queryTickets(allTickets(), query)
-    return { available: opts.platformRoot !== null, total: filtered.length, items: filtered, states: stateCounts() }
+    const all = await allTickets()
+    const filtered = queryTickets(all, query)
+    return { available: opts.platformRoot !== null, total: filtered.length, items: filtered, states: stateCounts(all) }
   }
 
   const ticketDetail = (id: string): TicketDetailResult => {
@@ -232,12 +251,25 @@ export function createPortalData(opts: PortalDataOptions) {
     return d.getTime()
   }
 
-  const todayLedger = (): EventRecord[] => opts.ledger.queryEvents({ since: startOfUtcDay() })
+  // 台账读一律带 company=<本司 slug>：走 idx_events_company_ts 索引（生产库单司 127.6 万行、99% 心跳；
+  // 不带 company 的 ts>= 是全表扫＋临时 B 树——根页原每请求 4 次，暖态每次 ~50–80ms、冷态秒级）。
+  // 同判例：panel/overview/server.ts queryEvents({ company: slug })；生产库单司＝语义等价（§十一）。
+  const timedLedger = <T>(fn: () => T): T => {
+    const t0 = performance.now()
+    try {
+      return fn()
+    } finally {
+      addLedgerMs(performance.now() - t0)
+    }
+  }
+  const company = opts.company.slug
+  const todayLedger = (): EventRecord[] => timedLedger(() => opts.ledger.queryEvents({ company, since: startOfUtcDay() }))
 
-  const daemonOnline = (): boolean => opts.ledger.queryEvents({ since: Date.now() - HEARTBEAT_FRESH_MS }).some((e) => e.event === 'HEARTBEAT')
+  const daemonOnline = (): boolean =>
+    timedLedger(() => opts.ledger.queryEvents({ company, since: Date.now() - HEARTBEAT_FRESH_MS })).some((e) => e.event === 'HEARTBEAT')
 
   const stats = async (): Promise<PortalStats> => {
-    const all = allTickets()
+    const all = await allTickets()
     const today = todayLedger()
     const costEvents = today.filter((e) => e.cost_usd !== undefined)
     const chat = await opts.chatStats()
@@ -255,9 +287,9 @@ export function createPortalData(opts: PortalDataOptions) {
     }
   }
 
-  const activity = (limit: number): EventRecord[] => opts.ledger.queryEvents({ order: 'desc', limit })
+  const activity = (limit: number): EventRecord[] => timedLedger(() => opts.ledger.queryEvents({ company, order: 'desc', limit }))
 
-  const recentTickets = (n: number): IssueRecord[] => byUpdatedDesc(allTickets()).slice(0, n)
+  const recentTickets = async (n: number): Promise<IssueRecord[]> => byUpdatedDesc(await allTickets()).slice(0, n)
 
   // —— 组织面（快照派生 view model） ——
   const deptNameByPath = new Map(opts.company.departments.map((d) => [d.path, d.name]))
@@ -383,6 +415,8 @@ export function createPortalData(opts: PortalDataOptions) {
     reports,
     reportView,
     sessions: () => sessions,
+    /** 启动预热：监听后即发起首扫（不等）——冷首击撞上在飞首扫时只等剩余部分，且主线程不被阻塞 */
+    warmup: (): void => ticketCache.warmup(),
     writeMode: (): WriteMode => readPersistedWriteMode(opts.ledger),
   }
 }

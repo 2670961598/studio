@@ -29,7 +29,10 @@ import { chatPageRenderer, orgBody, REPORTS_DEFAULT_LIMIT, REPORTS_MAX_LIMIT, re
 import { activityJson, overviewBody, ticketDetailBody, ticketJson, ticketsBody } from './pages-core.ts'
 import { parseSessionsTab, sessionsDetailBody, sessionsFileBody, sessionsListBody } from './pages-sessions.ts'
 import { SESSIONS_PERSON_RE, SESSIONS_TICKET_RE, type AttemptFileResult } from './sessions.ts'
-import { createPortalData, extractMission, type ChatStatsView, type PortalData } from './data.ts'
+import { createPortalData, extractMission, type PortalData } from './data.ts'
+import { createChatStats } from './chat-stats.ts'
+import { PORTAL_SLOW_REQUEST_MS, portalRequestTiming } from './req-timing.ts'
+import type { SwrLoadInfo } from './swr-cache.ts'
 import { CONSOLE_SEND_BODY_MAX, consoleBody, consoleTemplate, parseConsoleSendBody, sendConsoleMessage } from './console.ts'
 import { parseDirParam, parseSortParam, parseStatesParam, ticketsCsv, ticketsExportJson, ticketsExportName, TICKETS_EXPORT_MAX_ROWS, type TicketSortDir, type TicketSortKey } from './tickets-view.ts'
 import { emptyState, esc, icon, standaloneErrorPage } from './html.ts'
@@ -59,9 +62,6 @@ export const PORTAL_DEFAULT_PORT = 8800
  */
 export const PORTAL_DEFAULT_CHAT_ACTOR = 'PRIME-0'
 
-/** 聊天统计 TTL/超时：概览页不被卡死的 chatd 拖住（§三 降级矩阵） */
-const CHAT_TTL_MS = 15_000
-const CHAT_TIMEOUT_MS = 1_500
 /** API 分页上限（§三——limit 钳位而非报错） */
 const API_MAX_LIMIT = 100
 const ACTIVITY_MAX_LIMIT = 200
@@ -83,41 +83,6 @@ function textParam(raw: string | undefined, max: number): string | null | undefi
   if (raw.length > max) return null
   if (/[\u0000-\u001f\u007f]/.test(raw)) return null
   return raw
-}
-
-/**
- * 聊天统计（best-effort）：createChatApp 的 transport.listRooms → 房间数＋headRoomSeq
- * 合计（=累计消息数，chatd §headRoomSeq 语义）。TTL 缓存＋1500ms 超时；transport 未配或
- * socket 死→available:false（页面「—」，API 如实）。
- */
-export function createChatStats(chat: ChatAppOptions): () => Promise<ChatStatsView> {
-  let cache: { at: number; value: ChatStatsView } | null = null
-  return async () => {
-    if (cache !== null && Date.now() - cache.at < CHAT_TTL_MS) return cache.value
-    const unavailable: ChatStatsView = { available: false, rooms: 0, messages: 0 }
-    if (chat.transport === null || chat.transport === undefined) {
-      cache = { at: Date.now(), value: unavailable }
-      return unavailable
-    }
-    let timer: ReturnType<typeof setTimeout> | undefined
-    try {
-      const auth = chat.token !== undefined ? { token: chat.token } : {}
-      const rooms = await Promise.race([
-        chat.transport.listRooms(auth),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error('chatd 统计超时')), CHAT_TIMEOUT_MS)
-        }),
-      ])
-      const value: ChatStatsView = { available: true, rooms: rooms.length, messages: rooms.reduce((s, r) => s + r.headRoomSeq, 0) }
-      cache = { at: Date.now(), value }
-      return value
-    } catch {
-      cache = { at: Date.now(), value: unavailable } // 失败也短暂缓存：死 socket 不逐页重探
-      return unavailable
-    } finally {
-      if (timer !== undefined) clearTimeout(timer)
-    }
-  }
 }
 
 export interface PortalAppOptions {
@@ -189,6 +154,8 @@ export function createPortalApp(opts: PortalAppOptions): Hono {
   }
 
   const app = new Hono()
+  // task-210 P2：请求耗时观测先于安全防线注册（慢请求/冷首击分段归因落 stderr；零写、不改响应——§十一）
+  app.use('*', portalRequestTiming())
   // ARCH-02 I6/I7：在全部路由前安装门户安全防线（只读态 503 + 零新增写路由 + CSRF/Origin/Sec-Fetch + 防伪造 + 禁审批文案）
   const authenticatedActor =
     opts.security?.authenticatedActor ?? opts.chat.defaultActorId ?? PORTAL_DEFAULT_CHAT_ACTOR
@@ -225,13 +192,13 @@ export function createPortalApp(opts: PortalAppOptions): Hono {
   })
 
   // —— 页面 ——
-  app.get('/', async (c) => c.html(shell('概览', 'overview', overviewBody(data, await data.stats()))))
-  app.get('/tickets', (c) => {
+  app.get('/', async (c) => c.html(shell('概览', 'overview', await overviewBody(data, await data.stats()))))
+  app.get('/tickets', async (c) => {
     const q = parseTicketQuery(c)
     if (q === null) {
       return c.html(shell('单子', 'tickets', errorBody(400, 'bad-query', '查询参数非法：states/assignee/q 过长或含控制字符；page/size 须为整数')), 400)
     }
-    return c.html(shell('单子', 'tickets', ticketsBody(data, q)))
+    return c.html(shell('单子', 'tickets', await ticketsBody(data, q)))
   })
   app.get('/tickets/:id', (c) => {
     const id = c.req.param('id')
@@ -341,7 +308,7 @@ export function createPortalApp(opts: PortalAppOptions): Hono {
     const events = data.activity(limit)
     return c.json({ ok: true, count: events.length, events: events.map(activityJson) })
   })
-  app.get('/api/tickets', (c) => {
+  app.get('/api/tickets', async (c) => {
     const q = parseTicketQuery(c)
     if (q === null) {
       return c.json(jsonError('bad-query', '查询参数非法：states/assignee/q 过长或含控制字符；limit/offset 须为非负整数'), 400)
@@ -349,7 +316,7 @@ export function createPortalApp(opts: PortalAppOptions): Hono {
     const limit = intParam(c.req.query('limit'), 50, 1, API_MAX_LIMIT)
     const offset = intParam(c.req.query('offset'), 0, 0, 1_000_000)
     if (limit === null || offset === null) return c.json(jsonError('bad-query', 'limit/offset 须为非负整数'), 400)
-    const r = data.ticketQuery({ states: q.states, assignee: q.assignee, search: q.search, sort: q.sort, dir: q.dir })
+    const r = await data.ticketQuery({ states: q.states, assignee: q.assignee, search: q.search, sort: q.sort, dir: q.dir })
     return c.json({
       ok: true,
       available: r.available,
@@ -362,13 +329,13 @@ export function createPortalApp(opts: PortalAppOptions): Hono {
   })
   // 单子导出（§十.2：GET 表单同源筛选；CSV=UFT-8 BOM＋RFC4180，JSON=形状单源 ticketsExportJson；
   // 5000 行上限 capped 标记——不静默截断）。注册在 /api/tickets/:id 之前（路径段 :id 会吞 export）。
-  app.get('/api/tickets/export', (c) => {
+  app.get('/api/tickets/export', async (c) => {
     const formatRaw = c.req.query('format')
     const format = formatRaw === 'csv' ? 'csv' : formatRaw === 'json' ? 'json' : null
     if (format === null) return c.json(jsonError('bad-query', 'format 须为 csv|json'), 400)
     const q = parseTicketQuery(c)
     if (q === null) return c.json(jsonError('bad-query', '查询参数非法：states/assignee/q 过长或含控制字符'), 400)
-    const r = data.ticketQuery({ states: q.states, assignee: q.assignee, search: q.search, sort: q.sort, dir: q.dir })
+    const r = await data.ticketQuery({ states: q.states, assignee: q.assignee, search: q.search, sort: q.sort, dir: q.dir })
     const items = r.items.slice(0, TICKETS_EXPORT_MAX_ROWS)
     if (format === 'csv') {
       return c.body(ticketsCsv(items), 200, {
@@ -544,6 +511,18 @@ export async function mountCompany(companyDir: string): Promise<{ snapshot: Comp
   return { snapshot: mounted.snapshot, mission: extractMission(files['org-config.yaml']) }
 }
 
+/** 缓存装载观测行（stderr 单行）：慢装载（≥1s）或失败才记——冷扫描/坏平台根可归因；稳态刷新与启动预热
+ *  （worker 首拉 ~0.5s）不刷日志，守「首开零 stderr」横幅契约（portal-cli 冻结验收） */
+const CACHE_SLOW_LOAD_MS = PORTAL_SLOW_REQUEST_MS
+function reportCacheLoad(info: SwrLoadInfo): void {
+  if (info.ok && info.ms < CACHE_SLOW_LOAD_MS) return
+  console.error(
+    info.ok
+      ? `[portal] cache ${info.label} ${info.trigger} ok ${String(info.ms)}ms`
+      : `[portal] cache ${info.label} ${info.trigger} error ${String(info.ms)}ms：${info.error ?? 'unknown'}`,
+  )
+}
+
 /** 真监听壳：绑定策略闸→装载公司目录＋开台账（库须已存在——CLI 层前置闸）→ app → listenHono */
 export async function servePortal(opts: PortalServeOptions): Promise<HonoShellHandle> {
   const bind = assertPortalBindPolicy({ hostname: opts.hostname, allowLan: opts.allowLan })
@@ -569,8 +548,11 @@ export async function servePortal(opts: PortalServeOptions): Promise<HonoShellHa
     mission: mounted.mission,
     platformRoot: opts.platformRoot,
     ledger,
-    chatStats: createChatStats(opts.chat),
+    chatStats: createChatStats(opts.chat, { onLoad: reportCacheLoad }),
+    onCacheLoad: reportCacheLoad,
   })
+  // 冷首击修复：监听前即发起首扫（worker 线程，不阻塞监听）——首击撞上在飞首扫只等剩余部分
+  data.warmup()
   const allowedOrigins = [
     ...defaultPortalOrigins(bind.hostname, port),
     ...(opts.allowedOrigins ?? []),

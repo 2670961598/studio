@@ -225,7 +225,7 @@ async function cmdCompanyPortal(flags: Record<string, string>, booleans: Readonl
   console.log(`[portal] 公司目录：${companyDir}（校验不过即拒启；mission/组织/报表读此目录）`)
   console.log(`[portal] 台账：${path.resolve(dbFlag)}（零写；端面 /api/stats|activity|tickets|org|reports）`)
   if (platformOk) {
-    console.log(`[portal] 单子平台：${platformRoot}（全树只读；列表 TTL 缓存 5s）`)
+    console.log(`[portal] 单子平台：${platformRoot}（全树只读；列表缓存 5s 新鲜、过期回旧值＋后台刷新）`)
   } else {
     console.log(`[portal] 单子平台未接：${platformRoot} 不存在——单子面空列表降级（不代建；加 --platform-root 或建 <companyDir>/../platform）`)
   }

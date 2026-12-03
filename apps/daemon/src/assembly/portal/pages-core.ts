@@ -30,9 +30,9 @@ const statTile = (tone: string, ic: string, label: string, value: string, sub: s
   `<div class="stat ${tone}"><div class="stat-ic">${icon(ic, 17)}</div><div class="stat-label">${esc(label)}<div class="stat-value">${value}</div><div class="stat-sub">${esc(sub)}</div></div></div>`
 
 /** 概览页 body（§1.2：hero＋统计卡＋最近活动/最近单子＋组织摘要＋快捷入口） */
-export function overviewBody(data: PortalData, stats: PortalStats): string {
+export async function overviewBody(data: PortalData, stats: PortalStats): Promise<string> {
   const company = data.company()
-  const recent = data.recentTickets(5)
+  const recent = await data.recentTickets(5)
   // 最近活动滤心跳（HEARTBEAT 每拍一条会刷屏；卡面口径注明，/api/activity 仍为原始流）
   const activity = data.activity(120).filter((e) => e.event !== 'HEARTBEAT').slice(0, 20)
   const ticketsLabel = stats.tickets.available ? `${stats.tickets.total} 张` : '未接平台'
@@ -133,11 +133,11 @@ ${quickCard}</div>
 }
 
 /** 单子列表页 body（§1.2 状态 chips＋搜索＋分页＋表格；§十.2 多选筛选/负责人/排序/导出） */
-export function ticketsBody(
+export async function ticketsBody(
   data: PortalData,
   q: { states: readonly string[]; assignee: string | undefined; search: string; sort: TicketSortKey; dir: TicketSortDir; page: number; size: number },
-): string {
-  const result = data.ticketQuery({ states: q.states, assignee: q.assignee, search: q.search, sort: q.sort, dir: q.dir })
+): Promise<string> {
+  const result = await data.ticketQuery({ states: q.states, assignee: q.assignee, search: q.search, sort: q.sort, dir: q.dir })
   const pages = Math.max(1, Math.ceil(result.total / q.size))
   const page = Math.min(q.page, pages)
   const start = (page - 1) * q.size
