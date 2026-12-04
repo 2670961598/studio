@@ -25,6 +25,9 @@ import type { EngineRuntime } from '../runtime/types.ts'
 import type { AccountOutcome, CollectOutcome, StateDiffOutcome, TickCtx } from './ctx.ts'
 import { markActivity } from '../tools/activity-point.ts'
 
+/** 同步段慢告警线（task-212 观测：≥1s 落 stderr；只观测不判定） */
+const SLOW_SEGMENT_LOG_MS = 1_000
+
 export async function accountPhase(
   rt: EngineRuntime,
   ctx: TickCtx,
@@ -42,6 +45,7 @@ export async function accountPhase(
   const pinnedSet = sd.pinnedSet
     // —— 相位 7 落账/心跳：零动作拍落 HEARTBEAT（游标/拍序已持久化） ——
     markActivity('account.heartbeat')
+    const heartbeatStartedAt = performance.now() // task-212 观测：本段=同步 appendEvent（HEARTBEAT）——生产 34.6s 空档落在此戳之后
     let heartbeat = false
     if (ctx.mutations === 0) {
       rt.crash.heartbeatWrite() // 崩溃注入④（F3-11）：零动作拍心跳事件写入前（落账/心跳相位缝）——受控测试缝，默认零行为
@@ -53,6 +57,13 @@ export async function accountPhase(
         { note: `tick#${seq} 无机器动作（activities=${activityCount}）` },
       )
       heartbeat = true
+    }
+    const heartbeatAppendMs = performance.now() - heartbeatStartedAt
+    if (heartbeatAppendMs >= SLOW_SEGMENT_LOG_MS) {
+      // 盘级单写停顿的直接读数（主线程同步 SQLite 写；只观测不判定）——下一次 stall 行可直接对上这一行
+      console.error(
+        `[account] HEARTBEAT 落账同步段慢：appendMs=${String(Math.round(heartbeatAppendMs))} seq=${String(seq)}（主线程同步 SQLite 写；docs/quality/event-loop-stall-bound.md §11）`,
+      )
     }
 
     // —— 相位 7 尾·人事同步队列消化（DEV-48，docs/52-§9.2）：每拍消化 maxHrSyncPerTick 条 ——

@@ -136,6 +136,9 @@ async function dispatch(platform: FlowPlatform, op: Op, args: unknown[]): Promis
   throw new Error(`CONFIG_INVALID：未知端口方法路径（主/worker 键表不同步）：${String(op)}`)
 }
 
+/** 慢端口调用告警线（task-212 观测：平台扫描/读盘端到端 ≥1s 即落 stderr；只观测不判定） */
+const SLOW_CALL_LOG_MS = 1_000
+
 /** worker 线程主体：开平台 → 就位 → 串行处理端口调用 → stop 后退出 */
 function runLocalPlatformWorker(): void {
   const port = parentPort
@@ -242,6 +245,7 @@ export function createLocalPlatformWorker(root: string, opts?: LocalPlatformWork
     const w = worker ?? spawn()
     w.ref()
     const id = nextId++
+    const startedAt = performance.now() // task-212 观测：端口调用端到端耗时（含排队＋worker 内 IO），慢调用落 stderr
     try {
       // 在飞期间 worker 被 ref 住（无其它 ref 时进程不得在响应前退出）；settle 后由 finally 收口
       return (await new Promise<unknown>((resolve, reject) => {
@@ -249,6 +253,12 @@ export function createLocalPlatformWorker(root: string, opts?: LocalPlatformWork
         w.postMessage({ kind: WORKER_KIND, id, op, args } satisfies MainToWorker)
       })) as T
     } finally {
+      const elapsedMs = performance.now() - startedAt
+      if (elapsedMs >= SLOW_CALL_LOG_MS) {
+        console.error(
+          `[localplatform] 慢端口调用 op=${op} elapsedMs=${String(Math.round(elapsedMs))}（在 worker 线程内执行，不卡主线程；docs/quality/event-loop-stall-bound.md §11）`,
+        )
+      }
       if (worker === w && pending.size === 0) {
         w.unref()
         idleTimer = setTimeout(() => {

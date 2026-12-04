@@ -565,3 +565,34 @@ SOAK_FAIL 回滚。即生产那次后台复核本身 77.1s 跑完并 verified；
 - **剩余边界**：`nice` 只降 CPU 争用，不隔离内存带宽／GC 压力／磁盘 I/O（外置盘同盘），文件级封顶不约束用例内并发，也管不到
   跨进程叠加——**同宿主重负载仍可能造成秒级停摆**。根治＝重负载验证移到**独立机**（或独立公司目录副本＋限流的隔离副本）；
   同宿主仅限常规入口单进程、避开整点批，并按上条巡检 `lastStall` 变化。
+
+## 11. 2026-12-04 23:02:25 的 34.6s stall：卡点＝心跳落账的同步 SQLite 写，不是平台扫描（task-212 P1）
+
+### 11.1 现场重读（证据；生产只读）
+- healthz `lastStall={ms:34663, seq:1291249, point:account.heartbeat, pointAt=…T15:01:51.155Z, gapMs:34603}`；daemon.log 行序：`[serve] tick#1291249 actions=0 … [heartbeat]`
+  **先于** stall 行（拍末才渲染；stall 行 `seq`＝最近完成拍）⇒ 空档在**拍 1291249 内**、`account.heartbeat` 戳之后（拍内其后紧接 `account.todo-queue` 等戳），
+  不是拍 1291250 的拍边界——哨班「下一拍 rescan 与空档首尾相接」的读法更正。
+- 该段体＝`makeEvent('HEARTBEAT')` → `emitEvent`（`engine/runtime/events.ts`）→ `ledger.appendEvent`：SELECT 链尾 → SAVEPOINT → INSERT 链行 → INSERT 事件 → RELEASE，
+  **主线程同步**（store `ledger/events.ts`；WAL＋`synchronous=NORMAL`；库在外置盘）；段内其余步骤纯内存。⇒ 34.6s＝一次同步 SQLite 写被盘级停顿拖住
+  （INSERT 的 WAL 追加与随提交触发的 WAL 自动 checkpoint 同段，现证据分不开二者）。
+- 「每 10 拍 `rescan=+57`」＝state-diff 的**镜像候选补位**（`engine/work/intent.ts` `collectWorkIntents`：内存面遍历拍首已取到的 `issues.list` 结果），**不是**平台全量重扫；
+  平台 `issues.list` 每拍都取、自 task-187（§4）起在 worker 线程、位于 collect 相位（卡前戳之前）。拍 1291250 的 rescan 与空档相邻纯属巧合（拍 1291240 同有 rescan、无空档）。
+- 同窗旁证：infra-watchdog（独立进程，告警落内置盘）在 15:01:44／15:01:59／15:02:11／15:02:27Z 连续无缺口 ⇒ 主机未冻结；停顿是 daemon 自己那一次 IO（外置盘）。
+  12-03 00:33 的 10.9s（`account.todo-queue`，验证负载）同属「主线程同步 SQLite 段 × 主机级停顿」一族。
+
+### 11.2 隔离实测（不触生产）
+- 平台树副本（2,704 件、11MB，只读源拷出）：分段脚本暖态 list 4–7／read 35–61／parse 3–6／derive ≈1ms——**只覆盖 843/2452 单**（脚本词干过滤窄于实现，如实登记；
+  按件数外推全量 ≈×2.9，与 §4 暖态 ≈110–127ms 同量级）；worker 宿主注入 34,000ms 调用延迟：调用 34,511ms、**主线程 50ms 采样最大漂移 8.0ms**。
+  内联形态（task-187 之前）外推：34.6s 需单读延迟 ≈14ms×2452 件。⇒ **34.6s 不落在平台扫描段**。
+- A/B（同一真栈、同一采样器；`apps/daemon/test/v2/serve/stall-attribution-ledger-append.test.ts`）：A `appendEvent` 前同步阻塞 11s ⇒ `[loop-lag] stall lagMs=11163 seq=1 … account.heartbeat@…（其后空档≈11201ms）`
+  ＋该拍零动作、仅一条 HEARTBEAT＝生产签名；B 平台端口调用各延迟 5.5s（worker 宿主）⇒ 拍长 ≥11s 而 `lastStall=null`、零 stall 行。
+
+### 11.3 处置与「不做什么」
+- **观测（已做）**：`[account] HEARTBEAT 落账同步段慢：appendMs=N seq=…`（`engine/tick/account.ts`，≥1s 落 stderr）；`[localplatform] 慢端口调用 op=… elapsedMs=N`
+  （`packages/localplatform/src/worker-host.ts` 主线程侧端到端，≥1s 落 stderr）。下一次 stall 行可与同拍这两类行直接对读。契约／yaml／事件词零变化。
+- **变异口径**：去掉 `markActivity('account.heartbeat')` ⇒ A 红；两处告警线抬到 1e6 ⇒ A／B 观测断言红。
+- **门禁如实**：首轮门禁因 bun 缺失 exit 127（命令未找到，零用例执行，非测试红）；第二轮等价命令通过。
+- **不修平台扫描**（非因：在 worker 内、不在卡点）：「全量重扫移 worker／增量扫描／旧快照＋后台刷新」对本空档无效——做了＝修非因，故不做。
+- **不做什么**：不把台账写搬 worker／不改 `synchronous`／`wal_autocheckpoint`／不跳过或延迟心跳事件（事件语义）／不动 fence 与拍龄判据。
+  修法登记如实：台账热路径迁内置盘＝**HEAD 既有登记**（§8.6①／§9.6④，task-187／190 所留，非本单新立）；搬 worker／改 `synchronous`／checkpoint／心跳语义
+  四项均属**另议、未登记为已决**（§8.3「不把 SQLite 台账写搬到 worker（另议）」），留制作人裁定；未裁定前主线程同步 SQLite 写遇盘级停顿仍会再出现同签名 stall。
