@@ -2,7 +2,10 @@
  * agy-seatbelt.test.ts —— agy seatbelt 端子验收（零 mock；docs/quality/agy-seatbelt-terminal.md §二）
  *   ① 纯构造 agySeatbeltInvocation：argv[0]=/usr/bin/sandbox-exec、`-f <profile> --` 后子 argv 原样
  *      （--model / --print-timeout 30s 位于包装位之后）、profile 落 <ws>/.seatbelt/（profileDir 可覆盖）、
- *      标签行 `;; dispatch: <ticket>/att<attempt>`；渲染与 kimi 端子逐字节同文；清理幂等
+ *      标签行 `;; dispatch: <ticket>/att<attempt>`；除 agy 固定带的本地回环 bind/inbound 两行
+ *      （＋段注）外与 kimi 端子渲染逐字节同文；清理幂等
+ *   ①′ allowLocalBind（docs/quality/agy-seatbelt-terminal.md §四-7）：agy profile 恰含 bind / inbound
+ *      两行（端子钉死，read-only 档同样带）、kimi 同 plan 不含——agy 起本地回环监听所需
  *   ② profile 文本：写域=plan.writeRoots（read-only 零写根行）、rpcEndpoints / outboundTcp 透传
  *      （回环归一 localhost:<port>；通配星号 → 裸放行行；缺省仅回环 RPC、无远程出口）；
  *      非回环 host 渲染期拒收且不留盘；rpcEndpoints 与渲染器缺省可分辨（非缺省端点无 13800 行、
@@ -72,6 +75,11 @@ function writeAllowLines(text: string): string[] {
 function outboundLines(text: string): string[] {
   return text.split('\n').filter((line) => line.startsWith('(allow network-outbound'))
 }
+const LOCAL_BIND = '(allow network-bind (local ip "localhost:*"))'
+const LOCAL_INBOUND = '(allow network-inbound (local ip "localhost:*"))'
+function localBindLines(text: string): string[] {
+  return text.split('\n').filter((line) => /^\(allow network-(bind|inbound) /.test(line))
+}
 function subcauseOf(fn: () => unknown): string {
   try {
     fn()
@@ -95,16 +103,30 @@ describe('① 纯构造 · argv 包装位与 profile 落盘', () => {
     expect(inv.profileText.split('\n')).toContain(';; dispatch: AGY-SB-1/att2')
   })
 
-  it('渲染照 kimi：同 plan/同单 → profile 全文与包装 argv 逐字节同文（不新造机制）', () => {
+  it('照 kimi：同 plan/同单 → 除 agy 独有的 bind/inbound 两行（＋段注）外 profile 逐字节同文；包装 argv 同形（不新造机制）', () => {
     const ws = workspace()
     const plan = widened([ws], { rpcEndpoints: [{ host: '127.0.0.1', port: 13800 }], outboundTcp: [{ host: '*', port: 443 }] })
     const child = ['agy', '-p', 'x']
     const agy = agySeatbeltInvocation(plan, child, ws, 'T-1', 1)
     const kimi = kimiSeatbeltInvocation(plan, child, ws, 'T-1', 1)
-    expect(agy.profileText).toBe(kimi.profileText)
+    // 唯一差异＝网域收口段末的两行（＋一条 ;; 段注）：agy 含、kimi 不含
+    expect(localBindLines(agy.profileText)).toEqual([LOCAL_BIND, LOCAL_INBOUND])
+    expect(localBindLines(kimi.profileText)).toEqual([])
+    const lines = agy.profileText.split('\n')
+    expect(lines.slice(0, -1).slice(-3)).toEqual([expect.stringMatching(/^;; —— 本地回环 bind\/inbound/), LOCAL_BIND, LOCAL_INBOUND])
+    expect([...lines.slice(0, -4), ''].join('\n')).toBe(kimi.profileText) // 剥掉追加段即 kimi 全文
+    expect(agy.profileText.indexOf(LOCAL_BIND)).toBeGreaterThan(agy.profileText.indexOf('(deny network*)'))
     // argv 仅 profile 文件名（每 attempt 随机唯一）不同：包装位与子 argv 逐位同形
     expect([...agy.argv.slice(0, 2), ...agy.argv.slice(3)]).toEqual([...kimi.argv.slice(0, 2), ...kimi.argv.slice(3)])
     expect(agy.argv[2]).not.toBe(kimi.argv[2])
+  })
+
+  it('allowLocalBind 端子内钉死：read-only 档（缺省 plan）同样恰两行，位于 (deny network*) 之后', () => {
+    const ws = workspace()
+    const readOnly = agySeatbeltInvocation(DEFAULT_SEATBELT_PLAN, ['agy'], ws, 'T', 1).profileText
+    expect(localBindLines(readOnly)).toEqual([LOCAL_BIND, LOCAL_INBOUND])
+    expect(readOnly.indexOf(LOCAL_BIND)).toBeGreaterThan(readOnly.indexOf('(deny network*)'))
+    expect(readOnly.indexOf(LOCAL_INBOUND)).toBeGreaterThan(readOnly.indexOf(LOCAL_BIND))
   })
 
   it('plan.profileDir 覆盖落盘目录；workspace/.seatbelt 不建', () => {

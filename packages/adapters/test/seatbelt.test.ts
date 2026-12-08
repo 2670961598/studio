@@ -196,7 +196,7 @@ describe('seatbeltArgv / seatbeltProfileFileName（包装面）', () => {
 // 真机编译面（darwin；att1/att2 打回的闸门红面——崩溃守卫 + 文法对照收紧）
 // ---------------------------------------------------------------------------
 
-describe('生成 profile 的 SBPL 编译面（darwin 真机——三形态必须编译过且不崩溃）', () => {
+describe('生成 profile 的 SBPL 编译面（darwin 真机——四形态必须编译过且不崩溃）', () => {
   const variants: readonly (readonly [string, string])[] = [
     ['wide', buildWorkerSeatbeltProfile({ writeRoots: ['/w/ticket'], label: 'compile/wide' })],
     ['nonet', buildWorkerSeatbeltProfile({ writeRoots: ['/w/ticket'], localRpcEndpoints: [], outboundTcp: [], label: 'compile/nonet' })],
@@ -204,9 +204,14 @@ describe('生成 profile 的 SBPL 编译面（darwin 真机——三形态必须
       'egress-port',
       buildWorkerSeatbeltProfile({ writeRoots: ['/w/ticket'], outboundTcp: [{ host: '*', port: 443 }], label: 'compile/egress-port' }),
     ],
+    // allowLocalBind（opt-in）：bind / inbound 两行（local ip "localhost:*"）须是合法 SBPL——65 即生成器缺陷
+    [
+      'local-bind',
+      buildWorkerSeatbeltProfile({ writeRoots: ['/w/ticket'], outboundTcp: [{ host: '*', port: 443 }], allowLocalBind: true, label: 'compile/local-bind' }),
+    ],
   ]
 
-  it('三形态全部编译通过：崩溃守卫（status≠null 且无 signal——att1/att2 strictRead SIGABRT 回归网）+ exit 65 文法错绝不允许', () => {
+  it('四形态全部编译通过：崩溃守卫（status≠null 且无 signal——att1/att2 strictRead SIGABRT 回归网）+ exit 65 文法错绝不允许', () => {
     if (process.platform !== 'darwin') return
     for (const [name, text] of variants) {
       const profilePath = join(workdir, `compile-${name}-${randomUUID()}.sbpl`)

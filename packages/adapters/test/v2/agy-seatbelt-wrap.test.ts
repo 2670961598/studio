@@ -158,6 +158,11 @@ describe('① read-only 缺省工厂产物 · 包线后旗标原样到达、流�
     expect(wrap.profilePath.startsWith(`${ws}/.seatbelt/worker-`)).toBe(true)
     expect(wrap.profileText).toContain('(deny file-write*)')
     expect(wrap.profileText).not.toContain('(allow file-write* (subpath') // read-only 缺省：零写根
+    // 包线后真落盘的 profile 带本地回环 bind/inbound 两行（agy 起本地监听所需；§四-7）——launch 接线面直证
+    expect(wrap.profileText?.split('\n').filter((line) => /^\(allow network-(bind|inbound) /.test(line))).toEqual([
+      '(allow network-bind (local ip "localhost:*"))',
+      '(allow network-inbound (local ip "localhost:*"))',
+    ])
     expect(existsSync(wrap.profilePath)).toBe(false) // 流尾清理
     expect(readdirSync(join(ws, '.seatbelt'))).toEqual([])
     expect(handle.executorSessionId).toBe('conv-sb-1')

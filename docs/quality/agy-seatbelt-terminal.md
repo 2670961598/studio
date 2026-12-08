@@ -22,7 +22,7 @@ workspace-write，read-only 的进程照样裸跑（PRB-04 前置登记的「实
 
 | # | 标准 | 断言落点 |
 | --- | --- | --- |
-| 1 | `launch` 在 plan 在场时以 `/usr/bin/sandbox-exec -f <profile> -- <agy argv…>` 包装（`argv[0]`＝`SEATBELT_BIN`，路径写死防 PATH 劫持） | `agy-seatbelt.test.ts` ①：`agySeatbeltInvocation` 纯构造——`argv[0]` / `-f` / profilePath / `--` / 尾部逐项＝子 argv；与 kimi 端子同 plan 同文 |
+| 1 | `launch` 在 plan 在场时以 `/usr/bin/sandbox-exec -f <profile> -- <agy argv…>` 包装（`argv[0]`＝`SEATBELT_BIN`，路径写死防 PATH 劫持） | `agy-seatbelt.test.ts` ①：`agySeatbeltInvocation` 纯构造——`argv[0]` / `-f` / profilePath / `--` / 尾部逐项＝子 argv；与 kimi 端子同 plan 同文（仅多 agy 固定的 bind/inbound 两行＋段注，§四-7） |
 | 2 | profile 落 `workspace/.seatbelt/`（`plan.profileDir` 可覆盖）；流尾 / kill / spawn 失败三条路径都清理，不留孤儿 | 同上 ①（profileDir、清理幂等）＋ `agy-seatbelt-wrap.test.ts`（①② 流尾、③ kill 两形、④ spawn 失败 / 落盘失败） |
 | 3 | 写域＝daemon 传入的 `SeatbeltPlan.writeRoots`（read-only ⇒ 零 `(allow file-write*` 放行行）；网域按 `plan.outboundTcp`；`rpcEndpoints` 透传（照 kimi） | `agy-seatbelt.test.ts` ②：profile 文本断言（写根 subpath 逐根、`localhost:<port>` 回环放行、通配出口行、非回环 host 渲染期拒收；read-only 零放行）＋ `agy-seatbelt-wrap.test.ts` ①②（包线后落盘的 profile 全文快照） |
 | 4 | 域内可写 / 域外被拒 | 环境自适应：宿主（可 apply）→ 真实 sandbox-exec 冒烟（`/bin/sh` 域内写成功、域外写非零退出且文件不落；read-only 包线下假 agy 跑完但报告写不进）；嵌套沙箱会话（apply EPERM exit 71）→ 证 fail-closed 面：子进程未起、无报告、终态 `进程退出码 71（…sandbox_apply: Operation not permitted）`、profile 已清理。**不 skip / todo / only / retry** |
@@ -82,17 +82,49 @@ workspace-write，read-only 的进程照样裸跑（PRB-04 前置登记的「实
    均以 `readdir(.seatbelt)` 为空断言。顺带如实记一条**既有、与本单无关**的观察（未固化为断言）：进程
    自然退出后才首次消费 `stream()` → stdout 为空、终态 bad-json（两参构造不包线同样复现）——不属端子
    清理面，是否立单另议。
+7. **本地回环 bind/inbound（agy 起本地监听所需；profile 生成器 opt-in 参数 `allowLocalBind`）**：
+   - **真机实证（LEAD 宿主，2026-12-08 20:19；任务单转述，builder 会话未复跑）**：直连 `agy -p … --output-format
+     json` → SUCCESS「可用」（账号已登录，写 `~/.gemini/antigravity-cli`）；普通 profile（writeRoots＝workspace＋
+     `~/.gemini`＋`~/.dsh`、`outboundTcp=*:443`）下 → `Failed to start: listen tcp 127.0.0.1:0: bind: operation not
+     permitted`；追加 `(allow network-bind (local ip "localhost:*"))` → `listen: operation not permitted`；再追加
+     `(allow network-inbound (local ip "localhost:*"))` → **SUCCESS「可用」（exit 0，tokens 9,285）**。即 `(deny
+     network*)` 下 agy 起不来＝缺 bind **与** inbound 两面，缺一不可。
+   - **落法**：`buildWorkerSeatbeltProfile` 增 `allowLocalBind?: boolean`——缺省 false，**不传者 profile 逐字节不变**
+     （dsh / kimi / 派发回执 `dispatchSeatbeltProfile` 零回归）；true＝网域收口段末追加恰两行（＋一条 `;;` 段注），
+     `(deny network*)` 基线与 `outboundTcp` 出口不动。`agySeatbeltInvocation` 渲染时**固定传 true**（端子内钉死、
+     不进 `SeatbeltPlan`——不是派工授权面；read-only 档同样带）。仅 `localhost:*` 回环、**非对外监听**。写域不扩
+     （§四-2 口径不变：agy 运行面目录是否进写根仍由派发侧决定）。
+   - **builder 会话 smoke（2026-12-08；会话自身在 seatbelt 内）——「生成 profile → sandbox-exec → agy 单回合」
+     未执行**：`/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true` → exit 71 `sandbox_apply:
+     Operation not permitted`；照下方命令实跑，`sandbox-exec -f <profile> -- agy …` 同样止于 exit 71（子进程未起，
+     agy 未被调用）。**本会话只证到编译面**：同一 profile 跑 `sandbox-exec -f <profile> /usr/bin/true` → status 71、
+     无 signal、**非 65**（编译过＋嵌套 apply 被拒；同环境坏 profile＝65，可分辨）。内核面「bind/inbound 实际
+     放行」在本仓测试内**未证**，现仅凭上条宿主实证；§四-4「机制面权威不变」照旧。
+   - **待宿主（未沙箱）补跑**（仓根执行；预期 exit 0＋`"status":"SUCCESS"`；写域照宿主实证形）：
+
+     ```sh
+     WS="$(mktemp -d)"
+     node --input-type=module -e '
+       import { writeFileSync } from "node:fs"; import { homedir } from "node:os"; import { join } from "node:path";
+       import { buildWorkerSeatbeltProfile } from "./packages/adapters/src/seatbelt.ts";
+       const ws = process.argv[1];
+       writeFileSync(join(ws, "worker-agy.sbpl"), buildWorkerSeatbeltProfile({
+         writeRoots: [ws, join(homedir(), ".gemini"), join(homedir(), ".dsh")],
+         outboundTcp: [{ host: "*", port: 443 }], allowLocalBind: true, label: "smoke/agy-local-bind" }), "utf8");
+     ' "$WS"
+     /usr/bin/sandbox-exec -f "$WS/worker-agy.sbpl" -- agy -p "只回复两个字：可用" --output-format json; echo "exit=$?"
+     ```
 
 ## 五、关键文件索引
 
 | 文件 | 角色 |
 | --- | --- |
 | `packages/adapters/src/agy.ts` | 适配器本体：第三参 plan、launch 包装、detect 前置探测、流尾 / kill 清理 |
-| `packages/adapters/src/agy-seatbelt.ts` | 端子纯构造（profile 落盘＋argv 包装）与 profile 清理 |
+| `packages/adapters/src/agy-seatbelt.ts` | 端子纯构造（profile 落盘＋argv 包装）与 profile 清理；渲染固定传 `allowLocalBind: true`（§四-7） |
 | `packages/adapters/src/agy-terminal.ts` | 终态事件合成（自 agy.ts 原样搬出） |
 | `packages/adapters/src/agy-argv.ts` | 既有纯函数件；本单只接收 `agyVersionAtLeast`（自 agy.ts 原样迁出） |
 | `packages/adapters/src/agentconfig.ts` | `BUILTIN_FACTORIES.agy` 绑 plan；claude / codex 仍 `seatbelt-unenforceable` |
-| `packages/adapters/src/seatbelt.ts` | 既有机制：`buildWorkerSeatbeltProfile` / `seatbeltArgv` / `resolveSeatbeltGrant`（不改） |
+| `packages/adapters/src/seatbelt.ts` | 既有机制：`buildWorkerSeatbeltProfile` / `seatbeltArgv` / `resolveSeatbeltGrant`；后增 opt-in 参数 `allowLocalBind`（缺省不改文，§四-7） |
 | `packages/adapters/src/dsh/basics.ts` | 既有 `detectSeatbeltBackend()`（不改） |
 | `packages/adapters/test/v2/agy-seatbelt.test.ts` | ① 纯构造 / ② profile 文本 / ③ 注册面 / ④ detect 顺序 / ⑤ 真实 sandbox-exec 环境自适应（零 mock） |
 | `packages/adapters/test/v2/agy-seatbelt-wrap.test.ts` | 包线后的端到端：①② 旗标透传与流尾清理 / ③ kill 两形 / ④ 失败路径（`seatbeltArgv` 的 `argv[0]` 换成直通假件） |

@@ -9,6 +9,10 @@
  *      read-only 带写域根、放宽缺根/缺留痕/相对根一律构造期拒收（不静默补全/丢弃）
  *   4. PRB-04 头注锚：seatbelt.ts 头注前置声明「PRB-04 未执行→实际拦截能力按不支持处理」——
  *      防后续把「profile 文本收口」读成「写域已封死」（v2/15 §一；v2/12 §3.3/§五）
+ *   5. allowLocalBind（opt-in 参数面；真机实证与证据边界见 docs/quality/agy-seatbelt-terminal.md
+ *      §四-7）：缺省 / 显式 false → 零 bind/inbound 行且与不传参逐字节同文（dsh / kimi / 派发
+ *      回执面零变）；true → 恰两行（bind 后 inbound，仅 localhost:* 回环）追加在 (deny network*)
+ *      之后的网域收口段末，deny 基线与出口白名单不动
  *
  * 环境自适应：profile 在 spawn **之前**落盘，故「profile 文本断言」与 sandbox-exec 能否
  * apply 无关（darwin 未沙箱/嵌套沙箱两环境同断言）；launch 后一律收流落定，不留悬挂子进程。
@@ -32,9 +36,10 @@ import {
   DEFAULT_SEATBELT_PLAN,
   DEFAULT_SEATBELT_TIER,
   SEATBELT_TIERS,
+  buildWorkerSeatbeltProfile,
   resolveSeatbeltGrant,
 } from '../../src/seatbelt.ts'
-import type { SeatbeltTier } from '../../src/seatbelt.ts'
+import type { SeatbeltProfileParams, SeatbeltTier } from '../../src/seatbelt.ts'
 
 const fakeCli = fileURLToPath(new URL('../fake-cli/fake-cli.mjs', import.meta.url))
 const seatbeltSrc = fileURLToPath(new URL('../../src/seatbelt.ts', import.meta.url))
@@ -295,6 +300,62 @@ describe('头注锚（文档口径落代码，防后续误读）', () => {
     expect(header).toContain('IMPL-07-09')
     expect(header).toContain('seatbelt')
     expect(header).toMatch(/必填/)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// allowLocalBind（opt-in 参数面；真机实证与证据边界见 docs/quality/agy-seatbelt-terminal.md §四-7）
+// ---------------------------------------------------------------------------
+
+const LOCAL_BIND = '(allow network-bind (local ip "localhost:*"))'
+const LOCAL_INBOUND = '(allow network-inbound (local ip "localhost:*"))'
+/** bind / inbound 放行行（全文滤出——恰两行 / 零行的判读面） */
+function localBindLines(text: string): string[] {
+  return text.split('\n').filter((line) => /^\(allow network-(bind|inbound) /.test(line))
+}
+/** 参数化基形：写域 / 网域三态（缺省回环 RPC、通配出口、read-only 零白名单）都不得因 opt-in 改写 */
+const PROFILE_FORMS: readonly (readonly [string, SeatbeltProfileParams])[] = [
+  ['plain', { writeRoots: ['/w/t'] }],
+  ['egress', { writeRoots: ['/w/t'], localRpcEndpoints: [], outboundTcp: [{ host: '*', port: 443 }], label: 'T-1/att1' }],
+  ['read-only', { writeRoots: [], localRpcEndpoints: [] }],
+]
+
+describe('allowLocalBind（opt-in）：缺省不改既有 profile；true 恰两行追加在 (deny network*) 之后', () => {
+  it.each(PROFILE_FORMS)('%s：缺省 / 显式 false → 零 bind/inbound 行，且与不传参逐字节同文', (_form, base) => {
+    const off = buildWorkerSeatbeltProfile(base)
+    expect(localBindLines(off)).toEqual([])
+    expect(buildWorkerSeatbeltProfile({ ...base, allowLocalBind: false })).toBe(off)
+  })
+
+  it.each(PROFILE_FORMS)('%s：true → 恰两行（bind 后 inbound，各一条）于 (deny network*) 之后的网域收口段末', (_form, base) => {
+    const off = buildWorkerSeatbeltProfile(base)
+    const on = buildWorkerSeatbeltProfile({ ...base, allowLocalBind: true })
+    expect(localBindLines(on)).toEqual([LOCAL_BIND, LOCAL_INBOUND])
+    const lines = on.split('\n')
+    const denyNet = lines.indexOf('(deny network*)')
+    expect(denyNet).toBeGreaterThan(-1)
+    expect(lines.indexOf(LOCAL_BIND)).toBeGreaterThan(denyNet)
+    expect(lines.indexOf(LOCAL_INBOUND)).toBeGreaterThan(lines.indexOf(LOCAL_BIND))
+    expect(lines.slice(0, -1).slice(-2)).toEqual([LOCAL_BIND, LOCAL_INBOUND]) // 段末尾两行
+    // 只追加不重排：既有全文原样为前缀；追加段里除一条 ;; 段注外只有这两行规则
+    expect(on.startsWith(off.slice(0, -1))).toBe(true)
+    const appended = on.slice(off.length - 1).split('\n').filter((line) => line !== '')
+    expect(appended.filter((line) => !line.startsWith(';;'))).toEqual([LOCAL_BIND, LOCAL_INBOUND])
+  })
+
+  it.each(PROFILE_FORMS)('%s：true 不动 deny network* 基线与出口白名单（deny 行集、outbound 行集与缺省同）', (_form, base) => {
+    const off = buildWorkerSeatbeltProfile(base)
+    const on = buildWorkerSeatbeltProfile({ ...base, allowLocalBind: true })
+    expect(on.match(/\(deny [^)]*\)/g)).toEqual(off.match(/\(deny [^)]*\)/g))
+    expect(on).toContain('(deny network*)')
+    const outbound = (text: string): string[] => text.split('\n').filter((line) => line.startsWith('(allow network-outbound'))
+    expect(outbound(on)).toEqual(outbound(off))
+  })
+
+  it('仅本地回环、非对外监听：local 过滤器只认 localhost:*，无 (local ip "*:…") 通配监听行', () => {
+    const on = buildWorkerSeatbeltProfile({ writeRoots: ['/w'], allowLocalBind: true })
+    expect(on.split('\n').filter((line) => line.includes('(local ip'))).toEqual([LOCAL_BIND, LOCAL_INBOUND])
+    expect(on).not.toMatch(/\(local ip "\*/)
   })
 })
 

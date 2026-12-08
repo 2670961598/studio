@@ -45,6 +45,13 @@
  *     profile（network-outbound 白名单）——写域圈定不触碰 network 面（file-write*
  *     与 network* 独立过滤，真机实证见 verification RPC 记录），RPC 连通只需网域
  *     白名单放行，与写域正交。
+ *   - **本地回环 bind/inbound（opt-in，缺省关）**：`(deny network*)` 之外唯一的入站面——
+ *     `allowLocalBind: true` 时在网域收口段末追加 `(allow network-bind (local ip "localhost:*"))`
+ *     ＋ `(allow network-inbound (local ip "localhost:*"))` 两行：**仅本地回环、非对外监听**
+ *     （local 过滤器钉 localhost，不放行非回环地址）。opt-in 面＝需要起本地服务的 CLI（agy：
+ *     启动即 `listen tcp 127.0.0.1:0`，缺此两行 bind / inbound 被拒起不来——真机实证见
+ *     docs/quality/agy-seatbelt-terminal.md §四-7）；dsh / kimi 不传＝profile 文本零变。
+ *     不改变 `(deny network*)` 基线：远程出网仍只按 outboundTcp 放行，入站只多回环一面。
  *   - **应用层归属**：profile 由**未沙箱的派发方**（daemon/适配器宿主）生成并经
  *     `sandbox-exec -f` 应用到 worker 子进程——macOS 拒绝嵌套 sandbox_apply（真机实测
  *     EPERM exit 71，见验证记录），沙箱内的 worker 既无法逃逸也无法再沙箱，应用点必须
@@ -255,6 +262,12 @@ export interface SeatbeltProfileParams {
   outboundTcp?: readonly SeatbeltEndpoint[]
   /** profile 头注标签（单号/attempt/工号——证据可读性；可为 undefined） */
   label?: string
+  /**
+   * 本地回环 bind/inbound 放行（opt-in；缺省 false＝不追加，profile 文本与语义零变）。
+   * 仅 `(local ip "localhost:*")`——本地回环、非对外监听；给需要起本地服务的 CLI（agy）用。
+   * 不改 `(deny network*)` 基线：远程出网仍按 outboundTcp（见头注「本地回环 bind/inbound」）。
+   */
+  allowLocalBind?: boolean
 }
 
 /**
@@ -272,6 +285,8 @@ export interface SeatbeltProfileParams {
  *   4. `(deny network*)` + localRpcEndpoints/outboundTcp 逐条
  *      `(allow network-outbound (remote tcp "localhost:port"/"*:port"))`（host 字面量
  *      约束与归一见头注局限+sbEndpoint）
+ *   5. allowLocalBind（opt-in，缺省不出）＝网域收口段末追加 `(allow network-bind …)` ＋
+ *      `(allow network-inbound …)` 两行（仅本地回环、非对外监听；deny network* 基线不变）
  */
 export function buildWorkerSeatbeltProfile(params: SeatbeltProfileParams): string {
   const lines: string[] = []
@@ -304,6 +319,14 @@ export function buildWorkerSeatbeltProfile(params: SeatbeltProfileParams): strin
   }
   if (wildcardEgress) {
     lines.push('(allow network-outbound) ;; 通配出口过渡面：过滤式 remote 对非回环不生效（darwin 25.3 真机）——裸放行=全端口；授权/收回面=daemon.yaml seatbeltAuthorization')
+  }
+  // 本地回环 bind/inbound（opt-in）：紧跟网域收口段——最后匹配规则胜，两条 allow 栈在
+  // (deny network*) 与出口白名单之后；local 过滤器钉 localhost（非对外监听）。缺省不追加＝
+  // 既有 profile 文本零变（dsh / kimi / 派发回执面同文）。
+  if (params.allowLocalBind === true) {
+    lines.push(';; —— 本地回环 bind/inbound（opt-in：仅 localhost:* 回环、非对外监听；deny network* 基线不变）——')
+    lines.push('(allow network-bind (local ip "localhost:*"))')
+    lines.push('(allow network-inbound (local ip "localhost:*"))')
   }
   return `${lines.join('\n')}\n`
 }
