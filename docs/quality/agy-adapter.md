@@ -190,7 +190,7 @@ kill/超时面收口，未收终稿不记完成。凭据/代理值不进 agent.y
 
 ## 八、测试面与门禁
 
-全部走 fake agy 夹具（`--fake-agy-scenario <场景文件>`；场景=`stdout/stderr/exit/hang/ignoreTerm/version/delayMs/stdoutSplit`；
+全部走 fake agy 夹具（`--fake-agy-scenario <场景文件>`；场景=`stdout/stderr/exit/hang/ignoreTerm/version/delayMs/stdoutSplit`（P0-2 增 `versionExit/versionHang/selfSignal/grandchildPidFile/grandchildIgnoreTerm/writeFirst`）；
 `stdoutSplit`＝按字节偏移把 stdout 切两片、片间 20ms，`delayMs`＝启动开销；夹具自 `--print-timeout` 值过 Go duration
 形状闸——裸数字回放真机 exit 2 面），夹具落 `agy-fake-report.json`（argv、cwd、env 键名、代理值）供直证；
 **不 skip / only / todo / retry**。watchdog 用例只假 `setTimeout/clearTimeout`（子进程真起真杀），单例 <1s。
@@ -206,6 +206,7 @@ patches → argv 由 wrap 件证（施工/测试会话常在 seatbelt 内，真�
 | `packages/adapters/test/v2/agy-registry.test.ts` | 零行为漂移（恰四家）、overrides 拒收、resolver 可达、wireRegistry 登记、cap-drift、seatbelt（agy 有端子：workspace-write 可解析、无端子家族照拒）、patches 形状闸、ENU-88 与选择链 |
 | `packages/adapters/test/v2/agy-seatbelt.test.ts` | seatbelt 端子零 mock 直证（`docs/quality/agy-seatbelt-terminal.md`）：`agySeatbeltInvocation` 包装位/落盘位/标签行、与 kimi 端子同文；profile 写域与网域文本（read-only 零写根行、rpcEndpoints/outboundTcp 透传、非回环 host 渲染期拒收不留盘）；注册面（workspace-write 可解析可 wireRegistry 注册；非法档/未授权放宽/read-only 带根/相对根拒收；claude/codex 照拒）；detect 先探 seatbelt 后端；**真实 sandbox-exec 环境自适应**（宿主：域内写放行/域外写拒/read-only 包线下假 agy 报告写不进；嵌套会话：exit 71 面如实呈报、profile 照清——不 skip / todo / only / retry） |
 | `packages/adapters/test/v2/agy-seatbelt-wrap.test.ts` | 包线后生命周期（唯一 mock：`seatbeltArgv` 的 argv[0] 换直通假件）：旗标在包装位之后原样到达子进程、profile 拉起时在盘上、流尾清理、kill 升级链穿过包装整组回收（无消费方→kill 路径清理；有消费方→流尾 finally 清理）、spawn 失败 / profile 落盘失败不留孤儿 profile |
+| `packages/adapters/test/v2/agy-preflight.test.ts` | P0-2 preflight / 负测 N1–N12（fake 先行，零 mock；矩阵与未执行项见 `docs/quality/agy-preflight-negtest-2026-12-08.md`）：detect 形态表（非零退出 / 挂死 5s / 未安装）；read-only 与 workspace-write 写域（真实 sandbox-exec，嵌套 / 宿主自适应，越界靶用 HOME 替身）；网域×代理（回环口放行 / 通配裸放行 / 远程 host 拒收 / network 面 / 代理键钉扎）；kill 中途整组回收（父孙吞 TERM、宽限真等）；print-timeout 回归（watchdog 不抢杀）；续跑 fail-closed；AUTH 面与代理缺席；嵌套沙箱明报；活性判据读数（agy 无会话探测）；credentials；`--add-dir` 幂等下发；附 `--print-timeout` 单位错误、stream 在途二次消费、信号自杀终局 |
 | `apps/daemon/test/v2/serve/tier-executors.test.ts`、`primary-executor.test.ts` | daemon.yaml 两键校验以契约 `EXECUTOR_VALUES` 为唯一源（逐个合法值可解析、非法值/大小写变体拒启、报文列出值集） |
 
 门禁命令：`bun run typecheck`、`bun run typecheck:v2`、adapters 包两套 vitest（v2 配置＋包级独立套）、
@@ -231,15 +232,15 @@ patches → argv 由 wrap 件证（施工/测试会话常在 seatbelt 内，真�
 
 | # | 未证面 | 当前处置 |
 | --- | --- | --- |
-| ① | `--version` 输出形态 | 取首个点分数字串；解析不到 → `agy-version-unparsed`（不静默放行） |
+| ① | `--version` 输出形态 | 取首个点分数字串；解析不到 → `agy-version-unparsed`（不静默放行）。**留档**（P0-2 负测 2026-12-08）：fake 形态表 10 行＋非零退出 / 挂死 5s / 未安装四态过（`agy-preflight.test.ts` N1）；真 `agy --version` **未执行**——误取风险（构建号 / 路径数字抢先）未销，见 `docs/quality/agy-preflight-negtest-2026-12-08.md` F-1 / F-2 |
 | ② | ~~`--print-timeout` 单位/格式、`0` 语义~~ | **已证**（task-149）：Go duration——下发 `<n>s`，裸数字拒收 exit 2；非正整数 / 非安全整数 `CONFIG_INVALID/agy/option-invalid`；未配置不下发（CLI 缺省无上限） |
 | ③ | ~~print 超时的残稿 JSON 形态（`finished_reason` 与 stdout/stderr 的同屏组合）~~ | **已证**（task-149）：`status=ERROR`＋`finished_reason=print_timeout`＋残稿＋usage 全 0，stderr 同屏 `AGY_ERROR` 行，exit 3；解析仍「在场即采信」，不依赖组合假设 |
-| ④ | env 白名单真机充分性 | 不够用时改 `filterAgyEnv` 允许集（代码面，带测试）；`proxyEnv` 自 task-147 起只收代理键，无补键旁门 |
+| ④ | env 白名单真机充分性 | 不够用时改 `filterAgyEnv` 允许集（代码面，带测试）；`proxyEnv` 自 task-147 起只收代理键，无补键旁门。**留档**（P0-2 负测 2026-12-08）：credentials 两向（`STUDIO_TOOLS_WKEY` 透传、枚举外键 spawn 前拒）与代理键钉扎 fake 过（N11 / N4）；真机充分性**未执行** |
 | ⑤ | `GEMINI_API_KEY` 路由 | 不透传宿主值；未启用 |
-| ⑥ | `--add-dir` 与 cwd 同目录是否幂等 | 两项都下发 |
-| ⑦ | `--conversation` / `--continue` 续跑链路 | `session_resume=false` |
+| ⑥ | `--add-dir` 与 cwd 同目录是否幂等 | 两项都下发。**留档**（P0-2 负测 2026-12-08）：适配器面恰一条 `--add-dir` 且与 cwd 同一真实路径（N12）；真 CLI 幂等性**未执行** |
+| ⑦ | `--conversation` / `--continue` 续跑链路 | `session_resume=false`。**留档**（P0-2 负测 2026-12-08）：`task.resume` ⇒ launch 先于一切 IO 拒 `续跑未接线`、零 spawn / 报告 / profile（N7）；链路仍未接线 |
 | ⑧ | 额度数值与 quota 文案样本 | 文案样本已采（task-149 `/usage`：周 / 五小时窗口剩余百分比＋重置时刻；数值随账号与时点变，不固化）；「约 1500 次/日」仍待实测；分类靠正则 |
 | ⑨ | eligibility / region 的稳定处置 | 只给提示，不自动重试 |
 | ⑩ | 代理钉扎的配置面（patches 是否收 `proxy-env`） | 未开放——代理 URL 可内嵌口令，待密钥政策裁决 |
-| ⑪ | `--mode plan` 只读模式、~~seatbelt 端子（sandbox-exec 包装）~~ | 永不下发 `--mode`；**seatbelt 端子已补**（2026-12-08，照 kimi task-104 机制：launch 以 `sandbox-exec -f <profile> --` 包装、写域/网域全来自 daemon 的 SeatbeltPlan、detect 先探后端、流尾/kill/spawn 失败三路清理）——workspace-write 可解析可注册，非法档/未授权放宽仍由 `resolveSeatbeltGrant` 拒收；验收与证据边界见 `docs/quality/agy-seatbelt-terminal.md`。**真 agy CLI 在 seatbelt 下的运行面未证**（HOME 写入、OAuth 刷新不在写根内；网域须由 plan 放行代理回环与出口，否则 agy 无网）——启用前另立真机探针，PRB-04（实际拦截未证）口径不变 |
+| ⑪ | `--mode plan` 只读模式、~~seatbelt 端子（sandbox-exec 包装）~~ | 永不下发 `--mode`；**seatbelt 端子已补**（2026-12-08，照 kimi task-104 机制：launch 以 `sandbox-exec -f <profile> --` 包装、写域/网域全来自 daemon 的 SeatbeltPlan、detect 先探后端、流尾/kill/spawn 失败三路清理）——workspace-write 可解析可注册，非法档/未授权放宽仍由 `resolveSeatbeltGrant` 拒收；验收与证据边界见 `docs/quality/agy-seatbelt-terminal.md`。**真 agy CLI 在 seatbelt 下的运行面未证**（HOME 写入、OAuth 刷新不在写根内；网域须由 plan 放行代理回环与出口，否则 agy 无网）——启用前另立真机探针，PRB-04（实际拦截未证）口径不变。**P0-2 负测（2026-12-08）**：嵌套沙箱下 detect 明报 `seatbelt-nested-sandbox`、包线面退出码 71 如实呈报（N9）；read-only / workspace-write 写域在嵌套会话只证到「不落盘＋exit 71」，宿主内核放行 / 拒收分支与真 agy 运行面**未执行**——见 `docs/quality/agy-preflight-negtest-2026-12-08.md` |
 | ⑫ | `user_level` AGENTS.md 通道的 env 面 | `CONFIG_INVALID`，不静默降级 |

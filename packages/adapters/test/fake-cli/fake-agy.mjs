@@ -15,7 +15,14 @@
  *     "hang":    true,          // 写完 stdout 后挂起直到被杀（watchdog/kill 升级链测试）
  *     "ignoreTerm": true,       // 吞 SIGTERM（软杀无效只可硬杀——宽限后 SIGKILL 面测试）
  *     "delayMs": 200,           // 启动开销：写 stdout 前先睡（真机 CLI 计时自 sending message 起，task-149）
- *     "stdoutSplit": 4096 }     // stdout 按字节偏移分两片写（多字节 UTF-8 跨片面，task-149④）
+ *     "stdoutSplit": 4096,     // stdout 按字节偏移分两片写（多字节 UTF-8 跨片面，task-149④）
+ *     —— 以下 P0-2 preflight/负测（N1/N5/异常终止）面 ——
+ *     "versionExit": 7,         // --version 退出码（缺省 0）——detect-failed 面
+ *     "versionHang": true,      // --version 写完挂起不退——detect 超时面（5s）
+ *     "selfSignal": "SIGKILL",  // 写完 stdout/stderr 后自以此信号杀死（异常终止面：退出码 null、无收尾）
+ *     "grandchildPidFile": "<path>", // 派生长眠孙进程，孙先把自己的 pid 落盘（就绪信号）——整组回收面
+ *     "grandchildIgnoreTerm": true, // 孙也吞 SIGTERM——只可 SIGKILL 整组收口
+ *     "writeFirst": "<path>" }   // 回合前先写该文件（N2/N3 内核面联动）：写不进＝报 ERROR 终稿＋exit 1，不静默
  *
  * --print-timeout 形状闸（task-149① 真机实测回放）：真 CLI 是 Go duration 旗标——值无单位
  * （如裸 "60"）即 `invalid value … time: missing unit in duration` exit 2、stdout 空、不起回合。
@@ -29,7 +36,9 @@
  * 报告文件都落在 mkdtempSync 临时 workspace——launch cwd 即 task.workspace，天然隔离。
  */
 import { readFileSync, writeFileSync } from 'node:fs'
+import { constants as osConstants } from 'node:os'
 import { join } from 'node:path'
+import { spawn } from 'node:child_process'
 
 const argv = process.argv.slice(2)
 const scenario = readScenario(scenarioPath(argv))
@@ -40,7 +49,11 @@ if (!argv.includes('--version')) {
 
 if (argv.includes('--version')) {
   process.stdout.write(String(scenario.version ?? '1.5.18'))
-  process.exit(0)
+  if (scenario.versionHang === true) {
+    setInterval(() => undefined, 60_000) // 挂起不退（保活句柄＋永不落定的顶层 await）：detect 超时面
+    await new Promise(() => undefined)
+  }
+  process.exit(typeof scenario.versionExit === 'number' ? scenario.versionExit : 0)
 }
 
 const timeoutFlag = argv.indexOf('--print-timeout')
@@ -50,12 +63,32 @@ if (timeoutValue !== undefined && !/^\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h)$/.test(
   process.exit(2) // 旗标解析失败：不起回合、无终稿（真机 exit 2 同形）
 }
 
+if (typeof scenario.writeFirst === 'string' && scenario.writeFirst !== '') {
+  // 回合前的工作区写（seatbelt 写域直证）：写不进（内核拒/目录缺席）＝照「写被拒即报错」面退出——
+  // ERROR 终稿＋非零退出码；是否静默重试/挂死属真 CLI 行为，本夹具不替它作证
+  try {
+    writeFileSync(scenario.writeFirst, 'ok')
+  } catch {
+    process.stdout.write(JSON.stringify({ status: 'ERROR', error: `write ${scenario.writeFirst}: operation not permitted` }), () => process.exit(1))
+  }
+}
 if (typeof scenario.stderr === 'string' && scenario.stderr !== '') {
   process.stderr.write(scenario.stderr)
 }
 if (scenario.ignoreTerm === true) {
   // 吞 SIGTERM：软杀无效，只可硬杀（kill 宽限升级链测试面）
   process.on('SIGTERM', () => undefined)
+}
+if (typeof scenario.grandchildPidFile === 'string' && scenario.grandchildPidFile !== '') {
+  // 孙进程（照 fake-cli.mjs 同名旋钮）：普通 spawn 不建新组——孙继承本进程进程组，整组杀
+  // （execa killDescendants 的 -pid 落法）必须覆盖到它。孙先落 pid（就绪信号）再长眠；父不等待
+  // 不收割（unref）。pidfile 走 argv 不走 env（agy 白名单收不到 FAKE_*）；孙寿命上限 60s——
+  // 测试半途失败也不留长眠孤儿
+  const code =
+    (scenario.grandchildIgnoreTerm === true ? 'process.on("SIGTERM", () => undefined); ' : '') +
+    'require("node:fs").writeFileSync(process.argv[1], String(process.pid)); ' +
+    'setTimeout(() => process.exit(0), 60000); setInterval(() => undefined, 1 << 30)'
+  spawn(process.execPath, ['-e', code, scenario.grandchildPidFile], { stdio: 'ignore' }).unref()
 }
 // stdout 写完（回调到点）再定去向：挂起不退 / 按场景退出码退——先 exit 会截断管道写（已知坑）
 const delayMs = typeof scenario.delayMs === 'number' && scenario.delayMs > 0 ? scenario.delayMs : 0
@@ -80,6 +113,15 @@ function writeStdout(text, splitAt, done) {
 }
 
 function settle() {
+  if (typeof scenario.selfSignal === 'string') {
+    // 自杀（异常终止面）：被信号杀死＝退出码 null、无终稿收尾——stderr 已在上方写出
+    if (osConstants.signals[scenario.selfSignal] === undefined) {
+      process.stderr.write(`fake-agy: bad selfSignal ${scenario.selfSignal}\n`)
+      process.exit(96) // 夹具形状错明报（不静默演成普通失败）
+    }
+    process.kill(process.pid, scenario.selfSignal)
+    return
+  }
   if (scenario.hang === true) {
     setInterval(() => undefined, 60_000) // 挂起不退：等被杀（watchdog / kill() 整组回收测试面）
     return
