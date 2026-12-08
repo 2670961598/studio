@@ -80,6 +80,11 @@ function factory(grant?: SeatbeltGrant): Exclude<ReturnType<typeof builtinResolv
   if (f === undefined) throw new Error('builtinResolver(agy) 应可解析')
   return f
 }
+/** 注册面按契约只 exposes ExecutorAdapter；exitCode / isCompleted 是 AgyAdapter 实现类公开位——运行时 instanceof 窄化（不靠 as） */
+function agy(a: ExecutorAdapter): AgyAdapter {
+  if (!(a instanceof AgyAdapter)) throw new Error(`builtinResolver(agy) 应产出 AgyAdapter，实得 ${a.constructor.name}`)
+  return a
+}
 async function run(a: ExecutorAdapter, task: TaskBrief): Promise<{ events: StreamEvent[]; handle: Awaited<ReturnType<ExecutorAdapter['launch']>> }> {
   const h = await a.launch(task)
   const events: StreamEvent[] = []
@@ -118,7 +123,7 @@ async function waitDead(pid: number, timeoutMs = 5_000): Promise<void> {
 }
 type Handle = Awaited<ReturnType<ExecutorAdapter['launch']>>
 /** 等子进程落定（exitCode 由 undefined 变为已记录值）——不消费流、不起第二次 launch */
-async function waitExit(a: ExecutorAdapter, h: Handle, timeoutMs = 10_000): Promise<void> {
+async function waitExit(a: AgyAdapter, h: Handle, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (a.exitCode(h) === undefined) {
     if (Date.now() > deadline) throw new Error('子进程未落定（exitCode 仍 undefined）')
@@ -130,7 +135,7 @@ describe('① read-only 缺省工厂产物 · 包线后旗标原样到达、流�
   it('spawn argv = [-f profile -- node fake-agy …旗标]；profile 拉起时在盘上（零写根）；终稿归一与 resultStats 不漂移', async () => {
     const ws = workspace()
     makeScenario(ws, { stdout: SUCCESS_JSON, exit: 0 })
-    const a = factory()([process.execPath, fakeAgy], { model: MODEL, 'print-timeout-sec': 900 })
+    const a = agy(factory()([process.execPath, fakeAgy], { model: MODEL, 'print-timeout-sec': 900 }))
     expect(a).toBeInstanceOf(AgyAdapter)
     const { events, handle } = await run(a, makeBrief(ws))
     expect(events).toEqual([
@@ -176,7 +181,7 @@ describe('② workspace-write 工厂产物 · profile 含授权写根', () => {
   it('profile 写域白名单恰为授权写根（不多不少）；子进程照常跑完；流尾清理', async () => {
     const ws = workspace()
     makeScenario(ws, { stdout: SUCCESS_JSON, exit: 0 })
-    const a = factory({ tier: 'workspace-write', writeRoots: [ws], authorization: 'agy-seatbelt-wrap 测试授权' })([process.execPath, fakeAgy])
+    const a = agy(factory({ tier: 'workspace-write', writeRoots: [ws], authorization: 'agy-seatbelt-wrap 测试授权' })([process.execPath, fakeAgy]))
     const { handle } = await run(a, makeBrief(ws))
     const wrap = readWrapReport(ws)
     expect(wrap.profileText?.split('\n').filter((line) => line.startsWith('(allow file-write*'))).toEqual([
@@ -193,7 +198,7 @@ describe('③ kill 升级链穿过包装', () => {
   it('无消费方：TERM 被包装层与子进程同吞 → 宽限后 KILL 整组回收；aborted 口径；profile 由 kill 路径清理', { timeout: 20_000 }, async () => {
     const ws = workspace()
     makeScenario(ws, { stdout: '', exit: 0, hang: true, ignoreTerm: true })
-    const a = factory()([process.execPath, fakeAgy])
+    const a = agy(factory()([process.execPath, fakeAgy]))
     const h = await a.launch(makeBrief(ws))
     await waitFor(join(ws, 'agy-fake-report.json')) // 子进程已拉起（包装层与子进程两份报告都在盘）
     const wrap = readWrapReport(ws)
@@ -216,7 +221,7 @@ describe('③ kill 升级链穿过包装', () => {
   it('有消费方：挂起进程被 kill → 流零终态、finally 清理 profile', { timeout: 20_000 }, async () => {
     const ws = workspace()
     makeScenario(ws, { stdout: '', exit: 0, hang: true })
-    const a = factory()([process.execPath, fakeAgy])
+    const a = agy(factory()([process.execPath, fakeAgy]))
     const h = await a.launch(makeBrief(ws))
     const events: StreamEvent[] = []
     const consuming = (async () => {
@@ -259,7 +264,7 @@ describe('⑤ 清理补证 · 已退出未消费再 kill / 消费方提前收流
   it('(a) 进程已退出、流未消费、再 kill()：kill 是唯一清理点——profile 已删；已落定不重复杀（退出码留档不变、幂等）', { timeout: 20_000 }, async () => {
     const ws = workspace()
     makeScenario(ws, { stdout: SUCCESS_JSON, exit: 0 })
-    const a = factory()([process.execPath, fakeAgy])
+    const a = agy(factory()([process.execPath, fakeAgy]))
     const h = await a.launch(makeBrief(ws))
     await waitFor(join(ws, 'sandbox-exec-fake-report.json'))
     const wrap = readWrapReport(ws)

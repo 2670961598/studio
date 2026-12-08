@@ -72,6 +72,9 @@ export function buildServeEngineConfig(input: ServeEngineConfigInput): EngineCon
     // 装载 case 面——serve/model-tier-tickets fail-closed）
     ...(modelRoles !== undefined ? { modelTierByRole: modelRoles } : {}),
     ...(modelTierTickets !== undefined ? { modelTierTickets } : {}),
+    // 档位→执行器名（task-100；LOCAL-1162 接线修复）：daemon.yaml tierExecutors 透传引擎
+    // （execute/quota-gate 读 rt.config.tierExecutors?.[tier]；缺省不注入=引擎回退 <family>-<tier>，零漂移）
+    ...(config.tierExecutors !== undefined ? { tierExecutors: config.tierExecutors } : {}),
     ...stallServeOverrides(config), // 看门狗阈值面（studio-dev-505：含按 executor 分级）
     harvestSliceMs: config.harvestSliceMs,
     laneTtlMs: config.laneTtlMs,
