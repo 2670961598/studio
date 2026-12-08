@@ -241,6 +241,49 @@ describe('tick 报告接线 · state-diff 闭包 → CLOSE 挂点 → daemon_kv 
     expect(eventsNamed(stack.ledger, ticket, 'CLOSE')).toHaveLength(1)
   })
 
+  it('E 观测接线：state-diff 把 deps.log 传给 recordCloseReport——成功＝主结果行＋耗时行各 1（主结果行在前）；读面异常＝仅耗时行（ok=false reason=…）；未注入 log＝零输出', async () => {
+    const lines: string[] = []
+    const stack = await createWorkStack('fix05-wire-log', {}, { recordsOf: ({ ledger }) => capturingWire(ledger, []), log: (line) => lines.push(line) })
+    const ticket = await createTicket(stack, 'FIX-05① 观测接线单')
+    await runUntilClosed(stack, ticket)
+    const [stored] = listCloseReports(stack.ledger, COMPANY)
+    const main = lines.filter((l) => l.startsWith('[records] CLOSE 完备性 '))
+    const timing = lines.filter((l) => l.startsWith('[close-report] '))
+    expect(main).toHaveLength(1)
+    expect(main[0]).toMatch(new RegExp(`^\\[records\\] CLOSE 完备性 ${ticket}@${String(stored!.attempt)}：gapped（`))
+    expect(timing).toHaveLength(1)
+    expect(timing[0]).toMatch(
+      new RegExp(`^\\[close-report\\] ticket=${ticket} attempt=${String(stored!.attempt)} totalMs=\\d+ r6Ms=\\d+ r7Ms=\\d+ r8Ms=\\d+ families=18 rows=\\d+ checked=\\d+ ok=true$`),
+    )
+    expect(lines.indexOf(main[0]!)).toBeLessThan(lines.indexOf(timing[0]!))
+    // 计时/日志值不进报告（落盘件无 timings 键）、不改 tick 报告口径
+    expect(stored).not.toHaveProperty('timings')
+
+    // 读面异常：主结果行不出（现行语义不变），耗时行仍出且带 reason
+    const failedLines: string[] = []
+    const failed = await createWorkStack('fix05-wire-log-failed', {}, {
+      recordsOf: ({ ledger }) => {
+        const wire = createRecordWire({ hist: createHistFace(ledger.db), company: COMPANY })
+        return { ...wire, reconcileTicket: (): TicketCloseReport => { throw new Error('hist 坏行不可解码') } }
+      },
+      log: (line) => failedLines.push(line),
+    })
+    const failedTicket = await createTicket(failed, 'FIX-05① 观测接线异常单')
+    await runUntilClosed(failed, failedTicket)
+    expect(failedLines.filter((l) => l.startsWith('[records] CLOSE 完备性 '))).toEqual([])
+    expect(failedLines.filter((l) => l.startsWith('[close-report] '))).toEqual([
+      expect.stringMatching(
+        new RegExp(`^\\[close-report\\] ticket=${failedTicket} attempt=\\d+ totalMs=\\d+ r6Ms=- r7Ms=- r8Ms=- families=18 rows=- checked=- ok=false reason=hist 坏行不可解码$`),
+      ),
+    ])
+
+    // 未注入 log（既有缺省）：CLOSE 照常、零输出——接线是「可选追加面」，缺省零行为变
+    const silent = await createWorkStack('fix05-wire-log-off', {}, { recordsOf: ({ ledger }) => capturingWire(ledger, []) })
+    const silentTicket = await createTicket(silent, 'FIX-05① 观测未注入单')
+    await runUntilClosed(silent, silentTicket)
+    expect(listCloseReports(silent.ledger, COMPANY)).toHaveLength(1)
+  })
+
   it('records 未装配：挂点缺席——CLOSE 照常、零 closeReports 字段、kv 零报告（既有行为零变）', async () => {
     const stack = await createWorkStack('fix05-wire-off')
     const ticket = await createTicket(stack, 'FIX-05① 未装配单')

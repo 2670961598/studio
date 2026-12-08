@@ -332,7 +332,7 @@ export function buildServeRuntime(
     ...(config.companyDir !== undefined ? { companyWrite: companyWritePort } : {}), // 公司目录写面（studio-dev-541；DOM-01 唯一写入者）
     ...(roomFace !== undefined ? { rooms: roomFace } : {}),
     ledger, // 已在装配序开头过三不入·库闸（appendEvent 写前扫描）
-    records: recordsFace.records, // 记录族生产写面（docs/17-§2「记录族生产写面」段）
+    records: recordsFace.records, log, // 记录族生产写面（docs/17-§2「记录族生产写面」段）；log＝E 观测出口（guardLog 产物；docs/quality/recycle-stall-analysis-2026-12-09.md §6.0 E-③）
     ...(observationFace !== undefined ? { obs: observationFace.step } : {}), // 观察面 OBS（相位 1 尾；无观察位置＝面关）
     ...(opts?.recordsPhaseFacts !== undefined ? { recordPhaseFacts: opts.recordsPhaseFacts } : {}),
     ...(config.seatbelt !== undefined ? { dispatchSeatbelt: config.seatbelt } : {}), capabilitySupply, // IMPL-07-09 配置通道＋CAP 记录/五出口决策（studio-dev-540）

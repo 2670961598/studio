@@ -77,6 +77,8 @@ export async function createWorkStack(
     readonly onLaunch?: (task: TaskBrief) => void
     /** 在册名册覆盖（task-202 D0 追加面：多员工/别名名册；缺省＝DEMO_SNAPSHOT.people，既有用例口径不变） */
     readonly people?: readonly PersonRef[]
+    /** 引擎观测日志出口（E 只观测：EngineDeps.log；缺省不注入＝零输出零行为变） */
+    readonly log?: (line: string) => void
   } = {},
 ): Promise<WorkTestStack> {
   const root = await mkdtemp(path.join(tmpdir(), `sn-work-${label}-`))
@@ -113,6 +115,7 @@ interface StackParts {
     readonly signature?: EngineSignatureDraft
     readonly harvestRecordsOf?: (ledger: Ledger) => HarvestRecordSink
     readonly people?: readonly PersonRef[]
+    readonly log?: (line: string) => void
   } & StackInjection
 }
 
@@ -128,6 +131,7 @@ function buildEngine(parts: StackParts): { engine: Engine; adapter: ExecutorAdap
     platform,
     ledger,
     ...(records !== undefined ? { records } : {}),
+    ...(extra.log !== undefined ? { log: extra.log } : {}),
     ...(harvestRecords !== undefined ? { harvestRecords } : {}),
     registry,
     ...(extra.signature !== undefined ? { signature: extra.signature } : {}),

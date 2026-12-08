@@ -127,6 +127,12 @@ export interface EngineDeps extends HarvestRecordingDeps {
   /** 记录事实口（studio-dev-560 刀C；决定点→记录事实。缺省＝C 八族 fail-closed，不臆造） */
   recordPhaseFacts?: RecordPhaseFactsPort
   /**
+   * 引擎观测日志出口（E 只观测，docs/quality/recycle-stall-analysis-2026-12-09.md §6.0 E-③）：CLOSE 完备性报告的
+   * 主结果行＋分段耗时行经此输出（serve 注入 guardLog 产物，过出站闸）。只进日志——不进报告／台账／tick 报告；
+   * 缺省不注入＝零输出零行为变。
+   */
+  log?: (line: string) => void
+  /**
    * 制作人-岗位持久对话入站消费依赖（docs/21-§七，studio-dev-646 Phase 1；缺省不注入=
    * 会话面关，drain 的 mention 分流走既有 @唤醒）。注入=payload `conversation:{v:1}`
    * 的 mention 意图由会话消费件处理（绑定/窗口/命令），其余仍走 @唤醒。

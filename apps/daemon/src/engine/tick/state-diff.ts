@@ -443,6 +443,9 @@ export async function stateDiffPhase(
                   attempt: input.attempt,
                 }),
                 assignee,
+                // E 观测接线（docs/quality/recycle-stall-analysis-2026-12-09.md §6.0 E-③）：主结果行＋分段耗时行经 deps.log
+                // （serve 注入 guardLog 产物，过出站闸）；未注入＝零输出零行为变。
+                ...(deps.log !== undefined ? { log: deps.log } : {}),
               })
               tallyCloseReport(ctx.closeReports, outcome)
               return outcome

@@ -188,6 +188,7 @@ export {
   tallyCloseReport,
   type CloseReportKv,
   type CloseReportOutcome,
+  type CloseReportTimings,
   type CloseReportsTickReport,
   type CloseReportsTally,
   type TicketCloseReport,

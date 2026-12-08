@@ -30,6 +30,7 @@ import {
   recordCloseReport,
   resolveTicketPerson,
   tallyCloseReport,
+  type CloseReportKv,
   type TicketCloseReport,
   type TicketReconcileArgs,
 } from '../../../src/engine/records/index.ts'
@@ -349,8 +350,16 @@ describe('ticket-report 落点 · daemon_kv 环形键（保留最近 N 条）', 
     })
     expect(ok.ok).toBe(true)
     expect(listCloseReports(ledger, COMPANY)[0]).toMatchObject({ ticket: 'T1', seq: 0, classification: 'gapped' })
-    expect(lines).toHaveLength(1)
-    expect(lines[0]).toContain('[records] CLOSE 完备性 T1@1：gapped（工号=ENG-1(assignee)；平台指派=同工号；缺 2 族 CAP-02,AUTH-02')
+    // 日志行：成功＝主结果行＋耗时行（E 观测）各 1，主结果行在前；失败＝仅耗时行（ok=false，现行无主结果行）
+    const mainLines = lines.filter((l) => l.startsWith('[records] CLOSE 完备性 '))
+    expect(mainLines).toHaveLength(1)
+    expect(mainLines[0]).toContain('[records] CLOSE 完备性 T1@1：gapped（工号=ENG-1(assignee)；平台指派=同工号；缺 2 族 CAP-02,AUTH-02')
+    const timingLines = lines.filter((l) => l.startsWith('[close-report] '))
+    expect(timingLines).toEqual([
+      expect.stringMatching(/^\[close-report\] ticket=T1 attempt=1 totalMs=\d+ r6Ms=- r7Ms=- r8Ms=- families=18 rows=- checked=- ok=false reason=hist 不可读$/),
+      expect.stringMatching(/^\[close-report\] ticket=T1 attempt=1 totalMs=\d+ r6Ms=- r7Ms=- r8Ms=\d+ families=18 rows=- checked=- ok=true$/),
+    ])
+    expect(lines.indexOf(mainLines[0]!)).toBeLessThan(lines.indexOf(timingLines[1]!))
 
     const tally = emptyCloseReportsTally()
     tallyCloseReport(tally, failing)
@@ -371,7 +380,78 @@ describe('ticket-report 落点 · daemon_kv 环形键（保留最近 N 条）', 
       kv: ledger, ticket: 'T9', attempt: 1, at: AT, firstDispatchAt: null, dispatchCount: 0, person: null, assignee: null, log: (l) => lines.push(l),
     })
     expect(undetermined.ok).toBe(true)
-    expect(lines[1]).toContain('[records] CLOSE 完备性 T9@1：undeterminable（工号=不可判；平台指派=无；缺 1 族 WORK-12；不可判 2 族 LIFE-01,CAP-02')
+    expect(lines[lines.length - 2]).toContain('[records] CLOSE 完备性 T9@1：undeterminable（工号=不可判；平台指派=无；缺 1 族 WORK-12；不可判 2 族 LIFE-01,CAP-02')
+    expect(lines[lines.length - 1]).toMatch(/^\[close-report\] ticket=T9 attempt=1 totalMs=\d+ .+ ok=true$/)
+  })
+
+  it('E 分段耗时行（只观测）：可控假钟——r6/r7/r8/rows/checked/ok 一行机器可读；单段 ≥1s 另出 slow 行；失败行含 reason；计时值不进报告/台账', () => {
+    // 可控假钟（不睡真时间）：段耗时＝假钟步进；用例内替换 performance.now，finally 复原
+    let clock = 0
+    const realNow = performance.now
+    performance.now = () => clock
+    try {
+      const rows = fullRows()
+      const hist = {
+        query: (query: HistQuery) => {
+          clock += 5
+          return rows.filter((r) => r.recordType === query.type)
+        },
+        reconcile: () => {
+          clock += 1_200
+          return { query: { company: COMPANY }, checked: rows.length, differences: [], settled: true, completedAt: ISO_AT, skippedUnknownCount: 0, skippedUnknownByType: {} }
+        },
+      } as unknown as HistFace
+      const kv: CloseReportKv = { kvGet: () => null, kvSet: () => { clock += 20 } }
+      const lines: string[] = []
+      const records = { reconcileTicket: (args: TicketReconcileArgs): TicketCloseReport => reconcileTicket({ hist, company: COMPANY, readContext: {} as never, counters }, args) }
+      const base = { records, kv, at: AT, firstDispatchAt: AT, dispatchCount: 1, person: ASSIGNED, assignee: PERSON } as const
+      const withLog = { ...base, log: (l: string): void => { lines.push(l) } }
+      const ok = recordCloseReport({ ...withLog, ticket: 'T1', attempt: 3 })
+      if (!ok.ok) throw new Error(`期望成功，实际失败：${ok.reason}`)
+      // R6＝18 族×5ms＝90；R7＝1200（≥1s → 另出 slow 行）；R8＝kvSet×2×20＝40；total＝1330
+      expect(lines).toHaveLength(3)
+      expect(lines[0]).toMatch(/^\[records\] CLOSE 完备性 T1@3：complete（/)
+      expect(lines[1]).toBe('[close-report] ticket=T1 attempt=3 totalMs=1330 r6Ms=90 r7Ms=1200 r8Ms=40 families=18 rows=17 checked=17 ok=true')
+      expect(lines[2]).toBe('[close-report] slow ticket=T1 attempt=3 segment=r7 ms=1200')
+      // 计时值只进日志：报告无 timings 键、报告序列化不含计时字段
+      expect(ok.report).not.toHaveProperty('timings')
+      expect(JSON.stringify(ok.report)).not.toMatch(/Ms=|timings/)
+
+      // 失败路径：R6 第 3 族抛 → 耗时行仍出（r6 未完成＝-，不补 0）、带单行化 reason；无主结果行、无 slow 行
+      clock = 0
+      lines.length = 0
+      const brokenHist = {
+        ...hist,
+        query: (query: HistQuery): HistRecord[] => {
+          clock += 5
+          if (query.type === 'REC-WORK-03') throw new Error('hist 坏行\n不可解码')
+          return rows.filter((r) => r.recordType === query.type)
+        },
+      } as unknown as HistFace
+      const failing = recordCloseReport({
+        ...withLog,
+        records: { reconcileTicket: (args: TicketReconcileArgs): TicketCloseReport => reconcileTicket({ hist: brokenHist, company: COMPANY, readContext: {} as never, counters }, args) },
+        ticket: 'T2', attempt: 2,
+      })
+      expect(failing).toEqual({ ok: false, reason: 'hist 坏行\n不可解码' })
+      expect(lines).toEqual(['[close-report] ticket=T2 attempt=2 totalMs=15 r6Ms=- r7Ms=- r8Ms=- families=18 rows=- checked=- ok=false reason=hist 坏行 不可解码'])
+
+      // 未注入 log＝零输出零行为变；观测行出口抛异常不改变挂点结果（主结果行照常、ok 不变）
+      expect(recordCloseReport({ ...base, ticket: 'T3', attempt: 1 }).ok).toBe(true)
+      const lines2: string[] = []
+      const throwing = recordCloseReport({
+        ...base, ticket: 'T4', attempt: 1,
+        log: (l) => {
+          if (l.startsWith('[close-report]')) throw new Error('观测出口故障')
+          lines2.push(l)
+        },
+      })
+      expect(throwing.ok).toBe(true)
+      expect(lines2).toHaveLength(1)
+      expect(lines2[0]).toMatch(/^\[records\] CLOSE 完备性 T4@1：/)
+    } finally {
+      performance.now = realNow
+    }
   })
 
   it('写面委托（真 hist）：空库＝no-records-window 全缺；另单 WORK-01 定窗口后，窗口内单 gapped、窗口前单 legacy-window', () => {

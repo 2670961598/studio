@@ -30,6 +30,9 @@
  *     - 分类边界：`bad-row` 只覆盖**可解码行**（对账差异／幂等缺主体／id 离约／重复）；不可解码的真坏行
  *       使 `hist.query` 抛 CONFIG_INVALID → 挂点折 `ok:false` → tick 报告 `failed` 计数（与 bad-row 分列，
  *       不吞、不混）；此类属库级故障而非单级欠账，登记为已知风险（统一口径需改 hist 读面契约——提案，不实施）。
+ *   - 观测（E，docs/quality/recycle-stall-analysis-2026-12-09.md §6.0）：挂点经 `log` 出主结果行＋**一行**分段耗时
+ *     `[close-report]`（R6 `hist.query`×18／R7 `hist.reconcile`／R8 `appendCloseReport` 各 ms；单段 ≥1s 另出 slow 行；
+ *     失败亦出、带 reason）——**只进日志**：计时值不进报告／台账／tick 报告，不改判定、写面、写频与序。
  */
 import type { ReadContext } from '@studio-next/contract'
 import type { HistFace, HistRecord, WorkRecord } from '@studio-next/store'
@@ -64,6 +67,25 @@ export interface TicketReconcileArgs {
   readonly person: TicketPerson | null
   /** 平台单原始 assignee（审计面：与 `person` 并列可见「指派≠执行」；不参与归单、不兜底成工号） */
   readonly assignee: string | null
+  /** 分段计时槽（E 观测；缺省＝不计时，零行为变）——读面按段回填，只供挂点出日志行，不进报告 */
+  readonly timings?: CloseReportTimings
+}
+
+/**
+ * CLOSE 报告分段计时槽（E 只观测）：由挂点 `recordCloseReport` 建槽随 args 下传，读面回填 R6/R7、挂点回填 R8。
+ * 未到达／未完成的段留 undefined（日志行印 `-`——不补 0、不臆测）。
+ */
+export interface CloseReportTimings {
+  /** R6：18 族 `hist.query` 合计 ms */
+  queryMs?: number
+  /** R7：`hist.reconcile`（公司维全表）ms */
+  reconcileMs?: number
+  /** R8：`appendCloseReport`（kvGet＋kvSet×2）ms */
+  appendMs?: number
+  /** R6 各族返回行合计 */
+  rows?: number
+  /** R7 对账检查行数（公司维） */
+  checked?: number
 }
 
 /** 工号来源：work-record＝work_records.person_id（实际执行者）；assignee＝平台单原始 assignee（无派发时唯一来源） */
@@ -239,11 +261,23 @@ function badRowIssuesOf(record: HistRecord, matchesId: IdMatcher, differences: r
  */
 export function reconcileTicket(deps: TicketReportReaderDeps, args: TicketReconcileArgs): TicketCloseReport {
   const { hist, company, readContext } = deps
+  const timings = args.timings
   const rowsByType = new Map<string, readonly HistRecord[]>()
+  const queryStartedAt = performance.now() // E 观测 R6（只计时，不改读序）
   for (const spec of CLOSE_REPORT_FAMILIES) rowsByType.set(spec.type, hist.query({ company, type: spec.type }, readContext))
+  if (timings !== undefined) {
+    timings.queryMs = performance.now() - queryStartedAt
+    timings.rows = [...rowsByType.values()].reduce((sum, rows) => sum + rows.length, 0)
+  }
   const differences = new Map<string, string[]>()
-  for (const diff of hist.reconcile({ company }, readContext).differences) {
+  const reconcileStartedAt = performance.now() // E 观测 R7
+  const reconciled = hist.reconcile({ company }, readContext)
+  for (const diff of reconciled.differences) {
     differences.set(diff.recordId, [...(differences.get(diff.recordId) ?? []), `${diff.kind}: ${diff.detail}`])
+  }
+  if (timings !== undefined) {
+    timings.reconcileMs = performance.now() - reconcileStartedAt
+    timings.checked = reconciled.checked
   }
   // 记录面首写时刻＝窗口起点代理（各族查询按 produced_at 升序——族首行取最小）
   let recordsWindowStart: number | null = null
@@ -454,6 +488,22 @@ export function tallyCloseReport(tally: CloseReportsTally, outcome: CloseReportO
   tally[TALLY_KEY_OF[outcome.report.classification]] += 1
 }
 
+/** 段耗时行慢告警线（E 观测；与 account.ts SLOW_SEGMENT_LOG_MS 同线：≥1s 单独一行；只观测不判定） */
+const SLOW_SEGMENT_MS = 1_000
+const msOf = (ms: number | undefined): string => ms === undefined ? '-' : String(Math.round(ms))
+/** 单行化（「恰一行」——reason 带换行会拆散机器可读行） */
+const oneLine = (text: string): string => text.replace(/[\r\n]+/g, ' ')
+
+/** 分段耗时行（E 只观测；字段机器可读）：`-`＝该段未到达／未完成（不补 0）；失败行尾带 reason */
+function closeReportTimingLine(
+  ticket: string, attempt: number, totalMs: number, timings: CloseReportTimings, failure: string | undefined,
+): string {
+  return `[close-report] ticket=${ticket} attempt=${String(attempt)} totalMs=${msOf(totalMs)}` +
+    ` r6Ms=${msOf(timings.queryMs)} r7Ms=${msOf(timings.reconcileMs)} r8Ms=${msOf(timings.appendMs)}` +
+    ` families=${String(CLOSE_REPORT_FAMILIES.length)} rows=${msOf(timings.rows)} checked=${msOf(timings.checked)}` +
+    ` ok=${failure === undefined ? 'true' : 'false'}${failure === undefined ? '' : ` reason=${oneLine(failure)}`}`
+}
+
 /**
  * CLOSE 前完备性报告挂点：读面 → 落 kv → 日志行。任何异常都折成 `ok:false`（调用方推进 errors 明报），
  * 决不抛到回收主链路——shadow 不阻断；缺口由报告/错误面暴露，不静默吞。
@@ -470,12 +520,39 @@ export function recordCloseReport(args: {
   readonly assignee: string | null
   readonly log?: (line: string) => void
 }): CloseReportOutcome {
+  const log = args.log
+  /**
+   * E 观测行出口（耗时行／slow 行）：**只观测**——日志出口自身异常不得改变挂点结果（主结果行仍按现行语义
+   * 先出且不设防：其异常折 `ok:false`）。未注入 log＝零输出零行为变。
+   */
+  const observe = (line: string): void => {
+    if (log === undefined) return
+    try {
+      log(line)
+    } catch {
+      // 只观测行出口故障：不重试、不进 errors（主结果行已先行输出，挂点结果不变）
+    }
+  }
+  const timings: CloseReportTimings = {}
+  const startedAt = performance.now()
+  /** 主结果行之后出：一行耗时（ok 与挂点返回值同源）＋每个 ≥1s 段一行 slow */
+  const logTimings = (failure: string | undefined): void => {
+    observe(closeReportTimingLine(args.ticket, args.attempt, performance.now() - startedAt, timings, failure))
+    for (const [segment, ms] of [['r6', timings.queryMs], ['r7', timings.reconcileMs], ['r8', timings.appendMs]] as const) {
+      if (ms !== undefined && ms >= SLOW_SEGMENT_MS) {
+        observe(`[close-report] slow ticket=${args.ticket} attempt=${String(args.attempt)} segment=${segment} ms=${msOf(ms)}`)
+      }
+    }
+  }
   try {
     const report = args.records.reconcileTicket({
       ticket: args.ticket, attempt: args.attempt, at: args.at,
       firstDispatchAt: args.firstDispatchAt, dispatchCount: args.dispatchCount, person: args.person, assignee: args.assignee,
+      timings,
     })
+    const appendStartedAt = performance.now() // E 观测 R8
     const stored = appendCloseReport(args.kv, report)
+    timings.appendMs = performance.now() - appendStartedAt
     const personOf = (person: TicketPerson | null): string =>
       person === null ? '不可判' : `${person.id}(${person.source})`
     const assigned = report.assignee === null ? '无' : report.assignee === report.person?.id ? '同工号' : report.assignee
@@ -486,9 +563,12 @@ export function recordCloseReport(args: {
         `${report.undeterminable.length > 0 ? `；不可判 ${report.undeterminable.length} 族 ${report.undeterminable.map(shortTypeOf).join(',')}` : ''}` +
         `${report.badRows.length > 0 ? `；坏行 ${report.badRows.length}` : ''}；legacy-window=${report.legacyWindow}）`,
     )
+    logTimings(undefined)
     return { ok: true, report: stored }
   } catch (err) {
-    return { ok: false, reason: err instanceof Error ? err.message : String(err) }
+    const reason = err instanceof Error ? err.message : String(err)
+    logTimings(reason)
+    return { ok: false, reason }
   }
 }
 
