@@ -13,7 +13,8 @@
  * conversation_id,duration_seconds,num_turns,usage}；失败 {status:"ERROR",error[,response,
  * finished_reason]}）；非流式，无 step 级事件。usage 桶 input/output/thinking/cache_read（契约三新键
  * 映射见 agy-json.ts）。
- * 分片（BC-S2 尺寸阈「先拆后加」）：argv/env 纯函数在 agy-argv.ts，终稿解析/失败分类在 agy-json.ts。
+ * 分片（BC-S2 尺寸阈「先拆后加」）：argv/env 纯函数在 agy-argv.ts，终稿解析/失败分类在 agy-json.ts，
+ * 终态事件合成在 agy-terminal.ts，seatbelt 端子在 agy-seatbelt.ts。
  *
  * 已知坑与取舍：
  *   - 无流：stream() 全量缓冲 stdout 至 EOF、等子进程落定后一次性 yield（终局前消费方看不到事件
@@ -44,6 +45,12 @@
  *   - 伴生状态 sessions 为模块级私有 Map：随 daemon 进程存续，v0 不做回收（台账落盘后可重建）
  *   - stream() 一会话只许消费一次（一单一命、一流一收）；resultStats() 只汇总已消费的事件；
  *     被杀会话不合成终态（aborted，四家同口径）
+ *   - seatbelt 端子（照 kimi task-104 机制，docs/quality/agy-seatbelt-terminal.md）：构造第三参
+ *     SeatbeltPlan 在场＝launch 以 `sandbox-exec -f <profile> -- <agy argv…>` 包装（argv[0]=
+ *     sandbox-exec，路径写死）；写域=plan.writeRoots、网域按 plan.outboundTcp / rpcEndpoints
+ *     透传——本件不扩写域；profile 落 workspace/.seatbelt/，流尾/kill/spawn 失败三路清理。
+ *     plan 在场时 detect() **先**探 seatbelt 后端（嵌套沙箱 EPERM / sandbox-exec 缺席 → gaps
+ *     明报，圈不住就不派）。省略 plan（直接构造两参）＝不包线不探测（dsh 判例：不属注册面）
  */
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
@@ -60,18 +67,21 @@ import type {
   ResultStats,
   StreamEvent,
   TaskBrief,
-  TokenCounts,
 } from '@studio-next/contract'
 import {
   AGY_DEFAULT_CMD,
   AGY_MIN_VERSION,
+  agyVersionAtLeast,
   assertAgyInjectKeys,
   assertAgyPrintTimeoutSec,
   buildAgyArgv,
   buildAgyEnv,
 } from './agy-argv.ts'
-import type { AgyOutcome } from './agy-json.ts'
-import { parseAgyJson, agyOutcomeHasModelTurn, decodeAgyStdout, sanitizeAgyText } from './agy-json.ts'
+import { decodeAgyStdout } from './agy-json.ts'
+import { lastTurnEndUsage, terminalEvents } from './agy-terminal.ts'
+import { agySeatbeltInvocation, removeAgySeatbeltProfile } from './agy-seatbelt.ts'
+import type { SeatbeltPlan } from './seatbelt.ts'
+import { detectSeatbeltBackend } from './dsh/basics.ts'
 
 export { AGY_DEFAULT_CMD, AGY_MIN_VERSION }
 
@@ -120,6 +130,8 @@ interface SessionState {
   endedAt?: number
   /** stream() 收尾时记录的退出码（null=被信号杀死） */
   exitCode?: number | null
+  /** seatbelt profile（plan 在场时随单落盘；流尾/kill/spawn 失败清理后置 undefined） */
+  profilePath?: string | undefined
 }
 
 /** sessionId（UUID 全局唯一）→ 伴生状态；多实例共享不冲突（与四家同口径） */
@@ -168,12 +180,16 @@ export class AgyAdapter implements ExecutorAdapter {
 
   private readonly cmd: readonly string[]
   private readonly opts: AgyAdapterOptions
+  private readonly seatbelt: SeatbeltPlan | undefined
 
   /**
    * cmd 可注入（测试用假 CLI）；缺省 `agy`（task-140 实测经 PATH 解析到 Homebrew 包装脚本）。
    * 选项形状坏即 CONFIG_INVALID（不静默忽略——配置写了没生效比报错更难查）。
+   * seatbelt：圈定计划（照 kimi 第三参）——在场＝launch 以 sandbox-exec 包线、detect 先探后端；
+   * 省略＝不包线不探测（直接构造不属注册面，注册面一律绑 `seatbelt ?? DEFAULT_SEATBELT_PLAN`）。
+   * 档位守门在 resolveSeatbeltGrant（构造期已决），本构造不另判档。
    */
-  constructor(cmd: readonly string[] = AGY_DEFAULT_CMD, opts: AgyAdapterOptions = {}) {
+  constructor(cmd: readonly string[] = AGY_DEFAULT_CMD, opts: AgyAdapterOptions = {}, seatbelt?: SeatbeltPlan) {
     this.cmd = cmd.length > 0 ? cmd : AGY_DEFAULT_CMD
     if (opts.model !== undefined && (opts.model.trim() === '' || /[\r\n]/.test(opts.model))) {
       configInvalid('agy/option-invalid', `agy: model 须为非空单行串（收到 ${JSON.stringify(opts.model)}）`)
@@ -193,6 +209,7 @@ export class AgyAdapter implements ExecutorAdapter {
       }
     }
     this.opts = opts
+    this.seatbelt = seatbelt
   }
 
   /**
@@ -200,8 +217,14 @@ export class AgyAdapter implements ExecutorAdapter {
    * 三态（docs/18-§一 detect 纪律）：可解析且 ≥ 地板 1.5.18 → ok:true；未安装/解析失败/超时/
    * 低于地板 → ok:false 明报（不静默降级）。`--version` 输出形态未实测（只读其 help：「print
    * version and build info」）——取首个点分数字串，解析不到明报 agy-version-unparsed。
+   * seatbelt 前置探测（plan 在场时，照 kimi/dsh 机制）：launch 既以 sandbox-exec 包线，后端不可用
+   * （嵌套沙箱 EPERM / sandbox-exec 缺席）＝圈不住——**先于**版本探测明报 gaps，不再起 CLI 探测进程。
    */
   async detect(): Promise<DetectResult> {
+    if (this.seatbelt !== undefined) {
+      const probe = detectSeatbeltBackend()
+      if (!probe.ok) return { name: this.name, version: '', ok: false, gaps: [...probe.gaps] }
+    }
     const binary = this.cmd[0] ?? AGY_DEFAULT_CMD[0] ?? 'agy'
     const env = buildAgyEnv({ base: process.env, ...(this.opts.proxyEnv !== undefined ? { proxyEnv: this.opts.proxyEnv } : {}) })
     const result = await execa(binary, [...this.cmd.slice(1), '--version'], {
@@ -222,7 +245,7 @@ export class AgyAdapter implements ExecutorAdapter {
       return { name: this.name, version: '', ok: false, gaps: ['agy-version-unparsed'] }
     }
     const version = match[1] ?? ''
-    if (!versionAtLeast(version, AGY_MIN_VERSION)) {
+    if (!agyVersionAtLeast(version, AGY_MIN_VERSION)) {
       return { name: this.name, version, ok: false, gaps: [`agy-version-unsupported:${version} < ${AGY_MIN_VERSION}`] }
     }
     return { name: this.name, version, ok: true, gaps: [] }
@@ -274,7 +297,17 @@ export class AgyAdapter implements ExecutorAdapter {
       ...(this.opts.proxyEnv !== undefined ? { proxyEnv: this.opts.proxyEnv } : {}),
       ...(task.credentials !== undefined ? { credentials: task.credentials } : {}),
     })
-    const subprocess = execa(binary, argv, {
+    // seatbelt 端子（照 kimi task-104，docs/quality/agy-seatbelt-terminal.md）：plan 在场＝argv 以
+    // sandbox-exec 包装，写域/网域全来自 plan；profile 随单落盘。任务书/AGENTS.md/env 三道闸的
+    // 结构拒收都发生在上方（spawn 前、落盘前）——不留半截 profile
+    let spawnArgv: readonly string[] = [binary, ...argv]
+    let profilePath: string | undefined
+    if (this.seatbelt !== undefined) {
+      const invocation = agySeatbeltInvocation(this.seatbelt, spawnArgv, task.workspace, task.ticket, task.attempt)
+      spawnArgv = invocation.argv
+      profilePath = invocation.profilePath
+    }
+    const subprocess = execa(spawnArgv[0] ?? binary, spawnArgv.slice(1), {
       cwd: task.workspace,
       env,
       extendEnv: false, // 白名单生效前提（execa 缺省并入 process.env——同 dsh 注记）
@@ -297,6 +330,7 @@ export class AgyAdapter implements ExecutorAdapter {
       killed: false,
       timeoutFired: false,
       settled: false,
+      profilePath,
     }
     sessions.set(sessionId, state)
     // 派生观察器（dsh 头注 10.x 项）：退出→settled+退出码留档；spawn 失败→spawnError+settled
@@ -320,6 +354,7 @@ export class AgyAdapter implements ExecutorAdapter {
         () => undefined,
         () => undefined,
       ) // 等 spawn 失败落定：原因留档后随错抛出
+      removeAgySeatbeltProfile(state) // spawn 失败：profile 随手清理（不留孤儿）
       throw state.spawnError ?? new Error(`agy: launch 失败——未取得 pid（cmd=${binary}）`)
     }
     armWatchdog(state, this.opts.printTimeoutSec)
@@ -338,32 +373,36 @@ export class AgyAdapter implements ExecutorAdapter {
       throw new Error(`agy: stream() 已消费（sessionId=${h.sessionId}）——一单一命、一流一收`)
     }
     state.streamConsumed = true
-    const stdout = state.subprocess.stdout
-    if (stdout === null) {
-      // spawn 即失败：无 stdout 通道——如实抛出（detect 前置漏网时在此明报）
-      throw state.spawnError ?? new Error('agy: 子进程 stdout 不可用（launch 失败）')
-    }
-    const chunks: (Buffer | string)[] = []
-    let readError: string | undefined
     try {
-      for await (const chunk of stdout as AsyncIterable<unknown>) {
-        // 逐片缓存原始字节（不逐片解码——多字节 UTF-8 跨片会坏，EOF 后 decodeAgyStdout 统一解码）
-        chunks.push(typeof chunk === 'string' ? chunk : Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array))
+      const stdout = state.subprocess.stdout
+      if (stdout === null) {
+        // spawn 即失败：无 stdout 通道——如实抛出（detect 前置漏网时在此明报）
+        throw state.spawnError ?? new Error('agy: 子进程 stdout 不可用（launch 失败）')
       }
-    } catch (e) {
-      readError = `stdout 读取中断：${errMsg(e)}` // 不吞：记入终态文本（坏稿面如实呈报）
-    } finally {
+      const chunks: (Buffer | string)[] = []
+      let readError: string | undefined
+      try {
+        for await (const chunk of stdout as AsyncIterable<unknown>) {
+          // 逐片缓存原始字节（不逐片解码——多字节 UTF-8 跨片会坏，EOF 后 decodeAgyStdout 统一解码）
+          chunks.push(typeof chunk === 'string' ? chunk : Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array))
+        }
+      } catch (e) {
+        readError = `stdout 读取中断：${errMsg(e)}` // 不吞：记入终态文本（坏稿面如实呈报）
+      } finally {
+        state.endedAt = Date.now()
+      }
+      const text = decodeAgyStdout(chunks)
+      state.stdoutText = text
+      const result = await state.subprocess // reject:false：退出码/信号不抛错
+      state.exitCode = result.exitCode ?? null // 被信号杀死时 undefined → null
       state.endedAt = Date.now()
-    }
-    const text = decodeAgyStdout(chunks)
-    state.stdoutText = text
-    const result = await state.subprocess // reject:false：退出码/信号不抛错
-    state.exitCode = result.exitCode ?? null // 被信号杀死时 undefined → null
-    state.endedAt = Date.now()
-    const stderrText = typeof result.stderr === 'string' ? result.stderr : ''
-    for (const event of terminalEvents(state, h, text, stderrText, readError)) {
-      state.events.push(event)
-      yield event
+      const stderrText = typeof result.stderr === 'string' ? result.stderr : ''
+      for (const event of terminalEvents(state, h, text, stderrText, readError)) {
+        state.events.push(event)
+        yield event
+      }
+    } finally {
+      removeAgySeatbeltProfile(state) // 流尾清理（含消费方提前收流/异常路径）：profile 只在 spawn 时被读一次
     }
   }
 
@@ -395,6 +434,7 @@ export class AgyAdapter implements ExecutorAdapter {
     const state = requireState(h)
     if (state.killed) return
     if (state.settled) {
+      removeAgySeatbeltProfile(state) // 已退出且流未被消费：kill 是唯一清理点（流已消费则流尾已清，幂等）
       return // 已退出（含 spawn 失败）：无可杀——不标 killed，终态事件如实保留
     }
     state.killed = true
@@ -404,6 +444,7 @@ export class AgyAdapter implements ExecutorAdapter {
       () => undefined,
       () => undefined,
     )
+    removeAgySeatbeltProfile(state) // 整组回收后清理：被杀会话不再有流尾（aborted 口径）
   }
 
   /** 收割判定（17-§6 冻结口径的 agy 形）：turn_end.completed=true 且存在非空 log 文本 */
@@ -422,7 +463,7 @@ export class AgyAdapter implements ExecutorAdapter {
 }
 
 // ---------------------------------------------------------------------------
-// 内部工具（终态合成 + 纯辅助）
+// 内部工具（回收升级链 + launch 前置读取 + 纯辅助；终态合成在 agy-terminal.ts，端子在 agy-seatbelt.ts）
 // ---------------------------------------------------------------------------
 
 /** 整组回收升级链（kill() 与 watchdog 共用）：TERM → graceMs → KILL；定时器 unref 不阻退出 */
@@ -445,86 +486,6 @@ function armWatchdog(state: SessionState, printTimeoutSec: number | undefined): 
     terminateTree(state, WATCHDOG_GRACE_MS)
   }, printTimeoutSec * 1_000 + WATCHDOG_SLACK_MS)
   watchdog.unref() // 扫尾兜底不阻止进程退出（与 kill() 定时器同取舍）
-}
-
-/**
- * 终态事件合成（决策树见 stream() 注）：killed=aborted 无终态；timeoutFired=timeout 面；
- * success（log=response＋turn_end.completed）；error（分类 detail＋errorCode＋已上报 usage）；
- * bad-shape/bad-json（非零退出＝退出码面，带脱敏 stderr 片段）。
- */
-function terminalEvents(
-  state: SessionState,
-  h: Handle,
-  stdoutText: string,
-  stderrText: string,
-  readError: string | undefined,
-): StreamEvent[] {
-  if (state.killed) return [] // aborted：不合成终态（四家 killed 同口径）
-  if (state.timeoutFired) {
-    const detail = 'agy: print 超时（watchdog 已整组回收）——任务未收终稿；检查 --print-timeout 配置与网络/代理'
-    return [
-      { type: 'log', text: detail },
-      { type: 'turn_end', completed: false, error: detail },
-    ]
-  }
-  const outcome = parseAgyJson(stdoutText, stderrText)
-  if (outcome.kind === 'success' || outcome.kind === 'error') {
-    captureResultMeta(state, h, outcome)
-  }
-  if (outcome.kind === 'success') {
-    return [
-      { type: 'log', text: outcome.response },
-      { type: 'turn_end', completed: true, ...(outcome.usage !== undefined ? { usage: outcome.usage } : {}) },
-    ]
-  }
-  if (outcome.kind === 'error') {
-    const cls = outcome.errorClass
-    return [
-      { type: 'log', text: `agy ERROR(${cls.kind}): ${cls.detail}` },
-      {
-        type: 'turn_end',
-        completed: false,
-        error: cls.detail,
-        ...(cls.code !== undefined ? { errorCode: cls.code } : {}),
-        ...(outcome.usage !== undefined ? { usage: outcome.usage } : {}),
-      },
-    ]
-  }
-  // bad-shape / bad-json：非零退出走退出码面（证据更直接）；退出码 0/信号＝终稿不可解析面
-  const exitCode = state.exitCode ?? state.settledExitCode
-  const stderrSnip = sanitizeAgyText(stderrText)
-  const tail = `${readError !== undefined ? `${readError}；` : ''}${outcome.reason}${
-    stderrSnip !== '' ? `；stderr: ${stderrSnip}` : ''
-  }`
-  const detail =
-    exitCode !== null && exitCode !== undefined && exitCode !== 0
-      ? `agy: 进程退出码 ${String(exitCode)}（${tail}）`
-      : `agy: stdout 终稿不可解析（${tail}）`
-  return [
-    { type: 'log', text: detail },
-    { type: 'turn_end', completed: false, error: detail },
-  ]
-}
-
-/**
- * 终稿公共位入账：conversation_id → 伴生状态 + Handle.executorSessionId；num_turns → turns
- * （有效模型回合判据 agyOutcomeHasModelTurn：无证据的失败面记 0，不采信 CLI num_turns——task-149③）
- */
-function captureResultMeta(state: SessionState, h: Handle, outcome: Extract<AgyOutcome, { kind: 'success' | 'error' }>): void {
-  if (outcome.conversationId !== undefined) {
-    state.conversationId = outcome.conversationId
-    ;(h as { executorSessionId?: string }).executorSessionId = outcome.conversationId
-  }
-  state.cliNumTurns = agyOutcomeHasModelTurn(outcome) ? (outcome.numTurns ?? 1) : 0
-}
-
-/** 最后一个带 usage 的 turn_end（agy 终稿单 turn——即 CLI 上报 usage 直录） */
-function lastTurnEndUsage(events: readonly StreamEvent[]): TokenCounts | undefined {
-  for (let i = events.length - 1; i >= 0; i--) {
-    const e = events[i]
-    if (e !== undefined && e.type === 'turn_end' && e.usage !== undefined) return e.usage
-  }
-  return undefined
 }
 
 /**
@@ -554,27 +515,6 @@ async function readTaskText(briefPath: string): Promise<string> {
   } catch (e) {
     throw new Error(`agy: 任务书不可读（briefPath=${briefPath}）：${errMsg(e)}`)
   }
-}
-
-/** 语义化地板比较（只比前三数字段；1.5.18-beta1 与 1.5.18 同视为达标） */
-function versionAtLeast(version: string, floor: string): boolean {
-  const parse = (v: string): number[] =>
-    v
-      .split(/[.+-]/)
-      .slice(0, 3)
-      .map((p) => {
-        const n = Number.parseInt(p, 10)
-        return Number.isNaN(n) ? 0 : n
-      })
-  const a = parse(version)
-  const b = parse(floor)
-  for (let i = 0; i < 3; i++) {
-    const av = a[i] ?? 0
-    const bv = b[i] ?? 0
-    if (av > bv) return true
-    if (av < bv) return false
-  }
-  return true
 }
 
 /** ENOENT 判定（未安装）：execa reject:false 下 spawn 失败挂在 result.cause（四家同形） */

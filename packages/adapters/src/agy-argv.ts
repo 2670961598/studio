@@ -2,7 +2,8 @@
  * agy argv / env 构造件（task-140 分片；task-147 env 闸加固；BC-S2 尺寸阈「先拆后加」，docs/20-§十五）
  *
  * 本文件只放**无进程、无 IO 的纯函数**：缺省命令、版本地板、子进程 env 三道闸、launch argv 组装。
- * 适配器本体（伴生状态/watchdog/终态合成）在 agy.ts；stdout 终稿解析与失败分类在 agy-json.ts。
+ * 适配器本体（伴生状态/watchdog/kill）在 agy.ts；终稿解析与失败分类在 agy-json.ts；终态事件合成在
+ * agy-terminal.ts；seatbelt 端子在 agy-seatbelt.ts。
  * 只被 agy.ts 与测试直证引用（kimi-wire.ts 同例：不进 index.ts）。
  *
  * 依据：
@@ -45,6 +46,27 @@ export const AGY_DEFAULT_CMD: readonly string[] = ['agy']
 
 /** 版本地板（实测基线 v1.5.18）：detect 低于此明报 gap（不静默放行） */
 export const AGY_MIN_VERSION = '1.5.18'
+
+/** 语义化地板比较（只比前三数字段；1.5.18-beta1 与 1.5.18 同视为达标） */
+export function agyVersionAtLeast(version: string, floor: string): boolean {
+  const parse = (v: string): number[] =>
+    v
+      .split(/[.+-]/)
+      .slice(0, 3)
+      .map((p) => {
+        const n = Number.parseInt(p, 10)
+        return Number.isNaN(n) ? 0 : n
+      })
+  const a = parse(version)
+  const b = parse(floor)
+  for (let i = 0; i < 3; i++) {
+    const av = a[i] ?? 0
+    const bv = b[i] ?? 0
+    if (av > bv) return true
+    if (av < bv) return false
+  }
+  return true
+}
 
 /** AGENTS.md 拼接分隔符（append_system_prompt 通道：任务串 + 本分隔符 + 文件全文） */
 export const AGY_MD_SEPARATOR = '\n\n--- AGENTS.md ---\n'

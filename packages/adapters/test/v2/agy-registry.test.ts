@@ -6,8 +6,9 @@
  *      点名 agy → CONFIG_INVALID/agentconfig/agy-override-ignored（结构拒收，不静默跳过）
  *   ② 可达：builtinResolver('agy') / judge 位 / 模型档位名解析到 AgyAdapter 家族；agent.yaml
  *      executors 段登记 agy → wireRegistry 可注册（注册序=书写序，default 不被夺）
- *   ③ 闸门同款：能力镜像漂移 → cap-drift；显式放宽 seatbelt → seatbelt-unenforceable（agy 无
- *      端子，与 claude/codex 同处置）；未证能力对齐面不波及 agy（同引用＝零改动）
+ *   ③ 闸门同款：能力镜像漂移 → cap-drift；seatbelt：agy 已补端子（docs/quality/agy-seatbelt-terminal.md）
+ *      ——workspace-write 可解析（不再 seatbelt-unenforceable），非法档/未授权放宽仍解析期拒收；
+ *      未证能力对齐面不波及 agy（同引用＝零改动）
  *   ④ patches 家族专属（分片 patches.ts）：agyOptionsFromPatches 形状闸；dshModelFromPatches 经
  *      agentconfig re-export 与包 index 的既有引用路径零变（同一函数引用）
  *   ⑤ ENU-88：EXECUTOR_VALUES 含 agy；选择链登记/解析与非主绑定执行器同款闸走
@@ -140,10 +141,12 @@ describe('③ 闸门同款（能力镜像 / seatbelt / 未证对齐）', () => {
     expect(thrownBy(() => wire('{ agents_md: native }')).subcause).toBe('agentconfig/cap-drift')
   })
 
-  it('显式放宽 seatbelt → seatbelt-unenforceable（agy 无端子，read-only 缺省照过）', () => {
+  it('seatbelt：agy 有端子——workspace-write 显式放宽可解析（不再 seatbelt-unenforceable）；read-only 缺省照过；无端子家族照拒', () => {
     const grant = { tier: 'workspace-write', writeRoots: ['/absolute/work/root'], authorization: 'task-140 test' } as const
-    expect(thrownBy(() => builtinResolver('agy', grant)?.(['agy'], undefined)).subcause).toBe('agentconfig/seatbelt-unenforceable')
+    // 注册面不再拒收：写域由 plan 携带授权（端子直证见 agy-seatbelt.test.ts；docs/quality/agy-seatbelt-terminal.md）
+    expect(builtinResolver('agy', grant)?.(['agy'], undefined)).toBeInstanceOf(AgyAdapter)
     expect(builtinResolver('agy')?.(['agy'], undefined)).toBeInstanceOf(AgyAdapter)
+    expect(thrownBy(() => builtinResolver('claude', grant)?.(['claude'], undefined)).subcause).toBe('agentconfig/seatbelt-unenforceable')
   })
 
   it('未证能力对齐面不波及 agy：对齐值与声明同引用（合法面零改动）', () => {

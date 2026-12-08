@@ -50,7 +50,7 @@
  *     tier:'workspace-write'＋绝对路径根＋authorization 留痕——缺一构造期 CONFIG_INVALID。
  *   - 运行时兜底同向：JS 调用方省略第三参=read-only，**不存在**「不传=全权」路径（档位
  *     守门唯一=seatbelt.ts resolveSeatbeltGrant；非法档/未授权放宽一律拒收）。
- *   - 接线面：dsh/kimi 有 seatbelt 端子；claude/codex 无端子——**显式放宽一律拒收**
+ *   - 接线面：dsh/kimi/agy 有 seatbelt 端子（agy 照 task-104 机制补齐）；claude/codex 无端子——**显式放宽一律拒收**
  *     （不在无端子家族上盖「已放宽」章）；read-only 缺省的实际拦截缺失按 PRB-04 前置登记（未证）。
  *   - **接口耦合**：派发域调用方随动归 IMPL-07-09（串行 07-08→07-09）；daemon 现有
  *     `judgeAwareResolver(tierAwareResolver())` 零改动可编译，只是缺省圈定翻成 read-only。
@@ -309,7 +309,7 @@ const BUILTIN_FACTORIES: Readonly<Record<ExecutorFamily, BuiltinFactory>> = {
     const model = dshModelFromPatches(patches)
     return new DshAdapter(cmd, dshAdapterOptions(plan, model))
   },
-  // 三家无 seatbelt 端子（dsh.ts 才有 argv 包线）：显式放宽拒收，read-only 缺省照过——
+  // claude/codex 两家无 seatbelt 端子（argv 包线只在有端子家族）：显式放宽拒收，read-only 缺省照过——
   // 实际圈定缺失按 seatbelt.ts 头注 PRB-04 前置登记（未证），不在无端子家族上盖已放宽章
   claude: (cmd, _patches, seatbelt) => {
     assertSeatbeltTerminal('claude', seatbelt ?? DEFAULT_SEATBELT_PLAN)
@@ -323,12 +323,11 @@ const BUILTIN_FACTORIES: Readonly<Record<ExecutorFamily, BuiltinFactory>> = {
     // task-104：KimiAdapter 补 seatbelt 端子（sandbox-exec 包线）；read-only 缺省照绑，workspace-write 由 plan 携带授权
     return new KimiAdapter(cmd, undefined, seatbelt ?? DEFAULT_SEATBELT_PLAN)
   },
-  // task-140：agy 无 seatbelt 端子（argv 包线未接线）——与 claude/codex 同处置：
-  // 显式放宽拒收，read-only 缺省照过（PRB-04 同登记）；patches 家族专属消费见
-  // agyOptionsFromPatches（model / print-timeout-sec，dsh 家族专属先例同位）
+  // task-140 登记时 agy 无端子；现已照 task-104（kimi）补 seatbelt 端子：read-only 缺省照绑，
+  // workspace-write 由 plan 携带授权（档位守门在 resolveSeatbeltGrant）——docs/quality/agy-seatbelt-terminal.md；
+  // patches 家族专属消费见 agyOptionsFromPatches（model / print-timeout-sec，dsh 家族专属先例同位）
   agy: (cmd, patches, seatbelt) => {
-    assertSeatbeltTerminal('agy', seatbelt ?? DEFAULT_SEATBELT_PLAN)
-    return new AgyAdapter(cmd, agyOptionsFromPatches(patches))
+    return new AgyAdapter(cmd, agyOptionsFromPatches(patches), seatbelt ?? DEFAULT_SEATBELT_PLAN)
   },
 }
 
@@ -540,7 +539,7 @@ function dshAdapterOptions(plan: SeatbeltPlan, model: string | undefined): DshAd
 }
 
 /**
- * 无 seatbelt 端子的家族（claude/codex/kimi）：**显式放宽一律拒收**——没有端子就没有 profile
+ * 无 seatbelt 端子的家族（claude/codex；kimi、agy 已补端子，不再经本闸）：**显式放宽一律拒收**——没有端子就没有 profile
  * 可落，声称「已放宽到 workspace-write」=假证据；read-only 缺省照过，实际圈定缺失按 PRB-04
  * 前置登记（未证）——端子补齐归 G-PORT-WS 接线腿。
  */

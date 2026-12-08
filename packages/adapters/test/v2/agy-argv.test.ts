@@ -8,12 +8,14 @@
  *   ② 未配置 → 旗标缺席（CLI 缺省 0s＝等到回合完成；不擅自钉超时）
  *   ③ 非正整数秒 fail-closed（CONFIG_INVALID/agy/option-invalid）：0 / 负数 / 小数 / NaN / ∞ /
  *      非安全整数——不静默丢弃（0s＝等到完成，等于悄悄撤掉钉下的超时），也不下发非法值
+ *   ④ `agyVersionAtLeast`（自 agy.ts 原样迁出，docs/quality/agy-seatbelt-terminal.md §三拆件）：
+ *      逐段数值比较——等于地板达标、预发布后缀不拉低、缺段补 0
  *
  * 依据：task-149 真机探针（`60` 拒收 exit 2；`60s` / `900s` 接受）。本文件 <600 行阈内。
  */
 import { describe, expect, it } from 'vitest'
 import type { ClassifiedError } from '@studio-next/contract'
-import { assertAgyPrintTimeoutSec, buildAgyArgv } from '../../src/agy-argv.ts'
+import { AGY_MIN_VERSION, agyVersionAtLeast, assertAgyPrintTimeoutSec, buildAgyArgv } from '../../src/agy-argv.ts'
 
 const BASE = ['agy']
 const TASK = 'AGY-TEST: 任务串'
@@ -54,5 +56,16 @@ describe('buildAgyArgv · --print-timeout 单位（task-149①）', () => {
     }
     expect(() => assertAgyPrintTimeoutSec(1)).not.toThrow()
     expect(() => assertAgyPrintTimeoutSec(Number.MAX_SAFE_INTEGER)).not.toThrow()
+  })
+})
+
+describe('agyVersionAtLeast · 版本地板比较（自 agy.ts 原样迁出、改导出名；语义零漂移）', () => {
+  it('逐段数值比较（前缀 / 预发布后缀按 0 段补齐）：地板 1.5.18', () => {
+    expect(agyVersionAtLeast('1.5.18', AGY_MIN_VERSION)).toBe(true) // 等于地板＝达标
+    expect(agyVersionAtLeast('1.5.18-beta1', AGY_MIN_VERSION)).toBe(true) // 预发布后缀不拉低主版本
+    expect(agyVersionAtLeast('1.5.17', AGY_MIN_VERSION)).toBe(false)
+    expect(agyVersionAtLeast('1.4.99', AGY_MIN_VERSION)).toBe(false) // 次段小＝不达标（不逐字符比）
+    expect(agyVersionAtLeast('1.6', AGY_MIN_VERSION)).toBe(true) // 缺段补 0：1.6.0 > 1.5.18
+    expect(agyVersionAtLeast('2', AGY_MIN_VERSION)).toBe(true)
   })
 })

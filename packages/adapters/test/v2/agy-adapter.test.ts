@@ -40,7 +40,7 @@ import { fileURLToPath } from 'node:url'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { AgyAdapter } from '../../src/agy.ts'
 import type { AgyAdapterOptions } from '../../src/agy.ts'
-import { builtinResolver } from '../../src/agentconfig.ts'
+import { agyOptionsFromPatches } from '../../src/patches.ts'
 import type { ClassifiedError, ExecutorAdapter, Handle, StreamEvent, TaskBrief } from '@studio-next/contract'
 
 const fakeAgy = fileURLToPath(new URL('../fake-cli/fake-agy.mjs', import.meta.url))
@@ -533,11 +533,9 @@ describe('⑦ detect / estimate / resume / AGENTS_MD / stream 单消费', () => 
     expect(adapter({ model: MODEL, printTimeoutSec: 1 }).name).toBe('agy') // 合法形状照过
   })
 
-  it('注册面 patches → argv：agent.yaml 的 model / print-timeout-sec 经 builtinResolver 工厂直达旗标', async () => {
+  it('注册面 patches → argv：agent.yaml 的 model / print-timeout-sec 经 agyOptionsFromPatches 直达旗标（工厂产物已绑 seatbelt plan——同一断言的包线版见 agy-seatbelt-wrap.test.ts）', async () => {
     makeScenario({ stdout: SUCCESS_JSON, exit: 0 })
-    const factory = builtinResolver('agy')
-    if (factory === undefined) throw new Error('builtinResolver(agy) 应可解析')
-    const a = factory([process.execPath, fakeAgy], { model: MODEL, 'print-timeout-sec': 900 })
+    const a = new AgyAdapter([process.execPath, fakeAgy], agyOptionsFromPatches({ model: MODEL, 'print-timeout-sec': 900 }))
     const { handle } = await run(a, makeBrief())
     const { argv } = readReport()
     expect(argv[argv.indexOf('--model') + 1]).toBe(MODEL)
