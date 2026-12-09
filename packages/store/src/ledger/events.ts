@@ -30,9 +30,9 @@ export interface EventQuery {
   limit?: number
   /**
    * 行序（缺省 'asc'）。索引兼容性：company 过滤 + desc 走 idx_events_company_ts
-   * (company, ts) 反向扫描（SQLite B-tree 索引双向可走，无新索引需求）；issue 过滤走
-   * idx_events_issue 定位后按 (ts,id) 排序；无过滤面全表排序（与 asc 同量级，量大后
-   * 再评估独立 ts 索引——拟稿，见 index.ts 疑点清单）。
+   * (company, ts) 反向扫描（SQLite B-tree 索引双向可走，无新索引需求）；issue 过滤钉走
+   * idx_events_issue（INDEXED BY，见 eventQuerySql）后按 (ts,id) 排序；无过滤面全表排序（与 asc
+   * 同量级，量大后再评估独立 ts 索引——拟稿，见 index.ts 疑点清单）。
    */
   order?: 'asc' | 'desc'
 }
@@ -106,6 +106,54 @@ function assertValidEvent(record: unknown): asserts record is EventRecord {
   }
 }
 
+/**
+ * queryEvents 语句拼装（纯函数；查询计划回归测试经此取语句做 EXPLAIN QUERY PLAN）。
+ * order 白名单闸在此（方向内插进 SQL，无法参数化绑定）：非 'asc'|'desc' 即 CONFIG_INVALID——
+ * TS 字面量类型挡编译期，运行期（JS 调用方/配置驱动）仍须如实拒。
+ *
+ * 索引钉定（docs/sentinel-logs/哨班-2026-12-09-1215.md §二；recycle 停顿真因）：带 issue 过滤即
+ * `INDEXED BY idx_events_issue`。无统计信息时 planner 对 company+issue+ORDER BY ts,id 误选
+ * idx_events_company_ts（company=? 恰满足 ORDER BY 左列，看似省排序），实为全公司扫描＋TEMP B-TREE
+ * （单司生产库＝全表 141 万行 ≈13s）；issue 索引按单定位后再排序，代价随该单事件数而非公司事件数。
+ * 只改访问路径：WHERE／ORDER BY ts,id（id=主键 ⇒ 全序确定）／LIMIT 逐字不变 ⇒ 同集同序。
+ * idx_events_issue 自迁移 v1 即在（openLedger 恒迁移）；索引缺席时 SQLite 报 no query solution 拒执行
+ * （fail-loud，不静默退化）。其余带 issue 形状 planner 本就选 issue 索引，钉定无差。
+ */
+export function eventQuerySql(query: EventQuery): { readonly sql: string; readonly params: readonly (string | number)[] } {
+  if (query.order !== undefined && query.order !== 'asc' && query.order !== 'desc') {
+    configInvalid('store/evt:bad-order', `order=${String(query.order)} 须为 'asc' | 'desc'`)
+  }
+  const dir = query.order === 'desc' ? 'DESC' : 'ASC'
+  const where: string[] = []
+  const params: Array<string | number> = []
+  if (query.company !== undefined) {
+    where.push('company = ?')
+    params.push(query.company)
+  }
+  if (query.issue !== undefined) {
+    where.push('issue = ?')
+    params.push(query.issue)
+  }
+  if (query.since !== undefined) {
+    where.push('ts >= ?')
+    params.push(query.since)
+  }
+  if (query.until !== undefined) {
+    where.push('ts <= ?')
+    params.push(query.until)
+  }
+  let sql = 'SELECT * FROM events'
+  if (query.issue !== undefined) sql += ' INDEXED BY idx_events_issue'
+  if (where.length > 0) sql += ` WHERE ${where.join(' AND ')}`
+  // desc 是 asc 的镜像反序（ts,id 双列同向取反）——同集两序互为 reverse，desc+limit=最近 N 条
+  sql += ` ORDER BY ts ${dir}, id ${dir}`
+  if (query.limit !== undefined) {
+    sql += ' LIMIT ?'
+    params.push(query.limit)
+  }
+  return { sql, params }
+}
+
 /** events 面工厂（openLedger 唯一组装点摊入；db=同一句柄，不复制连接/状态） */
 export function createEventsFace(db: DatabaseSync): EventsFace {
   const appendEvent = (record: unknown): AppendResult => {
@@ -169,38 +217,7 @@ export function createEventsFace(db: DatabaseSync): EventsFace {
   }
 
   const queryEvents = (query: EventQuery = {}): EventRecord[] => {
-    // order 白名单闸：方向内插进 SQL（无法参数化绑定），非 'asc'|'desc' 即 CONFIG_INVALID——
-    // TS 字面量类型挡编译期，运行期（JS 调用方/配置驱动）仍须如实拒
-    if (query.order !== undefined && query.order !== 'asc' && query.order !== 'desc') {
-      configInvalid('store/evt:bad-order', `order=${String(query.order)} 须为 'asc' | 'desc'`)
-    }
-    const dir = query.order === 'desc' ? 'DESC' : 'ASC'
-    const where: string[] = []
-    const params: Array<string | number> = []
-    if (query.company !== undefined) {
-      where.push('company = ?')
-      params.push(query.company)
-    }
-    if (query.issue !== undefined) {
-      where.push('issue = ?')
-      params.push(query.issue)
-    }
-    if (query.since !== undefined) {
-      where.push('ts >= ?')
-      params.push(query.since)
-    }
-    if (query.until !== undefined) {
-      where.push('ts <= ?')
-      params.push(query.until)
-    }
-    let sql = 'SELECT * FROM events'
-    if (where.length > 0) sql += ` WHERE ${where.join(' AND ')}`
-    // desc 是 asc 的镜像反序（ts,id 双列同向取反）——同集两序互为 reverse，desc+limit=最近 N 条
-    sql += ` ORDER BY ts ${dir}, id ${dir}`
-    if (query.limit !== undefined) {
-      sql += ' LIMIT ?'
-      params.push(query.limit)
-    }
+    const { sql, params } = eventQuerySql(query)
     const rows = db.prepare(sql).all(...params) as SqlRow[]
     return rows.map(rowToEvent)
   }

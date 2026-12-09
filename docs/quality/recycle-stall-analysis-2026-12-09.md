@@ -41,7 +41,7 @@
 | R1 | `assertWritable('work:recycle-close')` | transition.ts:268 → fencing/write-mode.ts:352–366 | 纯内存（只读态抛 STALL） | 非因 |
 | R2 | `evaluateCloseAcceptance`：`scheduledJobTypeOf` 先 `queryEvents({issue})`（无 limit）→ 每个 PATROL 再 `getJob`；`:244` **第二次**同一条无 limit `queryEvents({issue})`；通过分支 `deliverersOf`→`listWorkRecords`，非通过分支 `legacyOf`→`getTicketMirror` | transition.ts:273 → acceptance/index.ts:126–127／:133／:244／:227／:191 | SQLite 同步读 ≥4 条（两次无 limit 走 `idx_events_issue`） | 轻；非因（大事件量单的退化见 §8.5） |
 | R3 | `releaseTicketLane`／`revokeWorkerKey` | transition.ts:290–291 → worker-key.ts:142–146 | 内存（泳道表/签发实例内存 authority） | 非因 |
-| R4 | CLOSE 报告：`queryEvents({company,issue,limit:200})` | state-diff.ts:428–430（常量 :50） | SQLite 同步读 | 轻 |
+| **R4** | CLOSE 报告：`queryEvents({company,issue,limit:200})` | state-diff.ts:428–430（常量 :50） | SQLite 同步读；planner 误选 `idx_events_company_ts`（company=? 恰满足 ORDER BY 左列，看似省排序）⇒ **全公司扫描＋TEMP B-TREE**（单司库＝全表 141 万行；E2 `closeReportMs` 10.5–11.7s，副本实测 13.32s） | **重——真因**（2026-12-09 哨班确证：docs/sentinel-logs/哨班-2026-12-09-1215.md §二）。修法：`queryEvents` 带 issue 即 `INDEXED BY idx_events_issue`（store/ledger/events.ts `eventQuerySql`；只改访问路径，同集同序；计划回归＋差分测试见 packages/store/test/v2/chain/events-query-plan.test.ts）；部署后验收口径＝closeReportMs<1s、stall 消失 |
 | R5 | CLOSE 报告：`listWorkRecords({issue})` | state-diff.ts:441 → ledger/work-records.ts:134 | SQLite 同步读，走 `idx_work_records_issue` | 轻 |
 | **R6** | CLOSE 报告：`hist.query({company,type})` **×18 族** | ticket-report.ts:243 → hist.ts:432–452 | 18 条 `SELECT * FROM records WHERE company=? AND record_type=? ORDER BY produced_at,record_id`；无 `(company,record_type,produced_at)` 复合索引（records-migrations.ts:60–62）⇒ 索引扫描＋过滤＋排序/回表；逐行 JS 解码 | **重** |
 | **R7** | CLOSE 报告：`hist.reconcile({company})` | ticket-report.ts:245 → hist.ts:484–552 | **公司维全表** `SELECT * FROM records WHERE company=?`；逐行 decode＋`parseRecord`（schema 校验）；`revises` 行逐行 `db.prepare`（hist.ts:530，无语句复用）＋悬空引用查表 | **最重**：O(全公司记录数)，每 CLOSE 一次 |
@@ -54,6 +54,8 @@
 （`assembly/serve/runtime.ts:335` 注入 `records` ⇒ state-diff.ts:425 `closeReport` 生效）。
 
 ## 4. 判定
+
+> **修订（2026-12-09 12:15 哨班，实测优先）**：R4 经 `EXPLAIN QUERY PLAN`＋E2 分段计时确证为本次停顿真因（§3 表 R4 行）；下文按静态账把 R4 判「轻」有误，「R6＋R7＋R8 最可能」不再成立——R6/R7/R8 的减负方案仍有效，但非本停顿主因。
 
 - **最可能阻塞点＝CLOSE 完备性报告整体（R6＋R7＋R8）**：回收段内最重的同步段；语义上「shadow、不阻断 CLOSE」（ticket-report.ts 头注），
   但**物理上内联在主线程且位于 `emit('CLOSE')` 之前**（transition.ts:296 先于 :302）⇒ 若冻在报告段，CLOSE 的 `ts`（events.ts:23 发出瞬间）≈解卡时刻——与实测时序**不矛盾**
