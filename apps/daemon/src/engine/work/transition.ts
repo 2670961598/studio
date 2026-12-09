@@ -25,6 +25,8 @@
  *   ② 无迁移面（等级未登记流等）：不触平台、只落触发记录（载体=拍首镜像）；
  *   ③ 事件落账失败不吞、不重排（异常上抛给相位 catch——既有错误码面不变）。
  * 纪律：零 IO 判断、零时钟（attempt/时点由调用方传）、不持引擎状态（闭包注入）。
+ * ＋E2 只观测（docs/quality/recycle-stall-analysis-2026-12-09.md §3 R6–R10）：回收段三步各计时，单 CLOSE 结束
+ *   经宿主 log 出一行 `[recycle]`——计时只读单调钟（performance.now），不进任何判定／记录／时点入参。
  */
 import type { EventRecord, FlowPlatform, IssueRecord, TicketId } from '@studio-next/contract'
 import { flowAnchors, type Action, type StateFlow } from '@studio-next/core'
@@ -249,6 +251,41 @@ export interface WorkRecycleHost extends WorkPhaseHost {
     readonly carrier: IssueRecord
     readonly attempt: number
   }) => CloseReportOutcome
+  /**
+   * E2 观测日志出口（只观测）：单 CLOSE 分段耗时行 `[recycle]`（closeReport／apply（含 emit CLOSE 同步落账）／
+   * closeRoom）经此输出；缺省＝零输出零行为变，出口异常不外抛。
+   */
+  readonly log?: (line: string) => void
+}
+
+// ————————————————————————— E2 只观测：单 CLOSE 分段耗时 —————————————————————————
+
+/** 单 CLOSE 三步耗时（ms；缺键＝该步未执行：面未装配或未到达——不补 0） */
+interface RecycleCloseTiming {
+  closeReportMs?: number
+  applyMs?: number
+  closeRoomMs?: number
+}
+const msOf = (ms: number | undefined): string => (ms === undefined ? '-' : String(Math.round(ms)))
+/** 单行化（「恰一行」——reason 带换行会拆散机器可读行） */
+const oneLine = (text: string): string => text.replace(/[\r\n]+/g, ' ')
+/** 分段耗时行（E2 只观测；字段机器可读）：`-`＝该步未执行；失败行尾带 reason（ok 与回收结果同源） */
+function recycleTimingLine(ticket: TicketId, attempt: number, timing: RecycleCloseTiming, failure: string | undefined): string {
+  return `[recycle] ticket=${ticket} attempt=${String(attempt)} closeReportMs=${msOf(timing.closeReportMs)}` +
+    ` applyMs=${msOf(timing.applyMs)} closeRoomMs=${msOf(timing.closeRoomMs)}` +
+    ` ok=${failure === undefined ? 'true' : 'false'}${failure === undefined ? '' : ` reason=${oneLine(failure)}`}`
+}
+
+/**
+ * 观测行出口（只观测）：日志出口自身异常不得改变回收行为（吞掉不上抛、不进 errors）；未注入 log＝零输出。
+ */
+function observeRecycle(host: Pick<WorkRecycleHost, 'log'>, line: string): void {
+  if (host.log === undefined) return
+  try {
+    host.log(line)
+  } catch {
+    // 只观测出口故障：回收结果／errors／actionResults 不受影响
+  }
 }
 
 /**
@@ -290,27 +327,53 @@ export async function runRecycleTransitions(
       host.releaseLane(action.ticket, lane)
       const wkeyRevoked = host.revokeCredential(action.ticket)
       const attempt = attemptNo
-      // FIX-05①：CLOSE 前完备性报告（shadow 只读观测；缺件逐族点名，不伪造不吞——失败只明报，不阻断）
-      if (host.closeReport !== undefined) {
-        try {
-          const outcome = host.closeReport({ ticket: action.ticket, carrier: fresh, attempt })
-          if (!outcome.ok) host.errors.push(`CLOSE 完备性报告失败 ${action.ticket}：${outcome.reason}`)
-        } catch (err) {
-          host.errors.push(`CLOSE 完备性报告失败 ${action.ticket}：${err instanceof Error ? err.message : String(err)}`)
+      // E2 只观测（只计时不改三步执行序）：closeReport（R4–R8）→ applyWorkTransition（含 emit CLOSE 同步落账＝R9）
+      //   → closeRoom（R10）；单 CLOSE 结束（成败皆然）恰出一行 `[recycle]`——某步抛出仍回填该步已耗时，`-`＝该步未执行。
+      const timing: RecycleCloseTiming = {}
+      let failure: string | undefined
+      try {
+        // FIX-05①：CLOSE 前完备性报告（shadow 只读观测；缺件逐族点名，不伪造不吞——失败只明报，不阻断）
+        if (host.closeReport !== undefined) {
+          const reportStartedAt = performance.now()
+          try {
+            const outcome = host.closeReport({ ticket: action.ticket, carrier: fresh, attempt })
+            if (!outcome.ok) host.errors.push(`CLOSE 完备性报告失败 ${action.ticket}：${outcome.reason}`)
+          } catch (err) {
+            host.errors.push(`CLOSE 完备性报告失败 ${action.ticket}：${err instanceof Error ? err.message : String(err)}`)
+          } finally {
+            timing.closeReportMs = performance.now() - reportStartedAt
+          }
         }
+        const applyStartedAt = performance.now()
+        try {
+          await applyWorkTransition(host, {
+            ticket: action.ticket,
+            attempt,
+            carrier: fresh,
+            event: {
+              name: 'CLOSE',
+              extra: {
+                note: `交付回收：泳道释放、工位原位归档=.AIWS 家保留（docs/43-§五；会话归档归后续刀）${wkeyRevoked ? '；wkey=关单吊销（17-§7）' : ''}`,
+              },
+            },
+          })
+        } finally {
+          timing.applyMs = performance.now() - applyStartedAt
+        }
+        if (host.closeRoom !== undefined) {
+          const roomStartedAt = performance.now()
+          try {
+            await host.closeRoom(action.ticket, fresh, attempt)
+          } finally {
+            timing.closeRoomMs = performance.now() - roomStartedAt
+          }
+        }
+      } catch (err) {
+        failure = err instanceof Error ? err.message : String(err)
+        throw err // 既有错误面不变：外层 catch 明报「recycle 失败 …」
+      } finally {
+        observeRecycle(host, recycleTimingLine(action.ticket, attempt, timing, failure))
       }
-      await applyWorkTransition(host, {
-        ticket: action.ticket,
-        attempt,
-        carrier: fresh,
-        event: {
-          name: 'CLOSE',
-          extra: {
-            note: `交付回收：泳道释放、工位原位归档=.AIWS 家保留（docs/43-§五；会话归档归后续刀）${wkeyRevoked ? '；wkey=关单吊销（17-§7）' : ''}`,
-          },
-        },
-      })
-      if (host.closeRoom !== undefined) await host.closeRoom(action.ticket, fresh, attempt)
       recycled += 1
       host.onMutation()
       host.actionResults.push({ ticket: action.ticket, actionType: action.type, ok: true, detail: `lane=${lane} 释放` })

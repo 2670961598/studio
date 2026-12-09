@@ -5,11 +5,16 @@
  * `rt`（EngineRuntime）取——`appendEvent` 仍是唯一写口（appended=false 不入拍汇报），
  * actor 取构造期校验后的写署名（SEC-FC-06），镜像 created 仍以 updated 近似（拟稿见
  * engine.ts 头注）。
+ * ＋E2 只观测（docs/quality/recycle-stall-analysis-2026-12-09.md §3 R9）：`appendEvent` 同步写段计时，
+ * ≥1s 经 deps.log 出一行 `[events] append slow …`（出口异常不外抛；写序／返回／tickEvents 不变）。
  */
 import type { EventRecord, IssueRecord } from '@studio-next/contract'
 import type { WorkTransitionHost } from '../work/transition.ts'
 import { evtDept, evtLevel } from '../sentinel/shape.ts'
 import type { EngineEventExtra, EngineRuntime } from './types.ts'
+
+/** appendEvent 慢落账告警线（E2 观测 R9；与 account.ts SLOW_SEGMENT_LOG_MS 同线：≥1s 单独一行；只观测不判定） */
+const SLOW_APPEND_MS = 1_000
 
 /** 事件落账（appendEvent=唯一写口；appended=false 不入拍汇报）；actor=构造期校验后写署名（SEC-FC-06） */
 export function emitEvent(
@@ -43,8 +48,28 @@ export function emitEvent(
   if (rt.writeMode !== undefined) {
     rt.writeMode.assertEventAllowed(name)
   }
-  if (rt.ledger.appendEvent(rec).appended) tickEvents.push(rec)
+  // E2 观测（R9）：appendEvent＝主线程同步 SQLite 写事务——只计时，写序／返回／tickEvents 不变；
+  // appendEvent 抛出时 slow 行不出（异常原样上抛，既有错误码面不变）。
+  const appendStartedAt = performance.now()
+  const appended = rt.ledger.appendEvent(rec).appended
+  const appendMs = performance.now() - appendStartedAt
+  if (appendMs >= SLOW_APPEND_MS) observeSlowAppend(rt, name, issue.id, appendMs)
+  if (appended) tickEvents.push(rec)
   return rec
+}
+
+/**
+ * E2 观测行出口（只观测）：`[events] append slow`——日志出口自身异常不得改变落账结果
+ * （落账已成败于此前；不重试、不进 errors）；未注入 deps.log＝零输出零行为变。
+ */
+function observeSlowAppend(rt: EngineRuntime, event: EventRecord['event'], issue: string, appendMs: number): void {
+  const log = rt.deps.log
+  if (log === undefined) return
+  try {
+    log(`[events] append slow event=${event} issue=${issue} appendMs=${String(Math.round(appendMs))}`)
+  } catch {
+    // 只观测行出口故障：appendEvent 结果与 tickEvents 不受影响
+  }
 }
 
 /** ticket_mirror 期望行（IssueRecord→镜像列；created 以 updated 近似——拟稿见头注） */

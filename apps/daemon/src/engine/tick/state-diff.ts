@@ -416,6 +416,9 @@ export async function stateDiffPhase(
       acceptanceOf: (issue) => evaluateCloseAcceptance(rt.acceptance, issue),
       acceptanceWarned: rt.acceptance.warned,
       ...(roomClose !== undefined ? { closeRoom: roomClose } : {}),
+      // E2 观测接线（docs/quality/recycle-stall-analysis-2026-12-09.md §3 R9/R10）：单 CLOSE 分段耗时行 `[recycle]` 经 deps.log
+      // （serve 注入 guardLog 产物，过出站闸）；未注入＝零输出零行为变。
+      ...(deps.log !== undefined ? { log: deps.log } : {}),
       // FIX-05①：CLOSE 前完备性报告（shadow 只读观测；records 未装配＝挂点缺席，回收行为零变）。
       // 首派发/派发计数取该单最早 200 条事件（DISPATCH 过滤；缺省升序——首条即首派发）。
       // 工号（task-201 P2）：work_records.person_id（实际执行者；本 attempt 段优先）> 平台单原始 assignee

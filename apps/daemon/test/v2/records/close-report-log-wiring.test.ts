@@ -72,6 +72,15 @@ describe('E 观测接线 · 生产装配段：buildServeRuntime 注入 log → C
         ),
       ])
       expect(lines.indexOf(main[0]!)).toBeLessThan(lines.indexOf(timing[0]!))
+      // E2：单 CLOSE 分段耗时行经同一 deps.log 抵达（state-diff → workRecycleHost.log → work/transition.ts），
+      // 紧随 `[close-report]` 耗时行之后（单 CLOSE 结束才出）；`-`＝该步未执行（rooms 未装配时 closeRoomMs=-）
+      const recycle = lines.filter((l) => l.startsWith(`[recycle] ticket=${ticket} `))
+      expect(recycle).toEqual([
+        expect.stringMatching(
+          new RegExp(`^\\[recycle\\] ticket=${ticket} attempt=\\d+ closeReportMs=\\d+ applyMs=\\d+ closeRoomMs=(?:\\d+|-) ok=true$`),
+        ),
+      ])
+      expect(lines.indexOf(timing[0]!)).toBeLessThan(lines.indexOf(recycle[0]!))
     } finally {
       await runtime.stop()
     }
