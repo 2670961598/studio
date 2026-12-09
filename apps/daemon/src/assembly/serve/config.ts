@@ -26,13 +26,10 @@
  *     ＝ `CONFIG_INVALID/gw-secret-missing` 拒启（不回落仓内常量——SEC-FC-02）。
  *
  * 边界：本文件零业务 IO；唯一进程面＝env 秘密读取（键名可枚举、值不落日志/台账/错误消息）与
- * demo 随机源（可注入）。只收配置校验件（serveconfig/coerce、hrsync/config、channels/channels）
- * 与引擎缺省常量。runtime.ts / run.ts / executor-face.ts 从这里取同一份配置契约。
+ * demo 随机源（可注入）。只收配置校验件（serveconfig/coerce、serveconfig/seatbelt-roots、hrsync/config、
+ * channels/channels）与引擎缺省常量。runtime.ts / run.ts / executor-face.ts 从这里取同一份配置契约。
  */
-import { existsSync, realpathSync } from 'node:fs'
-import { homedir } from 'node:os'
 import path from 'node:path'
-import type { SeatbeltGrant } from '@studio-next/adapters'
 import { EXECUTOR_VALUES } from '@studio-next/contract/records' // ENU-88 值集唯一源（v2/09 §二）——本文件不再手写枚举
 import { parseWhitelistSpec } from '../../engine/directive/index.ts'
 import { parseJudgeSites } from '../../engine/judge/sites129.ts'
@@ -49,6 +46,7 @@ import { coerceAnchorAbsenceDeclaration, type AnchorAbsenceRaw } from './anchor-
 import { coerceRootGrantAbsenceDeclaration, type RootGrantAbsenceRaw } from './root-grant-absence.ts'
 import { coerceSignatureServeKey } from '../serveconfig/signature.ts'
 import { coerceAuthorityServeKey } from '../serveconfig/authority.ts'
+import { validateCompanySeatbeltWriteRoots } from '../serveconfig/seatbelt-roots.ts'
 import { DEFAULT_SERVE_CONFIG, type ServeConfig } from './config-types.ts'
 
 // 配置形状/缺省面拆至 config-types.ts（docs/20-§十五.三 600 行阈；拆后原文件余量 ≥50）；
@@ -99,144 +97,13 @@ function parseTextList(value: unknown, key: string): readonly string[] {
   return [...new Set(items)]
 }
 
-/**
- * 787 F1/F2：seatbelt 写根 canonical 化与白名单校验（**唯一源**）。
- *
- * - canonical：绝对路径先 resolve；对「最长已存在前缀」做 realpathSync，再拼回不存在后缀
- *   （父目录 symlink 也能识破）；macOS 大小写不敏感按 lower 比较，防 case 绕过；
- * - 允许根（canonical 后 isUnder）：
- *     1) `<CROOT>/.AIWS` 子树；2) `<companyDir>/workspaces` 子树；
- *     3) 基础设施：`~/.dsh`、`/private/tmp`、`/tmp`、`/private/var/folders`、`/var/folders`；
- * - 其余：公司根内→`not-whitelisted`（如 company/docs/.AIWS、x/workspaces/y）；
- *   公司根外但 workroot 内→`cross-company`（全局 .AIWS/兄弟公司）；再外→`not-whitelisted`。
- * 失败原因带 raw+canonical（错误/报告可用），供 daemon 启动与 multicompany-check 同源消费。
- */
-export type SeatbeltWriteRootViolation = { raw: string; canonical: string; reason: 'not-absolute' | 'cross-company' | 'not-whitelisted' }
-
-/** 归一化比较 key：macOS 默认大小写不敏感（防 case 绕过） */
-function pathKey(p: string): string {
-  return process.platform === 'darwin' ? p.toLowerCase() : p
-}
-function isUnderKey(target: string, base: string): boolean {
-  const t = pathKey(target)
-  const b = pathKey(base)
-  return t === b || t.startsWith(`${b}${path.sep}`)
-}
-/** 绝对路径 canonical：最长存在前缀 realpath + 剩余 suffix（不存在也可安全判定） */
-export function canonicalizeSeatbeltWriteRoot(raw: string): string {
-  const abs = path.resolve(String(raw))
-  let probe = abs
-  const suffix: string[] = []
-  while (!existsSync(probe)) {
-    const parent = path.dirname(probe)
-    if (parent === probe) break
-    suffix.unshift(path.basename(probe))
-    probe = parent
-  }
-  let base = probe
-  try {
-    base = realpathSync(probe)
-  } catch {
-    base = probe
-  }
-  return path.resolve(base, ...suffix)
-}
-/** 公司目录布局（787 v4）：嵌套=companyDir 的父目录是公司根；扁平=companyDir 本身就是公司根（profit） */
-export type CompanyLayout = 'nested' | 'flat'
-export interface CompanyRoots {
-  layout: CompanyLayout
-  /** 公司根（.AIWS 的父；嵌套=dirname(companyDir)，扁平=companyDir） */
-  companyRoot: string
-  /** 公司的父目录（cross-company 判定用） */
-  workRoot: string
-}
-/**
- * 布局解析（唯一源；自动探测基于 daemon.yaml 位置）：
- *   - 嵌套：`dirname(companyDir)/daemon.yaml` 存在 → companyRoot=dirname(companyDir)，workRoot=dirname(companyRoot)；
- *   - 扁平：`companyDir/daemon.yaml` 存在且父目录无 daemon.yaml（profit）→ companyRoot=companyDir，workRoot=dirname(companyRoot)；
- *   - 探测不到（单测 synthetic 路径/未落盘）→ 默认嵌套（保持既有语义；生产文件存在时自动正确）。
- *   这样扁平布局的 `<companyDir>/.AIWS` 是公司局部，而 `<WORKROOT>/.AIWS`（dirname(companyDir)/.AIWS）落在 workRoot 下→cross-company 拒。
- */
-export function detectCompanyLayout(companyDir: string, layoutOverride?: CompanyLayout): CompanyRoots {
-  const companyDirCanonical = canonicalizeSeatbeltWriteRoot(companyDir)
-  let layout: CompanyLayout
-  if (layoutOverride !== undefined) layout = layoutOverride
-  else {
-    const nestedMarker = path.join(path.dirname(companyDirCanonical), 'daemon.yaml')
-    const flatMarker = path.join(companyDirCanonical, 'daemon.yaml')
-    if (!existsSync(nestedMarker) && existsSync(flatMarker)) layout = 'flat'
-    else layout = 'nested'
-  }
-  const companyRoot = layout === 'flat' ? companyDirCanonical : path.dirname(companyDirCanonical)
-  return { layout, companyRoot, workRoot: path.dirname(companyRoot) }
-}
-/** worker 数据根白名单：~/.dsh（dsh 会话/配置）与 KimiCode 数据根（KIMI_CODE_HOME 优先，否则 ~/.kimi-code）。 */
-function workerDataRoots(): string[] {
-  const roots = [canonicalizeSeatbeltWriteRoot(path.join(homedir(), '.dsh'))]
-  const kimiHome = process.env['KIMI_CODE_HOME']
-  const kimiRoot = kimiHome !== undefined && kimiHome.trim() !== '' && path.isAbsolute(kimiHome)
-    ? kimiHome
-    : path.join(homedir(), '.kimi-code')
-  roots.push(canonicalizeSeatbeltWriteRoot(kimiRoot))
-  return roots
-}
-function seatbeltAllowedRoots(companyDir: string, companyRoot: string): string[] {
-  const companyDirCanonical = canonicalizeSeatbeltWriteRoot(companyDir)
-  return [
-    path.join(companyRoot, '.AIWS'),
-    path.join(companyDirCanonical, 'workspaces'),
-    ...workerDataRoots(),
-    canonicalizeSeatbeltWriteRoot('/private/tmp'),
-    canonicalizeSeatbeltWriteRoot('/tmp'),
-    canonicalizeSeatbeltWriteRoot('/private/var/folders'),
-    canonicalizeSeatbeltWriteRoot('/var/folders'),
-  ]
-}
-export function checkCompanySeatbeltWriteRoots(
-  seatbelt: SeatbeltGrant | undefined,
-  companyDir: string | undefined,
-  /** 测试/诊断面：强制布局；生产=auto 探测 */
-  layoutOverride?: CompanyLayout,
-): SeatbeltWriteRootViolation[] {
-  if (seatbelt === undefined || companyDir === undefined || companyDir === '') return []
-  const { companyRoot, workRoot } = detectCompanyLayout(companyDir, layoutOverride)
-  const allowed = seatbeltAllowedRoots(companyDir, companyRoot)
-  const violations: SeatbeltWriteRootViolation[] = []
-  for (const raw of seatbelt.writeRoots ?? []) {
-    const text = String(raw)
-    if (!path.isAbsolute(text)) {
-      violations.push({ raw: text, canonical: text, reason: 'not-absolute' })
-      continue
-    }
-    const canonical = canonicalizeSeatbeltWriteRoot(text)
-    // cross-company 判定先于基础设施白名单：workRoot 内的"全局 .AIWS/兄弟公司"即使恰好落在
-    // /private/tmp 等基础设施路径（开发/测试布局）也必须拒——生产 workRoot=/Volumes/... 不受影响。
-    if (isUnderKey(canonical, workRoot) && !isUnderKey(canonical, companyRoot)) {
-      violations.push({ raw: text, canonical, reason: 'cross-company' })
-      continue
-    }
-    if (allowed.some((base) => isUnderKey(canonical, base))) continue
-    if (isUnderKey(canonical, companyRoot)) {
-      violations.push({ raw: text, canonical, reason: 'not-whitelisted' })
-      continue
-    }
-    violations.push({ raw: text, canonical, reason: 'not-whitelisted' })
-  }
-  return violations
-}
-function seatbeltViolationMessage(v: SeatbeltWriteRootViolation): string {
-  if (v.reason === 'not-absolute') return `daemon.yaml：seatbeltWriteRoots「${v.raw}」须为绝对路径且经 canonical 校验（787 fail-closed）`
-  if (v.reason === 'cross-company') {
-    return `daemon.yaml：seatbeltWriteRoots「${v.raw}」（realpath=${v.canonical}）越出本公司根（787 P0：禁止写全局 <WORKROOT>/.AIWS/兄弟公司；嵌套布局改为 <CROOT>/.AIWS，扁平布局改为 <companyDir>/.AIWS）`
-  }
-  return `daemon.yaml：seatbeltWriteRoots「${v.raw}」（realpath=${v.canonical}）不在允许根白名单（787：只允许嵌套布局 <CROOT>/.AIWS 或扁平布局 <companyDir>/.AIWS 的子树、<companyDir>/workspaces，及 worker 数据根 ~/.dsh、~/.kimi-code（KIMI_CODE_HOME 优先）、/private/tmp、/private/var/folders）`
-}
-/** 兼容旧调用面：失败抛第一条（含 raw/realpath）；校验**唯一实现**=checkCompanySeatbeltWriteRoots */
-export function validateCompanySeatbeltWriteRoots(seatbelt: SeatbeltGrant | undefined, companyDir: string | undefined): void {
-  const violations = checkCompanySeatbeltWriteRoots(seatbelt, companyDir)
-  const first = violations[0]
-  if (first !== undefined) throw new Error(seatbeltViolationMessage(first))
-}
+// 787 seatbelt 写根围栏（canonical／公司布局探测／白名单校验／拒启报文；worker 数据根白名单 workerDataRoots）
+// 整体原样搬至 serveconfig/seatbelt-roots.ts（docs/91 撞阈拆件：本件原恰 600 行零余量，先拆后加）；
+// 此处再出口保持既有导入面零改行（daemon 启动面、seatbelt-company-roots.test.ts、scripts/ops/multicompany-check 同源取用）。
+export {
+  canonicalizeSeatbeltWriteRoot, checkCompanySeatbeltWriteRoots, detectCompanyLayout, validateCompanySeatbeltWriteRoots,
+  type CompanyLayout, type CompanyRoots, type SeatbeltWriteRootViolation,
+} from '../serveconfig/seatbelt-roots.ts'
 
 export function parseDaemonConfig(text: string): ServeConfig {
   const out: Record<string, string | number | boolean> = {}

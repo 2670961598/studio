@@ -60,10 +60,25 @@ workspace-write，read-only 的进程照样裸跑（PRB-04 前置登记的「实
    /usr/bin/true` → exit 71、`sandbox_apply: Operation not permitted`。真实 apply 面在本会话
    **不可验证**——验收 4 的宿主分支（域内可写 / 域外被拒）只能在未沙箱宿主上跑，本单施工时未跑，
    测试以环境自适应断言覆盖两种环境（嵌套分支＝fail-closed 面），不伪造绿。
-2. **真 agy CLI 在 seatbelt 下未实测**：OAuth 凭据落 HOME 下（§三 agy-adapter.md），令牌刷新 /
-   会话落盘要写 HOME——read-only 与 workspace-write（写根只含 workspace）都**不**放行 HOME 写；
-   CLI 在写被拒时是降级运行还是失败，未证。本单不擅自把 HOME 加进写域（写域＝daemon 传入的
-   `writeRoots`）；需真机探针后由派发侧决定是否把 agy 运行面目录纳入写根。
+2. **agy 运行面写根——派发侧已决定纳入（2026-12-09 制作人指示）**。
+   - **原记录（2026-12-08）**：OAuth 凭据落 HOME 下（agy-adapter.md §三），令牌刷新 / 会话落盘要写 HOME——
+     read-only 与 workspace-write（写根只含 workspace）都**不**放行 HOME 写；CLI 在写被拒时是降级运行还是失败，
+     当时未证；端子不擅自把 HOME 加进写域（写域＝daemon 传入的 `writeRoots`），需真机探针后由派发侧决定。
+   - **真机探针结论**（LEAD 宿主；任务单转述，builder 会话未复跑）：agy home＝用户主目录 `~/.gemini`
+     （含 `antigravity-cli/`、`config/`）；本机**无** `~/.cache/antigravity*`；生产 daemon 以该用户运行。
+     生产 agy 已跑通 6 单——写根不含 `~/.gemini` 时 turn 成功，但登录态 / 会话 / 摘要写入**非致命失败**。
+   - **落法**：787 白名单唯一源 `workerDataRoots()` 追加 `~/.gemini`（canonicalize；与 `~/.dsh`、`~/.kimi-code`
+     同列），现居 `apps/daemon/src/assembly/serveconfig/seatbelt-roots.ts`（原 serve/config.ts「787 F1/F2」整段原样
+     搬出——config.ts 恰 600 行零余量，docs/91 撞阈拆件；导入面零改行）。**不设 env 口**：agy 是否读 home 覆盖 env
+     （如 `AGY_HOME`）**未证**——仓内零依据，且子进程 env 是封闭允许集（`filterAgyEnv`），加即伪配置，故固定 HOME 下。
+   - **授权**：制作人指示（2026-12-09）＝允许 worker 写**本用户** agy 登录态 / 缓存（本单目的）。白名单只管
+     「daemon.yaml 能不能配」：实际写域仍须 daemon.yaml `seatbeltWriteRoots` 显式列 `~/.gemini`＋
+     `seatbeltAuthorization` 留痕（787 fail-closed 不变）。**不得泛化**到 `~` 根或其它 ad-hoc 目录（`~/`、
+     `~/.gemini-*` 同级名、随机目录、兄弟公司内同名 `.gemini` 一律拒——`seatbelt-company-roots.test.ts` 直证）。
+   - **未改生产件**：本单不动 daemon.yaml / 契约 / 事件词——**纳入白名单≠已生效**，生效须运维侧在 daemon.yaml
+     加根后重启（不属本单）。**回滚**：删去 `workerDataRoots()` 的 `~/.gemini` 一行即恢复拒启；已配该根的
+     daemon.yaml 会 `not-whitelisted` 拒启，回滚须同步摘根。
+   - **仍未证**：read-only 档零写根下 agy 的行为、内核面实际拦截（§四-4）。
 3. **网域**：`outboundTcp` 缺省＝禁远程出口、`rpcEndpoints` 缺省＝dsh 宿主回环端点。agy 必须经代理
    （Google 域直连被拦）——派发侧须在 plan 里显式放行代理回环端口（`rpcEndpoints`，归一为
    `localhost:<port>`）与出口档（`outboundTcp`，如 `host:'*'` 通配——通配档语义由派发方自担），
@@ -93,7 +108,7 @@ workspace-write，read-only 的进程照样裸跑（PRB-04 前置登记的「实
      （dsh / kimi / 派发回执 `dispatchSeatbeltProfile` 零回归）；true＝网域收口段末追加恰两行（＋一条 `;;` 段注），
      `(deny network*)` 基线与 `outboundTcp` 出口不动。`agySeatbeltInvocation` 渲染时**固定传 true**（端子内钉死、
      不进 `SeatbeltPlan`——不是派工授权面；read-only 档同样带）。仅 `localhost:*` 回环、**非对外监听**。写域不扩
-     （§四-2 口径不变：agy 运行面目录是否进写根仍由派发侧决定）。
+     （端子只取 plan 的 `writeRoots`；agy 运行面 `~/.gemini` 进 787 白名单的口径见 §四-2）。
    - **builder 会话 smoke（2026-12-08；会话自身在 seatbelt 内）——「生成 profile → sandbox-exec → agy 单回合」
      未执行**：`/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true` → exit 71 `sandbox_apply:
      Operation not permitted`；照下方命令实跑，`sandbox-exec -f <profile> -- agy …` 同样止于 exit 71（子进程未起，

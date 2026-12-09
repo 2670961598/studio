@@ -212,3 +212,33 @@ describe('task-102：worker 数据根白名单（~/.dsh、KimiCode KIMI_CODE_HOM
     expect(() => parseDaemonConfig(yaml)).toThrow(/authorization|授权|seatbelt/)
   })
 })
+
+describe('agy 写根（2026-12-09）：~/.gemini 纳入 worker 数据根白名单，不泛化', () => {
+  const base = { tier: 'workspace-write' as const, authorization: '制作人批准（测试夹具）' }
+  const agyHome = path.join(homedir(), '.gemini')
+
+  it('daemon.yaml 形态：~/.gemini 绝对路径与本公司 .AIWS/workspaces、~/.dsh 并列 → 接受', () => {
+    const cfg = parseDaemonConfig(yamlWithRoots([`${WORKROOT}/demo/.AIWS`, `${COMPANY_DIR}/workspaces`, path.join(homedir(), '.dsh'), agyHome]))
+    expect(cfg.seatbelt?.writeRoots).toEqual([`${WORKROOT}/demo/.AIWS`, `${COMPANY_DIR}/workspaces`, path.join(homedir(), '.dsh'), agyHome])
+  })
+
+  it('纯函数：~/.gemini 及其子树（antigravity-cli）通过', () => {
+    expect(checkCompanySeatbeltWriteRoots({ ...base, writeRoots: [agyHome, path.join(agyHome, 'antigravity-cli')] }, COMPANY_DIR, 'nested')).toEqual([])
+  })
+
+  it('不泛化：~/ 根、~/.gemini-* 同级名、随机目录、.. 逃逸 → not-whitelisted；拒启报文白名单文案含 ~/.gemini', () => {
+    // 随机目录落在非白名单基座 /etc 下（synthetic，不落盘）——不以 HOME/tmp 为基座：环境若把 HOME 放进基础设施白名单会假红
+    const random = `/etc/sn-agy-${process.pid}-${Date.now().toString(36)}`
+    const writeRoots = [homedir(), `${agyHome}-evil`, random, `${agyHome}/..`, `${agyHome}/../other`]
+    const rejected = checkCompanySeatbeltWriteRoots({ ...base, writeRoots }, COMPANY_DIR, 'nested')
+    expect(rejected.map((v) => v.reason)).toEqual(['not-whitelisted', 'not-whitelisted', 'not-whitelisted', 'not-whitelisted', 'not-whitelisted'])
+    expect(rejected.map((v) => v.raw)).toEqual(writeRoots)
+    expect(() => validateCompanySeatbeltWriteRoots({ ...base, writeRoots: [homedir()] }, COMPANY_DIR)).toThrow(/白名单.*~\/\.gemini/)
+  })
+
+  it('cross-company 仍拒：兄弟公司/全局根下同名 .gemini 不算 agy home', () => {
+    const decoys = ['/srv/787-work/other/.gemini', '/srv/787-work/.gemini']
+    expect(checkCompanySeatbeltWriteRoots({ ...base, writeRoots: decoys }, '/srv/787-work/demo/company', 'nested').map((v) => v.reason)).toEqual(['cross-company', 'cross-company'])
+    expect(() => validateCompanySeatbeltWriteRoots({ ...base, writeRoots: decoys }, '/srv/787-work/demo/company')).toThrow(/越出本公司根/)
+  })
+})
