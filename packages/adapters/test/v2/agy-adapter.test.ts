@@ -535,11 +535,15 @@ describe('⑦ detect / estimate / resume / AGENTS_MD / stream 单消费', () => 
 
   it('注册面 patches → argv：agent.yaml 的 model / print-timeout-sec 经 agyOptionsFromPatches 直达旗标（工厂产物已绑 seatbelt plan——同一断言的包线版见 agy-seatbelt-wrap.test.ts）', async () => {
     makeScenario({ stdout: SUCCESS_JSON, exit: 0 })
-    const a = new AgyAdapter([process.execPath, fakeAgy], agyOptionsFromPatches({ model: MODEL, 'print-timeout-sec': 900 }))
+    const a = new AgyAdapter(
+      [process.execPath, fakeAgy],
+      agyOptionsFromPatches({ model: MODEL, 'print-timeout-sec': 900, 'proxy-env': '{"HTTPS_PROXY":"http://127.0.0.1:7897"}' }),
+    )
     const { handle } = await run(a, makeBrief())
     const { argv } = readReport()
     expect(argv[argv.indexOf('--model') + 1]).toBe(MODEL)
     expect(argv[argv.indexOf('--print-timeout') + 1]).toBe('900s')
+    expect(readReport().proxyEnv['HTTPS_PROXY']).toBe('http://127.0.0.1:7897') // proxy-env patch → 子进程 env
     expect((await a.resultStats(handle)).model).toBe(MODEL)
   })
 

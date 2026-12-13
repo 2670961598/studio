@@ -4,7 +4,8 @@
  * 本文件只放**无进程、无 IO 的纯函数**：缺省命令、版本地板、子进程 env 三道闸、launch argv 组装。
  * 适配器本体（伴生状态/watchdog/kill）在 agy.ts；终稿解析与失败分类在 agy-json.ts；终态事件合成在
  * agy-terminal.ts；seatbelt 端子在 agy-seatbelt.ts。
- * 只被 agy.ts 与测试直证引用（kimi-wire.ts 同例：不进 index.ts）。
+ * 只被 agy.ts、patches.ts（`proxy-env` 键闸复用封闭枚举 assertAgyInjectKeys——枚举单一源）与测试直证引用
+ * （kimi-wire.ts 同例：不进 index.ts）。
  *
  * 依据：
  *   - task-140 实测事实单（本机 agy v1.5.18）：headless=`agy -p <任务串> --output-format json

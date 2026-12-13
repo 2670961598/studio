@@ -22,8 +22,8 @@
  *     插件 manifest）。patches 值形状文档未定义（17-§4 示例原样省略号）——按 unknown
  *     透传不解释；**家族专属例外**（cmd 同位先例，generic 层仍不解释）：dsh 家消费
  *     `agent-default-model` 声明注入 ResultStats.model（132-§6.1 单A，studio-dev-168，
- *     dshModelFromPatches）；agy 家消费 `model` / `print-timeout-sec`（task-140，
- *     agyOptionsFromPatches）。两解析落 ./patches.ts（BC-S2 尺寸阈分片），本文件 re-export。
+ *     dshModelFromPatches）；agy 家消费 `model` / `print-timeout-sec`（task-140）/ `proxy-env`（代理钉扎
+ *     配置面，JSON 对象字符串），均经 agyOptionsFromPatches。两解析落 ./patches.ts（BC-S2 尺寸阈分片），本文件 re-export。
  *   - capabilities 各键**可部分提供**（只比对提供的字段）；agents_md 词汇=contract
  *     冻结枚举（native/user_level/append_system_prompt）。
  *   - 缺 executors 段 / 空段 / yaml 语法错 / 形状错 → CONFIG_INVALID 明报（subcause
@@ -325,7 +325,7 @@ const BUILTIN_FACTORIES: Readonly<Record<ExecutorFamily, BuiltinFactory>> = {
   },
   // task-140 登记时 agy 无端子；现已照 task-104（kimi）补 seatbelt 端子：read-only 缺省照绑，
   // workspace-write 由 plan 携带授权（档位守门在 resolveSeatbeltGrant）——docs/quality/agy-seatbelt-terminal.md；
-  // patches 家族专属消费见 agyOptionsFromPatches（model / print-timeout-sec，dsh 家族专属先例同位）
+  // patches 家族专属消费见 agyOptionsFromPatches（model / print-timeout-sec / proxy-env，dsh 家族专属先例同位）
   agy: (cmd, patches, seatbelt) => {
     return new AgyAdapter(cmd, agyOptionsFromPatches(patches), seatbelt ?? DEFAULT_SEATBELT_PLAN)
   },

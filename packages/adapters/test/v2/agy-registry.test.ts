@@ -9,7 +9,9 @@
  *   ③ 闸门同款：能力镜像漂移 → cap-drift；seatbelt：agy 已补端子（docs/quality/agy-seatbelt-terminal.md）
  *      ——workspace-write 可解析（不再 seatbelt-unenforceable），非法档/未授权放宽仍解析期拒收；
  *      未证能力对齐面不波及 agy（同引用＝零改动）
- *   ④ patches 家族专属（分片 patches.ts）：agyOptionsFromPatches 形状闸；dshModelFromPatches 经
+ *   ④ patches 家族专属（分片 patches.ts）：agyOptionsFromPatches 形状闸（model / print-timeout-sec /
+ *      proxy-env：JSON 对象字符串 → proxyEnv，键闸=封闭枚举单一源，值不带口令的 http(s) URL）；
+ *      dshModelFromPatches 经
  *      agentconfig re-export 与包 index 的既有引用路径零变（同一函数引用）
  *   ⑤ ENU-88：EXECUTOR_VALUES 含 agy；选择链登记/解析与非主绑定执行器同款闸走
  *
@@ -167,6 +169,71 @@ describe('④ patches 家族专属（分片 patches.ts；既有引用路径零�
       expect(thrownBy(() => agyOptionsFromPatches({ 'print-timeout-sec': bad })).subcause, String(bad)).toBe(
         'agentconfig/agy-patch-shape',
       )
+    }
+  })
+
+  it('proxy-env：合法 JSON 对象字符串照录为 proxyEnv（四键大小写两形；NO_PROXY 是主机列表非 URL）；缺键如实缺席', () => {
+    const PROXY = 'http://127.0.0.1:7897'
+    const pinned = { HTTPS_PROXY: PROXY, HTTP_PROXY: PROXY, ALL_PROXY: PROXY, NO_PROXY: 'localhost,.internal' }
+    expect(agyOptionsFromPatches({ 'proxy-env': JSON.stringify(pinned) })).toEqual({ proxyEnv: pinned })
+    expect(agyOptionsFromPatches({ 'proxy-env': '{"https_proxy":"https://proxy.invalid","no_proxy":"*"}' })).toEqual({
+      proxyEnv: { https_proxy: 'https://proxy.invalid', no_proxy: '*' },
+    })
+    for (const value of ['localhost', '*', 'localhost,.internal,192.0.2.0/24']) {
+      expect(agyOptionsFromPatches({ 'proxy-env': JSON.stringify({ NO_PROXY: value }) }), value).toEqual({ proxyEnv: { NO_PROXY: value } })
+    }
+    expect(agyOptionsFromPatches({ model: MODEL })).toEqual({ model: MODEL }) // 不落 proxyEnv 键
+  })
+
+  it('proxy-env：非 JSON／非对象／空对象／非 string → agentconfig/agy-patch-shape', () => {
+    const bad = ['not json', '', '[]', 'null', '"x"', '{}', 7, null, { HTTPS_PROXY: 'http://127.0.0.1:7897' }]
+    for (const raw of bad) {
+      expect(thrownBy(() => agyOptionsFromPatches({ 'proxy-env': raw })).subcause, JSON.stringify(raw)).toBe('agentconfig/agy-patch-shape')
+    }
+  })
+
+  it('proxy-env：值须为不带口令的 http(s) URL；NO_PROXY 不得写成 URL／含空条目；值非 string／形状坏 → agentconfig/agy-patch-shape', () => {
+    const patch = (entry: Record<string, unknown>): Record<string, unknown> => ({ 'proxy-env': JSON.stringify(entry) })
+    const badUrl = [
+      'socks5://127.0.0.1:7897', 'ftp://127.0.0.1:7897', 'ws://127.0.0.1:7897', '127.0.0.1:7897', 'http://',
+      ' http://127.0.0.1:7897', 'http://127.0.0.1:7897\n',
+      'http://127.0.0.1:7897/path', 'http://127.0.0.1:7897?x=1', 'http://127.0.0.1:7897#f', 'http://u:p@127.0.0.1:7897',
+      7, null, {}, [],
+    ]
+    for (const value of badUrl) {
+      expect(thrownBy(() => agyOptionsFromPatches(patch({ HTTPS_PROXY: value }))).subcause, String(value)).toBe('agentconfig/agy-patch-shape')
+    }
+    for (const value of ['http://localhost', 'localhost,,x', 'a b', '']) {
+      expect(thrownBy(() => agyOptionsFromPatches(patch({ NO_PROXY: value }))).subcause, value).toBe('agentconfig/agy-patch-shape')
+    }
+  })
+
+  it('proxy-env：键闸＝封闭枚举单一源（混合大小写／宿主专属键／他家凭据键／凭据通道键 → agy/env-key-rejected）；报文只带键名不带值', () => {
+    const SECRET = 'SECRETPW'
+    const withSecret = `http://u:${SECRET}@127.0.0.1:7897`
+    const keys = ['Https_Proxy', 'HTTPS_proxy', 'HOME', 'PATH', 'NODE_OPTIONS', 'GEMINI_API_KEY', 'STUDIO_TOOLS_WKEY', '__proto__']
+    for (const key of keys) {
+      const error = thrownBy(() => agyOptionsFromPatches({ 'proxy-env': JSON.stringify({ [key]: withSecret }) }))
+      expect(error.subcause, key).toBe('agy/env-key-rejected')
+      expect(error.detail, key).toContain(key)
+      expect(error.detail).not.toContain(SECRET) // 键闸先于值闸：{"HOME":…} 报宿主专属键而非「值不是 URL」
+    }
+    const leak = thrownBy(() => agyOptionsFromPatches({ 'proxy-env': JSON.stringify({ HTTPS_PROXY: withSecret }) }))
+    expect(leak.subcause).toBe('agentconfig/agy-patch-shape') // 值闸同不带值
+    expect(leak.detail).not.toContain(SECRET)
+  })
+
+  it('proxy-env：经 agent.yaml → wireRegistry → AgyAdapter 构造（生产路径）；坏值注册期即拒；其余家不读该键', () => {
+    const yaml = (proxyEnv: string): string => `executors:\n  agy:\n    patches:\n      proxy-env: '${proxyEnv}'\n`
+    const wire = (proxyEnv: string): ReturnType<typeof createRegistry> => wireRegistry(createRegistry(), loadAgentConfig(yaml(proxyEnv)), builtinResolver)
+    expect(wire('{"HTTPS_PROXY":"http://127.0.0.1:7897"}').resolve('agy')).toBeInstanceOf(AgyAdapter)
+    expect(thrownBy(() => wire('{"HOME":"/x"}')).subcause).toBe('agy/env-key-rejected')
+    expect(thrownBy(() => wire('{"HTTPS_PROXY":"socks5://127.0.0.1:7897"}')).subcause).toBe('agentconfig/agy-patch-shape')
+    expect(thrownBy(() => wire('not json')).subcause).toBe('agentconfig/agy-patch-shape')
+    expect(dshModelFromPatches({ 'proxy-env': 'not json' })).toBeUndefined() // dsh 家族专属消费不读该键
+    // 其余家对同一 patches 照常构造（generic 层透传不解释：坏 JSON 不波及非 agy 家）
+    for (const family of ['claude', 'codex', 'kimi'] as const) {
+      expect(builtinResolver(family)?.([family], { 'proxy-env': 'not json' }), family).toHaveProperty('name', family)
     }
   })
 
