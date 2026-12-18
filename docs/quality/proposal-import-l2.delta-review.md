@@ -23,14 +23,14 @@
 
 - 已修部分：`classifyUnsafe`（`mjs:73-79`）覆盖 `approval.actor`、`triage.reviewer`、`scores[].reason`、
   `source_role`、`title/background/expected/rationale/status/date/source_report` 等；
-  `HOST_PATH_RE`（`:25`）无词边界，CJK 紧邻路径（如 `评审/Users/...`、`见/Users/...`）可命中；
+  `HOST_PATH_RE`（`:25`）无词边界，CJK 紧邻路径（如 `评审<host>/...`、`见<host>/...`）可命中；
   测试 `test.mjs:436-468` 覆盖 actor/reviewer/scores.reason/source_role/background/超长 title/actor。
 - **残留缺口（实测）**：`rejected[].detail` 仍原样回显两个未校验字段——
   ① `item.verdict`（`mjs:403`）：非 adopt 时 `detail: item.verdict`；
   ② `item.priority`（`mjs:406`）：非法 priority 时 `detail: item.priority`。
   定向探针（真实 12-18 条目改写）分别输出
-  `{"reason":"not-adopt","detail":"/Users/secret/evil"}` 与
-  `{"reason":"invalid-priority","detail":"/Users/secret/p0"}`，宿主绝对路径进入 stdout，且无长度上界。
+  `{"reason":"not-adopt","detail":"<host>/secret/evil"}` 与
+  `{"reason":"invalid-priority","detail":"<host>/secret/p0"}`，宿主绝对路径进入 stdout，且无长度上界。
   违反 doc `:46-47`「进入输出/description 的全部字段全部拒绝宿主路径并长度有界」与 MF-2 原文「等」。
 - 修复方向：detail 不回显原始值（改用固定枚举/白名单或经 `classifyUnsafe` 后脱敏），并补 verdict/priority
   的宿主路径与超长用例。
@@ -57,7 +57,7 @@
 - 12-18 回放（真实 `triage-2026-12-18.json`，L0 由 triage 元数据+原 `acceptance_criteria` 重构，同前次限制）：
   - 无 approvals：`candidates=0`，`rejected=5`（02/03 `unconfirmed`，01/04/05 `not-adopt`），`skipped=0`，无宿主路径。
   - 仅批 02/03：`candidates=2`，仅 `PROP-20261218-02/03` `would-create`，验收 5/4 条，其余三条 `not-adopt`，
-    `skipped=0`，stdout 无 `/Users/`/`/Volumes/`/`/home/` 模式。
+    `skipped=0`，stdout 无 `<host>/`/`<mount>/`/`<home>/` 模式。
 - 测试文件无 `.skip/.only/.todo`；未发现空断言。
 
 ## 6. 结论
