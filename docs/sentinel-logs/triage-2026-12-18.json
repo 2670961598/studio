@@ -1,0 +1,311 @@
+{
+  "schema_version": "proposal-review-v1",
+  "date": "2026-12-18",
+  "mode": "observe",
+  "observe": true,
+  "reviewer": "PR-1",
+  "proposalAutoCreate": false,
+  "killSwitch": false,
+  "counts": {
+    "total": 5,
+    "adopt": 2,
+    "pending-info": 3,
+    "reject": 0,
+    "skipped": 0
+  },
+  "items": [
+    {
+      "proposal_id": "PROP-20261218-01",
+      "source_role": "PLN",
+      "title": "值守恢复（升级版）",
+      "priority": "P2",
+      "risk_level": "medium",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1705/att1/deliverables/plan.md",
+      "dedupe_key": "b41e0becae11a7ebf12c434ef0430d31c3f20f1c4bd563568102066555099483",
+      "status": "pending-info",
+      "verdict": "pending-info",
+      "total_score": 8,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "对应当前 R1（制作人三流断档 70.85h、仓 0 commit），属头号结构性风险。"
+        },
+        "acceptance": {
+          "score": 1,
+          "reason": "仅有恢复或暂停方向，缺责任人/频次/判据/证据方式。"
+        },
+        "value_cost": {
+          "score": 1,
+          "reason": "收益是恢复值守可观测，但执行在制作人侧，成本与节奏未定。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "12-16/12-17 已提同类升级，属重申，可与旧项合并。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "依赖制作人侧工作流与排期，非代码依赖，需先定 owner/档位。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "不触契约/权限/凭据/安全/生产写入面。"
+        }
+      },
+      "acceptance_criteria": [],
+      "acceptance_suggestion": "A1 决议落盘（报告或 daemon_kv 只读可查）：明示「恢复晨间最低档」或「暂停值守」，含 actor/时刻/范围/复核日；A2 若恢复：连续 7 日有 ≥1 哨班 + ≥1 前沿侦察版 + 仓 commit 达约定频次，证据=报告文件列表与 git log 只读输出；A3 若暂停：告警/巡检不再把缺班误报为故障，证据=报告说明/配置只读查询。",
+      "rationale": "对齐当前 R1 且无安全面，但缺 owner/恢复或暂停二选一判据，属制作人侧工作流；先退回补料，不建单。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": false,
+        "acceptance_reason": "missing-acceptance-criteria",
+        "forced_verdict": "pending-info",
+        "forced_verdict_reason": "missing-acceptance-criteria",
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261218-02",
+      "source_role": "PLN",
+      "title": "low 档 sources 化（借 mid 样例）",
+      "priority": "P1",
+      "risk_level": "medium",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1705/att1/deliverables/plan.md",
+      "dedupe_key": "3de32d68866cafba3c5b7a04701c80b862a2110321080c5764395b3f0942b3a0",
+      "status": "pending-info",
+      "verdict": "adopt",
+      "total_score": 9,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "直击 OPS-1 占 72.8%、$53.5846/窗的失血面。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "提案已给可测锚（healthz routing.sources 出 low、OPS-1 走 deepseek 计费行、cost_daily 出 deepseek 行），补全后可直接验收。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "mid 双源经 1683 真故障闭环验证，预期月省 ≥60%，改配置成本低。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "12-13～12-17 连续重申，属高优先重复项，本轮应收敛拍板。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "依赖生产 models.yaml 审批、go-dsflash 额度/兜底与备份回滚，非契约依赖。"
+        },
+        "contract_security": {
+          "score": 1,
+          "reason": "只改路由配置，不触契约/凭据/安全边界；但影响生产路由/成本，须授权人批与灰度。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "变更前备份 models.yaml，diff 仅限 low 段 sources（主 go-dsflash、备 glm-main、price、cooldown）；证据=配置 diff 与备份记录",
+          "evidence": "配置 diff 与备份记录"
+        },
+        {
+          "id": "A2",
+          "check": "reload/生效后 healthz routing.sources 含 low 且结构合法；证据=healthz 输出",
+          "evidence": "healthz 输出"
+        },
+        {
+          "id": "A3",
+          "check": "首张 OPS-1 派发实际走 opencode-go/deepseek-v4.1-flash，work_records/cost_daily 出对应计费行",
+          "evidence": "台账只读查询"
+        },
+        {
+          "id": "A4",
+          "check": "24h 灰度 OPS-1 成本较 12-17 基线降 ≥60%，且 GATE_FAIL/ESCALATE 不上升",
+          "evidence": "cost_daily 对比"
+        },
+        {
+          "id": "A5",
+          "check": "回滚 ≤5 分钟恢复旧 low 映射并 healthz 复核",
+          "evidence": "回滚演练记录与 healthz"
+        }
+      ],
+      "acceptance_suggestion": "已补全 A1–A5；建议独立 verifier 复核并制作人/ENG-0 签收。",
+      "rationale": "止血收益大、已有可测锚，补全验收后 adopt P1；但涉及生产路由/成本，需授权、备份、灰度与回滚，不自动建单。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": false,
+        "acceptance_reason": "missing-acceptance-criteria",
+        "forced_verdict": "pending-info",
+        "forced_verdict_reason": "missing-acceptance-criteria",
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261218-03",
+      "source_role": "PLN",
+      "title": "JSON 畸形簇归因件",
+      "priority": "P2",
+      "risk_level": "medium",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1705/att1/deliverables/plan.md",
+      "dedupe_key": "a813510a862dfecf5c511a0bede93252b5c2f97c17516f13c432d9b8fe5f9c9b",
+      "status": "pending-info",
+      "verdict": "adopt",
+      "total_score": 9,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "输出层 JSON 畸形已致 4 例 GATE_FAIL（1527/1562/1568/1683），影响四要件与成本。"
+        },
+        "acceptance": {
+          "score": 1,
+          "reason": "原无结构化验收标准，但属报告类可精确定义，补全后可验收。"
+        },
+        "value_cost": {
+          "score": 1,
+          "reason": "只读分析、低成本；收益是定位模型层 vs dsh executor 层，避免重复故障。"
+        },
+        "duplication": {
+          "score": 2,
+          "reason": "4 例首次集中归因件，非既有重复提案（对应 R2）。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "需读 4 例样本/台账事件与 dsh 日志，涉及模型供应商/executor 只读会签，无强前置。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "只读报告，不改运行时/契约/凭据/权限。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "报告逐例覆盖 LOCAL-1527/1562/1568/1683，含原始错误摘要、触发工具、attempt/模型/executor 上下文与归因类别（模型层/dsh executor 层/工具 schema 或编排层/证据不足）",
+          "evidence": "归因报告文件"
+        },
+        {
+          "id": "A2",
+          "check": "给出可复现的只读查询/日志定位命令",
+          "evidence": "命令与只读输出片段"
+        },
+        {
+          "id": "A3",
+          "check": "给出 1–3 条最小后续动作（观测/提示词/适配器/另案）与 owner，不直接改代码",
+          "evidence": "报告结论章节"
+        },
+        {
+          "id": "A4",
+          "check": "报告落盘非空、过独立评审且无新增 schema/事件词",
+          "evidence": "评审记录与变更清单"
+        }
+      ],
+      "acceptance_suggestion": "已补全 A1–A4；verification_mode=report。",
+      "rationale": "低成本只读归因、样本链已备，补全验收后 adopt P2；作为只读研究单，不改运行时。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": false,
+        "acceptance_reason": "missing-acceptance-criteria",
+        "forced_verdict": "pending-info",
+        "forced_verdict_reason": "missing-acceptance-criteria",
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261218-04",
+      "source_role": "PLN",
+      "title": "债面清仓（升级版）",
+      "priority": "P2",
+      "risk_level": "medium",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1705/att1/deliverables/plan.md",
+      "dedupe_key": "b5e2fabd52736375710fab06607575dff9c23f172f07b73513afa705ceb7861a",
+      "status": "pending-info",
+      "verdict": "pending-info",
+      "total_score": 6,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "债面滞留影响池健康（1390 第 6 日、bug 池 23/最老 41 天、SENTINEL_MISSING 14）。"
+        },
+        "acceptance": {
+          "score": 0,
+          "reason": "无清单、无逐项处置口径、无验收标准，三包混装无法判完成。"
+        },
+        "value_cost": {
+          "score": 1,
+          "reason": "清仓有收益，但范围/工时/是否归档存量单未评估。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "12-16/12-17 同类重申，需收窄。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "涉及 PRIME-0/制作人/存量单归档权限，多 owner 协同。"
+        },
+        "contract_security": {
+          "score": 1,
+          "reason": "触及单据状态/归档需制作人授权；不触代码/契约/安全。"
+        }
+      },
+      "acceptance_criteria": [],
+      "acceptance_suggestion": "先拆 3 个子提案（1390 / bug 池 / SENTINEL_MISSING）：A1 输出只读债面清单（单号、状态、龄期、母单/归因）；A2 逐项处置表（保留/复现/归档/核收）与理由，归档类逐项列制作人签收；A3 执行前后计数对比、状态变更留台账/报告证据、零未授权改动；A4 设复核窗口与复发阈值；verification_mode=report，执行单另批。",
+      "rationale": "债面真实但三包捆绑、无清单/处置口径/签收人，可验收性为 0；退回拆分补料，不建单。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": false,
+        "acceptance_reason": "missing-acceptance-criteria",
+        "forced_verdict": "pending-info",
+        "forced_verdict_reason": "missing-acceptance-criteria",
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261218-05",
+      "source_role": "PLN",
+      "title": "failover 依赖披露",
+      "priority": "P2",
+      "risk_level": "medium",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1705/att1/deliverables/plan.md",
+      "dedupe_key": "aaa7037e8744695ccc6ae6e8db4ba66fb09cdfbc81cf7568bba1a0ca42ec4856",
+      "status": "pending-info",
+      "verdict": "pending-info",
+      "total_score": 9,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "对应新增 R7（mid/high 兜底同源 go-dsflash 的单点风险）。"
+        },
+        "acceptance": {
+          "score": 1,
+          "reason": "有方向（routing 面增披露告警位），缺输出形态/阈值/验收标准。"
+        },
+        "value_cost": {
+          "score": 1,
+          "reason": "只读披露/告警成本低，收益是降低隐性单点风险。"
+        },
+        "duplication": {
+          "score": 2,
+          "reason": "新债首次提出，非重复项。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "依赖 routing 配置/healthz/面板只读面；若改配置需审批。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "只读披露/告警不触契约/权限/安全；须禁止改路由兜底策略。"
+        }
+      },
+      "acceptance_criteria": [],
+      "acceptance_suggestion": "A1 定义只读披露位（healthz/日报字段），当 mid 与 high 兜底源集合重叠时输出 failover_shared_source 标记与源名；A2 同源时报告/告警可见，非同源不告警；A3 不改变实际路由/冷却/计费，不改契约/schema；A4 用 12-18 配置样本回放命中（共用 go-dsflash），证据=healthz/报告样例与只读查询；risk_level=low。",
+      "rationale": "新债 R7 值得做且无安全面，但披露形态/位置/阈值未定义；先补验收标准，退回 pending-info。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": false,
+        "acceptance_reason": "missing-acceptance-criteria",
+        "forced_verdict": "pending-info",
+        "forced_verdict_reason": "missing-acceptance-criteria",
+        "risk_keyword_flags": []
+      }
+    }
+  ],
+  "skipped_details": []
+}
