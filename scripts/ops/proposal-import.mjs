@@ -27,7 +27,8 @@ const KEY_ID_RE = /^k-[0-9a-f]{16}$/
 const APPROVAL_DOMAIN = 'studio-next/proposal-import/approval'
 const APPROVAL_VERSION = 1
 const DAILY_CAPS = Object.freeze({ P0: 1, P1: 2 })
-const LIMITS = { title: 300, background: 8000, expected: 8000, short: 128, rationale: 4000, reason: 1000, acc: 2000, date: 32, key: 64 }
+const LIMITS = { title: 300, background: 8000, expected: 8000, short: 128, rationale: 4000, reason: 1000, acc: 2000, date: 32, key: 64, detail: 120 }
+const VERDICT_DETAILS = new Set(['pending-info', 'reject'])
 const USAGE = `用法：node scripts/ops/proposal-import.mjs --triage <triage.json> --l0 <l0.jsonl>
         [--approvals <approvals.json>] [--seen <file>] [--company <name>] [--out <file>] [--kill-switch]
   --triage <file>     L1 triage-<date>.json（schema_version=proposal-review-v1）
@@ -78,6 +79,7 @@ const classifyUnsafe = (fields) => {
   }
   return null
 }
+const safeDetail = (d) => typeof d !== 'string' ? 'missing' : hasHostPath(d) ? 'host-path-detected' : d.length > LIMITS.detail ? `${d.slice(0, LIMITS.detail - 3)}...` : d
 export function approvalSigningString(a) {
   return `${APPROVAL_DOMAIN}/v${APPROVAL_VERSION}\n${canonicalJson({
     actor: typeof a.actor === 'string' ? a.actor.trim() : a.actor,
@@ -375,7 +377,7 @@ function analyze({ triage, l0Text, approvalsText, seenText, company }) {
   for (let i = 0; i < approvalEntries.length; i += 1) {
     const a = approvalEntries[i]
     if (!isObj(a) || typeof a.proposal_id !== 'string' || !PROP_ID_RE.test(a.proposal_id)) {
-      rejected.push({ proposal_id: null, reason: 'invalid-approval-entry', detail: `index=${i}` })
+      rejected.push({ proposal_id: null, reason: 'invalid-approval-entry', detail: safeDetail(`index=${i}`) })
       continue
     }
     if (approvalByPid.has(a.proposal_id)) approvalConflicts.add(a.proposal_id)
@@ -400,10 +402,10 @@ function analyze({ triage, l0Text, approvalsText, seenText, company }) {
     const items = byPid.get(pid)
     if (items.length > 1) { reject({ proposal_id: pid, reason: 'duplicate-proposal-id' }); rejectedPidSet.add(pid); continue }
     const item = items[0]
-    if (item.verdict !== 'adopt') { reject({ proposal_id: pid, reason: 'not-adopt', detail: typeof item.verdict === 'string' ? item.verdict : 'missing-verdict' }); rejectedPidSet.add(pid); continue }
+    if (item.verdict !== 'adopt') { reject({ proposal_id: pid, reason: 'not-adopt', detail: safeDetail(!nonEmptyStr(item.verdict) ? 'missing-verdict' : VERDICT_DETAILS.has(item.verdict) ? item.verdict : classifyUnsafe([[item.verdict, LIMITS.short]]) ?? 'invalid-verdict') }); rejectedPidSet.add(pid); continue }
     if (!nonEmptyStr(item.rationale)) { reject({ proposal_id: pid, reason: 'missing-review-rationale' }); rejectedPidSet.add(pid); continue }
     if (typeof item.priority !== 'string' || !PRIORITY_ANY_RE.test(item.priority) || !ADOPT_PRIORITIES.has(item.priority)) {
-      reject({ proposal_id: pid, reason: 'invalid-priority', detail: typeof item.priority === 'string' ? item.priority : 'missing' }); rejectedPidSet.add(pid); continue
+      reject({ proposal_id: pid, reason: 'invalid-priority', detail: safeDetail(classifyUnsafe([[item.priority, LIMITS.short]]) ?? (typeof item.priority === 'string' ? 'invalid-priority' : 'missing')) }); rejectedPidSet.add(pid); continue
     }
     if (typeof item.dedupe_key !== 'string' || !HEX64_RE.test(item.dedupe_key)) {
       reject({ proposal_id: pid, reason: 'invalid-dedupe-key' }); rejectedPidSet.add(pid); continue
@@ -465,7 +467,7 @@ function analyze({ triage, l0Text, approvalsText, seenText, company }) {
     }
     const acc = mergeAcceptance(rec.acceptance_criteria, item.acceptance_criteria)
     if (acc.problems.length > 0) {
-      reject({ proposal_id: pid, reason: 'invalid-acceptance-criteria', detail: acc.problems.slice(0, 4).join(',') }); rejectedPidSet.add(pid); continue
+      reject({ proposal_id: pid, reason: 'invalid-acceptance-criteria', detail: safeDetail(acc.problems.slice(0, 4).join(',')) }); rejectedPidSet.add(pid); continue
     }
     if (acc.merged.length === 0) {
       reject({ proposal_id: pid, reason: 'missing-acceptance-criteria' }); rejectedPidSet.add(pid); continue

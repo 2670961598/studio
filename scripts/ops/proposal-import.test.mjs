@@ -467,6 +467,45 @@ test('全字段宿主路径拒绝+长度有界（含 CJK 邻接、actor/reviewer
   expectReason(longActor.l0.proposal_id, 'field-too-long')(runOne(longActor, { approvalOver: { extra: { actor: '甲'.repeat(129) } } }))
 })
 
+test('rejected[].detail 安全化：verdict/priority/其它不回显原文且有 120 上限', () => withTemp((dir) => {
+  const longMarker = '长'.repeat(300)
+  const cases = [
+    ['PROP-20261218-50', { verdict: HOST }, 'not-adopt', 'host-path-detected'],
+    ['PROP-20261218-51', { verdict: longMarker }, 'not-adopt', 'field-too-long'],
+    ['PROP-20261218-52', { priority: HOST }, 'invalid-priority', 'host-path-detected'],
+    ['PROP-20261218-53', { priority: longMarker }, 'invalid-priority', 'field-too-long'],
+    ['PROP-20261218-54', { reviewCriteria: [{ id: 'A1', check: HOST, evidence: '证据' }] }, 'invalid-acceptance-criteria', 'review:0:host-path'],
+  ]
+  for (const [pid, over, reason, detail] of cases) {
+    const c = baseCase({ proposal_id: pid, ...over })
+    const d = mkdtempSync(path.join(os.tmpdir(), 'proposal-import-detail-'))
+    try {
+      const approvals = pid === 'PROP-20261218-54'
+        ? [approvalFor(c, { mergedCriteria: [] }), { proposal_id: HOST }]
+        : [approvalFor(c)]
+      const f = makeFixture(d, { cases: [c], approvals })
+      const res = runCli(['--triage', f.triage, '--l0', f.l0, '--approvals', f.approvals], { cwd: d })
+      assert.equal(res.status, 0, res.stderr)
+      assert.ok(!res.stdout.includes(HOST), 'host path must not leak to stdout')
+      assert.ok(!res.stdout.includes(longMarker.slice(0, 131)), 'overlong raw value must not leak')
+      const out = JSON.parse(res.stdout)
+      assert.equal(out.counts.candidates, 0)
+      const r = out.rejected.find((x) => x.proposal_id === pid && x.reason === reason)
+      assert.ok(r, `missing reject ${reason}`)
+      assert.equal(r.detail, detail)
+      for (const x of out.rejected) {
+        if (x.detail !== undefined) {
+          assert.equal(typeof x.detail, 'string')
+          assert.ok(x.detail.length <= 120, `detail too long: ${x.detail.length}`)
+        }
+      }
+      if (pid === 'PROP-20261218-54') {
+        assert.equal(out.rejected.find((x) => x.reason === 'invalid-approval-entry')?.detail, 'index=1')
+      }
+    } finally { rmSync(d, { recursive: true, force: true }) }
+  }
+}))
+
 test('未知/真值 kill 态 fail-closed；日帽与按优先级计数输出', () => withTemp((dir) => {
   const c = baseCase({ proposal_id: 'PROP-20261218-37' })
   const outFile = path.join(dir, 'out.json')
