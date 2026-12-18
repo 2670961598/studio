@@ -12,7 +12,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, ut
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { dedupeKey, normalizeKeyPart, parseReportText, run } from './proposal-capture.mjs'
+import { dedupeKey, normalizeKeyPart, parseReportText, run, sourceRoleOf } from './proposal-capture.mjs'
 
 const SCRIPT = fileURLToPath(import.meta.url).replace(/\.test\.mjs$/, '.mjs')
 const DAY = 86400000
@@ -112,14 +112,15 @@ const cli = (args) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding:
 const tmpLeft = (dir) => readdirSync(dir).filter((f) => f.includes('.tmp-'))
 
 test('parseReportText：12-18 形态——回执表不提取；合法/缺验收/坏验收；建议切分', () => {
-  const r = parseReportText(PLAN_A)
+  const r = parseReportText(PLAN_A, '.AIWS/departments/研发部/PLN-1/tickets/DEMO-2001/att1/deliverables/plan.md')
   assert.equal(r.found, 3, '只取「今日提案」段 3 条；回执表与正文编号不提取')
   assert.deepEqual(r.skipped, [])
-  assert.deepEqual(r.entries.map((e) => [e.line, e.proposal_id, e.title, e.priority, e.status]), [
-    [9, 'PROP-20261218-01', '合法提案', 'P2', 'collected'],
-    [14, 'PROP-20261218-02', '缺验收项', 'P2', 'pending-info'],
-    [16, 'PROP-20261218-03', '坏验收项', 'P2', 'pending-info'],
+  assert.deepEqual(r.entries.map((e) => [e.line, e.proposal_id, e.title, e.priority, e.risk_level, e.status]), [
+    [9, 'PROP-20261218-01', '合法提案', 'P2', 'medium', 'collected'],
+    [14, 'PROP-20261218-02', '缺验收项', 'P2', 'medium', 'pending-info'],
+    [16, 'PROP-20261218-03', '坏验收项', 'P2', 'medium', 'pending-info'],
   ])
+  assert.ok(r.entries.every((e) => e.source_role === 'PLN'), '由 PLN-1 路径推导 source_role=PLN')
   assert.deepEqual(r.entries[0].acceptance_criteria, [
     { id: 'A1', check: '运行 exit=0', evidence: '命令输出' },
     { id: 'A2', check: '输出非空', evidence: '文件' },
@@ -137,9 +138,9 @@ test('parseReportText：12-18 形态——回执表不提取；合法/缺验收/
 test('parseReportText：历史段头基号 + 内嵌行验收 + P0/P1 优先级', () => {
   const r = parseReportText(PLAN_B)
   assert.equal(r.found, 2)
-  assert.deepEqual(r.entries.map((e) => [e.proposal_id, e.title, e.priority, e.status]), [
-    ['PROP-20261216-01', '低档接通改写', 'P0', 'pending-info'],
-    ['PROP-20261216-02', 'inline 验收提案', 'P1', 'collected'],
+  assert.deepEqual(r.entries.map((e) => [e.proposal_id, e.title, e.priority, e.risk_level, e.status]), [
+    ['PROP-20261216-01', '低档接通改写', 'P0', 'high', 'pending-info'],
+    ['PROP-20261216-02', 'inline 验收提案', 'P1', 'high', 'collected'],
   ])
   assert.deepEqual(r.entries[1].acceptance_criteria, [{ id: 'B1', check: '检查项可测', evidence: '证据文件' }])
   assert.equal(r.entries[1].background, '正文二。')
@@ -177,7 +178,9 @@ test('CLI：JSONL 输出、确定性同字节、源只读、无宿主绝对路�
   assert.equal(a.stderr, b.stderr)
   const lines = a.stdout.trim().split('\n').map((l) => JSON.parse(l))
   assert.equal(lines.length, 5, '3 + 2 条')
-  assert.deepEqual(Object.keys(lines[0]), ['proposal_id', 'title', 'background', 'expected', 'acceptance_criteria', 'priority', 'source_report', 'dedupe_key', 'status'])
+  assert.deepEqual(Object.keys(lines[0]), ['proposal_id', 'source_role', 'title', 'background', 'expected', 'acceptance_criteria', 'priority', 'risk_level', 'source_report', 'dedupe_key', 'status'])
+  assert.ok(lines.every((l) => l.source_role === 'PLN'))
+  assert.ok(lines.every((l) => ['low', 'medium', 'high'].includes(l.risk_level)))
   assert.deepEqual(lines.map((l) => l.proposal_id), ['PROP-20261218-01', 'PROP-20261218-02', 'PROP-20261218-03', 'PROP-20261216-01', 'PROP-20261216-02'], '报告按相对路径排序')
   assert.ok(lines.every((l) => l.source_report.startsWith('.AIWS/departments/')))
   assert.ok(lines.every((l) => /^[0-9a-f]{64}$/.test(l.dedupe_key)))
@@ -298,4 +301,56 @@ test('CLI：用法错误 exit 2；--help exit 0；run() 可注入 IO', (t) => {
   assert.equal(run(['--root', company], io), 0)
   assert.equal(out.trim().split('\n').length, 3)
   assert.equal(err, '')
+})
+
+
+const PLAN_C = [
+  '# plan · DEMO-2008 att1',
+  '',
+  '## 四、今日提案（PROP-20261218-xx）',
+  '1. **PROP-20261218-21 文档小修**：正文。建议：改文案。',
+  '2. **PROP-20261218-22 配置调整**：涉及生产部署。建议：改配置。',
+  '3. **PROP-20261218-23 低风险显式件**：正文。建议：只读。',
+  '   risk_level: low',
+  '4. **PROP-20261218-24 契约补充**：新增权限说明。建议：写文档。',
+  '| PROP-20261218-25 | 表格提案 | 表格正文。建议：表格做法。 |',
+].join('\n') + '\n'
+
+test('新字段：source_role 路径规则、P3 保留、risk_level 规则与表格行', () => {
+  assert.equal(sourceRoleOf('.AIWS/departments/研发部/PLN-1/tickets/X/att1/deliverables/plan.md'), 'PLN')
+  assert.equal(sourceRoleOf('.AIWS/departments/研发部/INT-1/tickets/X/att1/deliverables/plan.md'), 'INT')
+  assert.equal(sourceRoleOf('.AIWS/departments/研发部/arch/tickets/X/att1/deliverables/plan.md'), 'ARCH')
+  assert.equal(sourceRoleOf('.AIWS/departments/研发部/ENG-0/tickets/X/att1/deliverables/plan.md'), 'ENG')
+  assert.equal(sourceRoleOf('.AIWS/departments/研发部/other/tickets/X/att1/deliverables/plan.md'), 'unknown')
+  const r = parseReportText(PLAN_C, '.AIWS/departments/研发部/INT-1/tickets/DEMO-2008/att1/deliverables/plan.md')
+  assert.equal(r.found, 5)
+  assert.deepEqual(r.entries.map((e) => [e.proposal_id, e.priority, e.risk_level, e.source_role]), [
+    ['PROP-20261218-21', 'P2', 'medium', 'INT'],
+    ['PROP-20261218-22', 'P2', 'high', 'INT'],
+    ['PROP-20261218-23', 'P2', 'low', 'INT'],
+    ['PROP-20261218-24', 'P2', 'high', 'INT'],
+    ['PROP-20261218-25', 'P2', 'medium', 'INT'],
+  ])
+  const p3 = parseReportText('## 今日提案（PROP-20261218-xx）\n- **PROP-20261218-30（P3）小项**：正文。建议：做。\n')
+  assert.equal(p3.entries[0].priority, 'P3', 'P3 不得静默并入 P2')
+  assert.equal(p3.entries[0].risk_level, 'low', 'P3 且无高危关键词 → low')
+  const kw = parseReportText('## 今日提案（PROP-20261218-xx）\n- **PROP-20261218-31（P3）预算调整**：P3 小文本。建议：改预算。\n')
+  assert.equal(kw.entries[0].priority, 'P3')
+  assert.equal(kw.entries[0].risk_level, 'high', '命中预算关键词 → high')
+  assert.equal(r.entries[4].title, '表格提案')
+  assert.equal(r.entries[4].background, '表格正文。')
+  assert.equal(r.entries[4].expected, '表格做法。')
+})
+
+test('CLI：--report 在公司目录外时拒绝并留痕，不泄漏宿主路径', (t) => {
+  const { dir, company } = makeCompany(t)
+  const outside = path.join(dir, 'outside-plan.md')
+  writeFileSync(outside, '## 今日提案（PROP-20261218-xx）\n- **PROP-20261218-40 外部件**：正文。\n')
+  const r = cli(['--root', company, '--report', outside, '--json'])
+  assert.equal(r.status, 0, r.stderr)
+  const s = JSON.parse(r.stdout)
+  assert.deepEqual([s.found, s.parsed, s.pending, s.skipped], [0, 0, 0, 1])
+  assert.equal(s.skipped_details[0].reason, '报告不在公司目录内')
+  assert.ok(!r.stdout.includes(dir), 'stdout 不含宿主绝对路径')
+  assert.ok(!r.stderr.includes(dir), 'stderr 不含宿主绝对路径')
 })

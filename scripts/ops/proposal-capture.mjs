@@ -4,7 +4,8 @@
  *
  * 规则唯一源 = docs/quality/proposal-format.md（冲突以文档为准，停手改文档）。
  *   - 只读扫描 <companyDir> 下 .AIWS 的 tickets/<票>/att<N>/deliverables/plan.md（或 --report 指定单文件）；
- *   - 解析「今日提案」段的 PROP-YYYYMMDD-NN 条目；缺/坏 acceptance_criteria → status=pending-info（不丢弃）；
+ *   - 解析「今日提案」段的 PROP-YYYYMMDD-NN 条目；补 source_role/risk_level，priority 保留 P0–P3；
+ *   - 缺/坏 acceptance_criteria → status=pending-info（不丢弃）；坏块/坏文件/公司目录外报告 → skipped 留痕；
  *   - 输出冻结字段 JSONL 到 stdout；--json 输出汇总（found/parsed/pending/skipped）；--out 才原子写指定文件；
  *   - 确定性：报告按相对路径排序、条目按文件序、固定键序；不含时间戳/宿主绝对路径；
  *   - 不做：不建单/不改单/不写源/不碰平台台账/schema/事件词。
@@ -245,12 +246,37 @@ function stripAcceptance(text) {
   return out.join('\n')
 }
 
+const ROLE_RE = /^(PLN|INT|ENG|ARCH|QA|OPS|PR|RV)(?:[-_]\d+)?$/i
+
+/** 来源角色：按 source_report 路径段首个已知角色目录推导；未知 → unknown（docs §2）。 */
+export function sourceRoleOf(sourceReport) {
+  for (const seg of String(sourceReport ?? '').split('/')) {
+    const m = ROLE_RE.exec(seg.trim())
+    if (m) return m[1].toUpperCase()
+  }
+  return 'unknown'
+}
+
 function priorityOf(head, fullText) {
   const label = /(?:优先级|priority)\s*[:：]\s*P([0-3])/i.exec(fullText)
-  if (label && Number(label[1]) <= 2) return `P${label[1]}`
+  if (label) return `P${label[1]}`
   const paren = /[（(\[【]\s*P([0-3])\s*[）)\]】]/i.exec(head)
-  if (paren && Number(paren[1]) <= 2) return `P${paren[1]}`
-  return 'P2' // 冻结默认：最低档；显式 P3/未标注均归 P2（见 docs §3）
+  if (paren) return `P${paren[1]}`
+  return 'P2' // 冻结默认；显式 P0–P3 均保留（见 docs §3）
+}
+
+const HIGH_RISK_RE = /契约|权限|凭据|凭证|密钥|合同|部署|发布|上线|预算|\bcontract\b|\bpermission\b|\bcredential\b|\bsecret\b|\bdeploy\b|\brelease\b|\bbudget\b/i
+
+/** 风险等级：显式 high/关键词命中→high；否则显式 medium/low；否则 P0/P1→high、P2→medium、P3→low；缺省 medium（docs §3）。 */
+function riskLevelOf(fullText, priority) {
+  const en = /risk_level\s*[:：]\s*(low|medium|high)/i.exec(fullText)
+  const zh = /风险(?:等级)?\s*[:：]\s*(低|中|高)/.exec(fullText)
+  const explicit = en ? en[1].toLowerCase() : (zh ? ({ 低: 'low', 中: 'medium', 高: 'high' })[zh[1]] : null)
+  if (explicit === 'high' || HIGH_RISK_RE.test(fullText)) return 'high'
+  if (explicit) return explicit
+  if (priority === 'P0' || priority === 'P1') return 'high'
+  if (priority === 'P3') return 'low'
+  return 'medium'
 }
 
 function cleanTitle(head, usedBase) {
@@ -293,6 +319,7 @@ function parseBlock(block) {
   }
   if (!title) return { ok: false, reason: 'missing-title' }
   const priority = priorityOf(head, fullText)
+  const risk_level = riskLevelOf(fullText, priority)
   const body = squash(stripAcceptance(bodyRaw))
   const idx = body.search(/建议\s*[：:]?/)
   let background, expected
@@ -314,6 +341,7 @@ function parseBlock(block) {
       expected,
       acceptance_criteria: ev.ok ? ev.criteria : [],
       priority,
+      risk_level,
       status: ev.ok ? 'collected' : 'pending-info',
       pendingReason: ev.ok ? null : ev.reason,
     },
@@ -321,12 +349,13 @@ function parseBlock(block) {
 }
 
 /** 解析单份 plan.md 文本 → { blocks, entries, skipped }（纯函数；不做跨文件去重）。 */
-export function parseReportText(text) {
+export function parseReportText(text, sourceReport = '') {
   const blocks = splitBlocks(text)
+  const source_role = sourceRoleOf(sourceReport)
   const entries = [], skipped = []
   for (const b of blocks) {
     const r = parseBlock(b)
-    if (r.ok) entries.push(r.entry)
+    if (r.ok) entries.push({ ...r.entry, source_role })
     else skipped.push({ line: b.startLine, reason: r.reason })
   }
   return { found: blocks.length, entries, skipped }
@@ -443,9 +472,16 @@ export function run(argv, io = { stdout: process.stdout, stderr: process.stderr 
     const cutoff = opts.sinceDays ? cutoffOf(opts.sinceDays) : null
     const skippedDetails = []
     const reports = []
-    const candidates = opts.reports.length
-      ? [...new Set(opts.reports)].map((abs) => ({ abs, rel: relPosix(companyRoot, abs) }))
-      : findPlanFiles(aiws).map((abs) => ({ abs, rel: relPosix(companyRoot, abs) }))
+    const rawFiles = opts.reports.length ? [...new Set(opts.reports)] : findPlanFiles(aiws)
+    const candidates = []
+    for (const abs of rawFiles) {
+      const rel = relPosix(companyRoot, abs)
+      if (rel === '..' || rel.startsWith('../') || path.isAbsolute(rel)) {
+        skippedDetails.push({ file: '（公司目录外）', line: 0, reason: '报告不在公司目录内' })
+        continue
+      }
+      candidates.push({ abs, rel })
+    }
     candidates.sort((a, b) => a.rel.localeCompare(b.rel))
     for (const c of candidates) {
       let st
@@ -464,7 +500,7 @@ export function run(argv, io = { stdout: process.stdout, stderr: process.stderr 
     const records = [], pendingDetails = [], seenKeys = new Set(), seenIds = new Set()
     let found = 0
     for (const rep of reports) {
-      const parsed = parseReportText(rep.text)
+      const parsed = parseReportText(rep.text, rep.rel)
       found += parsed.found
       for (const s of parsed.skipped) skippedDetails.push({ file: rep.rel, line: s.line, reason: s.reason })
       for (const ent of parsed.entries) {
@@ -474,11 +510,13 @@ export function run(argv, io = { stdout: process.stdout, stderr: process.stderr 
         seenKeys.add(key); seenIds.add(ent.proposal_id)
         records.push({
           proposal_id: ent.proposal_id,
+          source_role: ent.source_role,
           title: ent.title,
           background: ent.background,
           expected: ent.expected,
           acceptance_criteria: ent.acceptance_criteria,
           priority: ent.priority,
+          risk_level: ent.risk_level,
           source_report: rep.rel,
           dedupe_key: key,
           status: ent.status,
