@@ -6,6 +6,7 @@
 import type { FlowPlatform } from '@studio-next/contract'
 import type { Ledger } from '@studio-next/store'
 import { createProposalImportFace } from './consumer.ts'
+import { resolveProposalImportApprovalKeys } from './approval-keys.ts'
 import type { ProposalApprovalKey, ProposalImportFace, ProposalImportStore, ProposalImportSwitches } from './types.ts'
 
 export interface WireProposalImportParams {
@@ -78,7 +79,7 @@ export interface ServeProposalImportConfigLike {
   companyDir?: string
   company: string
   proposalProgram: { enabled: boolean; l2: boolean }
-  proposalImport: { enabled: boolean; p0DailyCap: number; p1DailyCap: number; requestFile: string; approvalsFile: string }
+  proposalImport: { enabled: boolean; p0DailyCap: number; p1DailyCap: number; requestFile: string; approvalsFile: string; approvalKeysFile?: string }
   proposalAutoCreate: boolean
 }
 
@@ -91,12 +92,22 @@ export function wireProposalImportFromServe(p: {
   makeId: (ts: number) => string
   log: (line: string) => void
   approvalKeys?: readonly ProposalApprovalKey[]
+  env?: Record<string, string | undefined>
   people: () => ReadonlyArray<{ id: string }>
   auditActor: string
   auditDeptFallback: string
   writeMode?: { assertWritable(op: string): unknown; assertEventAllowed(name: string): void }
 }): ProposalImportFace | undefined {
   const c = p.config
+  const enabled = c.proposalProgram.enabled && c.proposalProgram.l2 && c.proposalImport.enabled && c.proposalAutoCreate === false
+  const approvalKeys = resolveProposalImportApprovalKeys({
+    enabled,
+    rootDir: c.rootDir,
+    log: p.log,
+    ...(p.approvalKeys !== undefined ? { injected: p.approvalKeys } : {}),
+    ...(c.proposalImport.approvalKeysFile !== undefined ? { configuredFile: c.proposalImport.approvalKeysFile } : {}),
+    ...(p.env !== undefined ? { env: p.env } : {}),
+  })
   return wireProposalImportFace({
     switches: {
       programEnabled: c.proposalProgram.enabled,
@@ -112,7 +123,7 @@ export function wireProposalImportFromServe(p: {
     clock: p.clock,
     makeId: p.makeId,
     log: p.log,
-    ...(p.approvalKeys !== undefined ? { approvalKeys: p.approvalKeys } : {}),
+    ...(approvalKeys !== undefined ? { approvalKeys } : {}),
     people: p.people,
     auditActor: p.auditActor,
     auditDeptFallback: p.auditDeptFallback,

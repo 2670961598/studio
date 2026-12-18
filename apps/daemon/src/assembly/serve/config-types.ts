@@ -25,6 +25,8 @@ export interface ProposalImportServeConfig {
   p1DailyCap: number
   requestFile: string
   approvalsFile: string
+  /** 受控审批密钥文件路径（可选；相对 rootDir 或绝对路径；env STUDIO_PROPOSAL_IMPORT_APPROVAL_KEYS_FILE 覆盖） */
+  approvalKeysFile?: string
 }
 
 /** 提案程序总闸/L2 子闸（缺省关；L2 消费仅在 program.enabled && l2 && import.enabled && proposalAutoCreate=false 时动作） */

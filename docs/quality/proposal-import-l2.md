@@ -196,7 +196,8 @@ report/plan.md ─(L0 capture)→ collected
 | serve 装配适配（Ledger→最小 store；默认关返回 undefined） | `apps/daemon/src/control/proposal-import/serve-wire.ts` |
 | 配置缺省/解析（点号扁平键；缺省全关） | `apps/daemon/src/assembly/serve/config-types.ts`、`config.ts` |
 | 拍边界接线（`proposalImport?.check()`；运行时密钥表注入 opts） | `apps/daemon/src/assembly/serve/runtime.ts`、`run.ts`、`runtime-types.ts` |
-| 测试（16 例） | `apps/daemon/test/v2/control/proposal-import.test.ts` |
+| 审批密钥受控文件装载（lstat/属主/禁组其他写/格式校验；默认关零读取；开闸缺失=fail-closed 拒启） | `apps/daemon/src/control/proposal-import/approval-keys.ts`、`serve-wire.ts` |
+| 测试（25 例） | `apps/daemon/test/v2/control/proposal-import.test.ts`（18 例）、`proposal-import-wiring.test.ts`（7 例） |
 
 ### 8.2 配置键（daemon.yaml 全景；缺省=关；密钥/名单不入 yaml）
 
@@ -209,11 +210,27 @@ report/plan.md ─(L0 capture)→ collected
 | `proposalImport.p0DailyCap` / `proposalImport.p1DailyCap` | int 0..100 | `1` / `2` | 人工建单日帽（可调小/0 禁止） |
 | `proposalImport.requestFile` | 安全文件名 | `proposal-import.request.json` | `<rootDir>/control/` 下请求文件名（不得含路径/`..`） |
 | `proposalImport.approvalsFile` | 安全文件名 | `proposal-import.approvals.json` | `<companyDir>/control/` 下审批文件名（固定审批路径默认值） |
+| `proposalImport.approvalKeysFile` | 路径 | （无） | **受控审批密钥文件**路径（绝对路径或相对 `rootDir`）；只放 keyId/secret/actor/role/expiresAt，密钥本体不入仓/日志；env `STUDIO_PROPOSAL_IMPORT_APPROVAL_KEYS_FILE` 可覆盖此键 |
 
-**运行时注入（非 yaml）**：`runServe(..., { proposalImportApprovalKeys })` / `buildServeRuntime` opts 注入
-`ProposalApprovalKey[] = { keyId, secret, actor, role: 'lead'|'producer', expiresAt? }`；密钥仅由受控秘密源运行时注入，
-不入仓/公司目录/日志/输出；未注入=空表，审批验签 fail-closed（`missing-approval-key`）。审批 `signers[]` 必须与
-运行时密钥表同 actor/role/key_id 一致，且 actor 必须在公司名册 `people[].id`（`approval-actor-not-in-roster`）。
+**审批密钥受控源（非 yaml 密钥本体）**：受控密钥文件须为常规文件（非符号链接）、属主=daemon 运行用户、禁组/其他写
+（0600；与审批文件同级 lstat 校验）、大小 ≤64KiB；JSON 形状：
+
+```json
+{
+  "schema_version": "proposal-import-approval-keys-v1",
+  "keys": [
+    { "keyId": "k-0123456789abcdef", "secret": "<32+ 字节随机密钥>", "actor": "PRODUCER-0", "role": "producer", "expiresAt": 1790000000000 }
+  ]
+}
+```
+
+解析优先级：编程注入 `runServe(..., { proposalImportApprovalKeys })` / `buildServeRuntime` opts ＞ env
+`STUDIO_PROPOSAL_IMPORT_APPROVAL_KEYS_FILE` ＞ yaml `proposalImport.approvalKeysFile`。**默认关时零文件读取/零日志**；
+四重开关全开（`proposalAutoCreate=false`）但未注入密钥、文件缺失/格式坏/权限过宽/属主不符/符号链接时，
+装配期 `CONFIG_INVALID/proposal-import-approval-keys-*` **拒启**（fail-closed，不静默降级为空表）；错误与日志只报
+原因/把数，不含密钥、keyId 或宿主路径。`ProposalApprovalKey = { keyId, secret, actor, role: 'lead'|'producer', expiresAt? }`；
+审批 `signers[]` 必须与运行时密钥表同 actor/role/key_id 一致，且 actor 必须在公司名册 `people[].id`
+（`approval-actor-not-in-roster`）。
 
 ### 8.3 请求文件形状（ops 输入约定）
 
@@ -239,10 +256,13 @@ report/plan.md ─(L0 capture)→ collected
 ### 8.4 启用前检查单（全部满足才可申请启用；本单不执行）
 
 - [ ] 制作人书面批准首次启用 L2 与首张单（§6 批复点②③）。
-- [ ] 受控秘密源生成审批 HMAC 密钥（独立于 API hooks `signingSecret`），经 `proposalImportApprovalKeys` 运行时注入；
-      名单 `signers[]`（actor/role/key_id）与运行时密钥表、公司名册三方一致；轮换/宽限期（`expiresAt`）已演练。
+- [ ] 受控秘密源生成审批 HMAC 密钥（独立于 API hooks `signingSecret`），写入 0600 受控密钥文件（属主=daemon，
+      禁组/其他写），经 env `STUDIO_PROPOSAL_IMPORT_APPROVAL_KEYS_FILE` 或 yaml `proposalImport.approvalKeysFile`
+      （或编程注入 `proposalImportApprovalKeys`）接线；名单 `signers[]`（actor/role/key_id）与运行时密钥表、
+      公司名册三方一致；轮换/宽限期（`expiresAt`）已演练；开启但缺密钥/文件坏须启动拒启（fail-closed）。
 - [ ] 审批文件位于 `<companyDir>/control/proposal-import.approvals.json`，属主=daemon 运行用户，权限 `0600`（禁组/其他写）。
-- [ ] 已跑通：新测试 16 例、`vitest.v2.config.ts` 相关测试、`tsc --noEmit`、`node scripts/guards/boundaries.mjs`、
+- [ ] 已跑通：新测试 25 例（`proposal-import.test.ts` 18 例 + `proposal-import-wiring.test.ts` 7 例）、
+      `vitest.v2.config.ts` 相关测试、`tsc --noEmit`、`node scripts/guards/boundaries.mjs`、
       `node scripts/ops/precommit-gate.mjs` 全部 exit 0。
 - [ ] `daemon_kv proposal.kill` 未置位且语义演练（未知态 fail-closed）；`proposalAutoCreate` 确认为 `false`。
 - [ ] 生产 yaml 启用键变更走单独批准单（本单只改代码/测试/文档，不动生产 yaml）。

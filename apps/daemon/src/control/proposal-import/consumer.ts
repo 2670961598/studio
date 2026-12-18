@@ -39,6 +39,11 @@ function dayOf(epochMs: number): string {
   return new Date(epochMs).toISOString().slice(0, 10)
 }
 
+function descriptionHasProposalId(description: string, proposalId: string): boolean {
+  const target = `- proposal_id: ${proposalId}`
+  return description.split(/\r?\n/).some((line) => line.trim() === target)
+}
+
 function sanitizeNotePart(value: string): string {
   return value.replaceAll(';', '；').replaceAll('\n', ' ').replaceAll('\r', ' ').slice(0, 128)
 }
@@ -267,7 +272,7 @@ export function createProposalImportFace(deps: ProposalImportDeps): ProposalImpo
       if (typeof deps.platform.issues.list === 'function') {
         try {
           const issues = await deps.platform.issues.list({})
-          const dup = issues.find((issue) => typeof issue.description === 'string' && issue.description.includes(`- proposal_id: ${candidate.proposal_id}`))
+          const dup = issues.find((issue) => typeof issue.description === 'string' && descriptionHasProposalId(issue.description, candidate.proposal_id))
           if (dup !== undefined) {
             const decidedAt = new Date(now).toISOString()
             const indexValue = JSON.stringify({

@@ -61,6 +61,8 @@ interface CaseOver {
   noApprovalsFile?: boolean
   people?: Array<{ id: string }>
   id?: string
+  pid?: string
+  listIssues?: IssueRecord[]
 }
 
 function makeFixture(over: CaseOver = {}) {
@@ -71,7 +73,7 @@ function makeFixture(over: CaseOver = {}) {
   mkdirSync(path.join(rootDir, 'control'), { recursive: true })
   mkdirSync(path.join(companyDir, 'control'), { recursive: true })
   mkdirSync(path.join(companyDir, 'reports', 'proposals'), { recursive: true })
-  const pid = PID
+  const pid = over.pid ?? PID
   const title = TITLE
   const priority = over.priority ?? 'P0'
   const l0 = {
@@ -147,7 +149,7 @@ function makeFixture(over: CaseOver = {}) {
   const platform = {
     issues: {
       create: (input: IssueCreate) => createImpl(input),
-      list: async () => [] as IssueRecord[],
+      list: async () => over.listIssues ?? ([] as IssueRecord[]),
     },
   } as unknown as FlowPlatform
   const kv = new Map<string, string>(Object.entries(over.kv ?? {}))
@@ -323,6 +325,33 @@ describe('L2 消费前置条件 fail-closed', () => {
     const second = await f.face.check()
     expect(second).toMatchObject({ kind: 'skipped', proposalId: PID, reason: 'already-created' })
     expect(f.created.length).toBe(1)
+  })
+
+  it('平台二次校验按整行精确匹配：已有同 id 行=already-created 且索引指向既有单', async () => {
+    const existing: IssueRecord = {
+      id: 'T-EXIST', title: 'x', state: '新单', type: 'task', updated: new Date(NOW).toISOString(),
+      description: `- proposal_id: ${PID}\n`,
+    }
+    const f = makeFixture({ listIssues: [existing] })
+    const out = await f.face.check()
+    expect(out).toMatchObject({ kind: 'skipped', proposalId: PID, reason: 'already-created' })
+    expect(f.created.length).toBe(0)
+    expect((JSON.parse(f.kv.get(`proposal.${PID}`) ?? 'null') as Record<string, unknown>)['issue_id']).toBe('T-EXIST')
+    expect((JSON.parse(f.kv.get(`proposal.seen.${DEDUPE}`) ?? 'null') as Record<string, unknown>)['issue_id']).toBe('T-EXIST')
+  })
+
+  it('平台二次校验无子串误判：已有 ...-210 不命中新 ...-21（建新单且索引指向新单）', async () => {
+    const newPid = 'PROP-20261218-21'
+    const existing: IssueRecord = {
+      id: 'T-EXIST-20', title: 'x', state: '新单', type: 'task', updated: new Date(NOW).toISOString(),
+      description: '- proposal_id: PROP-20261218-210\n',
+    }
+    const f = makeFixture({ pid: newPid, listIssues: [existing] })
+    const out = await f.face.check()
+    expect(out).toMatchObject({ kind: 'created', proposalId: newPid, issueId: 'T-1' })
+    expect(f.created.length).toBe(1)
+    expect((JSON.parse(f.kv.get(`proposal.${newPid}`) ?? 'null') as Record<string, unknown>)['issue_id']).toBe('T-1')
+    expect((JSON.parse(f.kv.get(`proposal.seen.${DEDUPE}`) ?? 'null') as Record<string, unknown>)['issue_id']).toBe('T-1')
   })
 
   it('并发：同一拍并发 check 仅一个执行，第二个 busy 且只建一单', async () => {

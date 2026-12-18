@@ -2,5 +2,6 @@
 export * from './types.ts'
 export * from './channel.ts'
 export * from './validation.ts'
+export * from './approval-keys.ts'
 export * from './consumer.ts'
 export * from './serve-wire.ts'

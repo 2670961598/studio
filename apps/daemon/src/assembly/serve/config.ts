@@ -390,6 +390,14 @@ function coerceServeConfig(raw: Record<string, string | number | boolean>): Serv
         cfg.proposalImport.approvalsFile = v
         break
       }
+      case 'proposalImport.approvalKeysFile': {
+        const v = str(value, key)
+        if (v.trim() === '' || v.length > 1024 || /[\u0000-\u001f\u007f]/.test(v)) {
+          throw new Error(`daemon.yaml：${key} 须为受控密钥文件路径（非空、≤1024、无控制符；密钥本体不入 yaml）`)
+        }
+        cfg.proposalImport.approvalKeysFile = v
+        break
+      }
       default:
         // 受权重启键组（studio-dev-504 S4；值域/交叉校验在 serveconfig/restart.ts）
         if (isRestartKey(key)) {
