@@ -13,7 +13,7 @@
  *       （默认 stdout；--out-dir 才原子写两份文件）。
  * 不变量：proposalAutoCreate 硬编码 false；observe 只读；不建单/不改单/不写平台/台账/公司仓；
  *   无网络、无模型调用、无时间戳/cwd/宿主绝对路径；同输入同字节；坏输入跳过留痕；
- *   同键只评一次（--seen 可选 + 进程内去重）；--kill-switch 立即 fail-closed 不产出 triage。
+ *   同键只评一次（--seen 可选 + 进程内去重）；--kill-switch 或 PROPOSAL_KILL=1 立即 fail-closed 不产出 triage。
  * 退出码：0=成功；1=校验/运行失败；2=用法错误。
  */
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -45,7 +45,7 @@ const USAGE = `用法：
   node scripts/ops/proposal-review.mjs --prepare [--in <l0.jsonl>] [--format json|md] [--out <file>]
   node scripts/ops/proposal-review.mjs --finalize --review <worksheet.json> [--in <l0.jsonl>] [--date YYYY-MM-DD]
        [--out-dir <dir>] [--format json|md] [--seen <file>]
-  公共：--kill-switch 立即停新评审/不产出；--help/-h
+  公共：--kill-switch 或环境变量 PROPOSAL_KILL=1 立即停新评审/不产出；--help/-h
 说明：--prepare 缺 --in 读 stdin；--finalize 默认 stdout（--format json|md，缺省 json），
      --out-dir 才写 triage-<date>.json + triage-<date>.md；proposalAutoCreate 恒为 false。`
 
@@ -55,6 +55,14 @@ const squash = (s) => String(s ?? '').replace(/\s+/gu, ' ').trim()
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 const nonEmpty = (v) => typeof v === 'string' && v.trim().length > 0
 const safeSourceReport = (v) => nonEmpty(v) && !path.isAbsolute(v) && !/^[A-Za-z]:[\\/]/.test(v) && !v.split(/[\\/]/).includes('..')
+const cmpCodePoint = (a, b) => (a < b ? -1 : a > b ? 1 : 0)
+const envKillSwitch = (env) => String(env?.PROPOSAL_KILL ?? '').trim() === '1'
+const seenKeyOf = (v) => {
+  const s = String(v ?? '').trim()
+  const m = /^proposal\.seen\.([0-9a-f]{64})$/i.exec(s)
+  if (m) return m[1].toLowerCase()
+  return HEX64_RE.test(s) ? s.toLowerCase() : null
+}
 
 /** 原子写：同目录临时文件（独占创建）→ fsync → rename；失败清理。 */
 function writeFileAtomic(file, content) {
@@ -239,7 +247,7 @@ function parseJsonlMaybe(text) {
     if (isObj(v)) {
       const arr = Array.isArray(v.seen) ? v.seen : (Array.isArray(v.keys) ? v.keys : null)
       if (arr) return arr.filter((x) => typeof x === 'string').map((x) => x.trim()).filter(Boolean)
-      return Object.keys(v).filter((k) => HEX64_RE.test(k))
+      return Object.keys(v).map((k) => k.trim()).filter(Boolean)
     }
   } catch { /* 按行文本 */ }
   return trimmed.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'))
@@ -250,7 +258,10 @@ function readSeen(file) {
   if (!file) return keys
   let text
   try { text = readFileSync(file, 'utf8') } catch { throw failError(`cannot read --seen file: ${path.basename(file)}`) }
-  for (const k of parseJsonlMaybe(text)) keys.add(k.toLowerCase())
+  for (const raw of parseJsonlMaybe(text)) {
+    const key = seenKeyOf(raw)
+    if (key) keys.add(key)
+  }
   return keys
 }
 
@@ -313,12 +324,23 @@ export function buildTriage(reviewText, { l0Text = null, seenKeys = new Set(), d
     const verdict = reviewFields.verdict
     if (!VERDICTS.includes(verdict)) throw failError(`${label}: verdict must be adopt|pending-info|reject`)
     const { scores, total } = validateScores(reviewFields.scores, label)
-    const acc = acceptanceCompleteness(reviewFields.acceptance_criteria ?? [])
-    if (acc.complete === false && reviewFields.acceptance_criteria !== undefined && !Array.isArray(reviewFields.acceptance_criteria)) {
+    const rawReviewAcc = reviewFields.acceptance_criteria
+    const reviewAcc = acceptanceCompleteness(rawReviewAcc ?? [])
+    if (reviewAcc.complete === false && rawReviewAcc !== undefined && !Array.isArray(rawReviewAcc)) {
       throw failError(`${label}: acceptance_criteria must be an array`)
     }
-    if (Array.isArray(reviewFields.acceptance_criteria) && reviewFields.acceptance_criteria.length > 0 && !acc.complete) {
-      throw failError(`${label}: acceptance_criteria invalid (${acc.reason})`)
+    if (Array.isArray(rawReviewAcc) && rawReviewAcc.length > 0 && !reviewAcc.complete) {
+      throw failError(`${label}: acceptance_criteria invalid (${reviewAcc.reason})`)
+    }
+    const baseAcc = base ? acceptanceCompleteness(base.acceptance_criteria) : { complete: false, reason: null, criteria: [] }
+    const mergedAccMap = new Map()
+    if (reviewAcc.complete) for (const c of reviewAcc.criteria) mergedAccMap.set(c.id, c)
+    if (baseAcc.complete) for (const c of baseAcc.criteria) if (!mergedAccMap.has(c.id)) mergedAccMap.set(c.id, c)
+    const mergedCriteria = [...mergedAccMap.values()]
+    const acc = {
+      complete: mergedCriteria.length > 0,
+      reason: mergedCriteria.length > 0 ? null : (reviewAcc.reason ?? baseAcc.reason ?? 'missing-acceptance-criteria'),
+      criteria: mergedCriteria,
     }
     if (verdict === 'adopt' && (!acc.complete || acc.criteria.length === 0)) {
       throw failError(`${label}: adopt requires completed valid acceptance_criteria`)
@@ -344,17 +366,9 @@ export function buildTriage(reviewText, { l0Text = null, seenKeys = new Set(), d
       status: ['collected', 'pending-info'].includes(item.status) ? item.status : 'pending-info',
     }
     if (!safeSourceReport(meta.source_report) && meta.source_report !== '') throw failError(`${label}: unsafe source_report`)
+    // MF-2：mechanical 一律由输入重算，忽略/不信任 review 文件里的 mechanical/forced 字段。
     let mech
-    if (isObj(item.mechanical)) {
-      mech = {
-        schema_ok: item.mechanical.schema_ok === true,
-        acceptance_complete: item.mechanical.acceptance_complete === true,
-        acceptance_reason: item.mechanical.acceptance_reason ?? null,
-        forced_verdict: item.mechanical.forced_verdict ?? null,
-        forced_verdict_reason: item.mechanical.forced_verdict_reason ?? null,
-        risk_keyword_flags: Array.isArray(item.mechanical.risk_keyword_flags) ? item.mechanical.risk_keyword_flags.map(String).sort() : [],
-      }
-    } else if (base) {
+    if (base) {
       const p = precheck(base)
       mech = {
         schema_ok: true,
@@ -365,7 +379,17 @@ export function buildTriage(reviewText, { l0Text = null, seenKeys = new Set(), d
         risk_keyword_flags: p.risk_keyword_flags,
       }
     } else {
-      mech = { schema_ok: true, acceptance_complete: acc.complete, acceptance_reason: acc.reason, forced_verdict: null, forced_verdict_reason: null, risk_keyword_flags: [] }
+      const itemAcc = acceptanceCompleteness(item.acceptance_criteria ?? [])
+      const itemStatus = ['collected', 'pending-info'].includes(item.status) ? item.status : 'pending-info'
+      const forcedReason = !itemAcc.complete ? itemAcc.reason : (itemStatus === 'pending-info' ? 'source-status-pending-info' : null)
+      mech = {
+        schema_ok: true,
+        acceptance_complete: itemAcc.complete,
+        acceptance_reason: itemAcc.reason,
+        forced_verdict: forcedReason ? 'pending-info' : null,
+        forced_verdict_reason: forcedReason,
+        risk_keyword_flags: riskKeywords([item.title, item.background, item.expected].join('\n')),
+      }
     }
     const outScores = {}
     for (const key2 of SCORE_KEYS) outScores[key2] = scores[key2]
@@ -387,7 +411,7 @@ export function buildTriage(reviewText, { l0Text = null, seenKeys = new Set(), d
       mechanical: mech,
     })
   }
-  outItems.sort((a, b) => a.proposal_id.localeCompare(b.proposal_id) || a.dedupe_key.localeCompare(b.dedupe_key))
+  outItems.sort((a, b) => cmpCodePoint(a.proposal_id, b.proposal_id) || cmpCodePoint(a.dedupe_key, b.dedupe_key))
   const counts = {
     total: outItems.length,
     adopt: outItems.filter((it) => it.verdict === 'adopt').length,
@@ -493,7 +517,7 @@ export function run(argv, io = { stdout: process.stdout, stderr: process.stderr,
     return EXIT.usage
   }
   try {
-    if (opts.killSwitch) {
+    if (opts.killSwitch || envKillSwitch(io.env ?? process.env)) {
       io.stdout.write(`${JSON.stringify(killPayload())}\n`)
       return EXIT.ok
     }

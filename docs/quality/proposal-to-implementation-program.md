@@ -112,6 +112,7 @@
 | `proposalProgram.p0DailyCap` / `p1DailyCap` / `autoCreateDailyCap` / `autoImplementDailyCap` | int | 1/2/3/1 | 封顶，超限告警不绕过 |
 
 - **kill switch 行为**：不停 daemon、不杀 worker、不动在途单；只把新入口置 `killed`/等待人工；建单请求在网关前 fail-closed；已建单由现有人工/常规流程处置；留痕 `proposal.kill` 时间/操作者/原因。
+- **L1/L2 接线**：L1 只读评审脚本用 `--kill-switch`/`PROPOSAL_KILL=1` 热停（不读 `daemon_kv`）；`daemon_kv proposal.kill=1` 由 L2 daemon 消费后才生效。
 - 配置只落公司配置/`daemon_kv`（非代码/非契约），变更留痕；无凭据/本机路径入仓。
 
 ## 6. 回滚

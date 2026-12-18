@@ -57,13 +57,16 @@
   六项必须齐全；每项 `score` 为整数 `0|1|2` 且 `reason` 非空；否则拒绝（exit 1、无输出、不落文件）。
 - **三档结论**：`verdict` 只能是 `adopt|pending-info|reject`；必须有非空 `rationale`（一句话理由）。
 - **验收补全校验**：
-  - `adopt`：必须有非空且合法的 `acceptance_criteria`（`id`/`check`/`evidence` 非空；可来自评审补全，覆盖 L0 缺失）；
+  - `adopt`：必须有非空且合法的 `acceptance_criteria`（`id`/`check`/`evidence` 非空）；最终验收 = review 补全 ∪ L0 已有完整验收
+    （review 可省略或仅补缺，按 `id` 合并；L0 已有完整验收可被继承；review 写了非法项仍拒绝；缺 L0 且 review 未补仍拒绝）；
     优先级只能 `P0–P2`（`P3` 拒绝 adopt）；
   - `pending-info`：必须写非空 `acceptance_suggestion`（退回补料方向）；`acceptance_criteria` 可为空；
   - `reject`：必须有非空 `rationale`；`acceptance_suggestion` 可选。
 - **去重键校验**：`dedupe_key` 必须 64 位 hex；给 `--in` 时须与 L0 同 `proposal_id` 的键一致，否则拒绝。
-- **同键只评一次**：进程内重复键跳过并留痕 `duplicate-key-seen`；`--seen <file>`（每行一键 / JSON 数组 / 对象可读）
-  命中同样跳过并留痕；工具不写 `--seen` 文件。
+- **机械预检重算**：给 `--in` 时 `mechanical`/`forced_verdict` 一律由 L0 记录重算（`precheck`），忽略 review 文件里的
+  `mechanical`/`forced` 字段（防伪造/篡改留痕）；未给 `--in` 时由 review 条目的输入字段重算。
+- **同键只评一次**：进程内重复键跳过并留痕 `duplicate-key-seen`；`--seen <file>`（每行一键 / JSON 数组 / 对象可读，
+  对象键兼容裸 64hex 与 `proposal.seen.<key>`）命中同样跳过并留痕；工具不写 `--seen` 文件。
 - **坏 L0 输入**：finalize 的 `--in` 坏行仍跳过并留痕（`l0:invalid-json` 等），不崩溃、不静默吞掉。
 - **日期**：`review.date` 或 `--date YYYY-MM-DD` 必填且一致；输出文件名用该日期；无运行时钟。
 
@@ -77,7 +80,7 @@
   ⑤ 依赖/前置（2=无依赖可立即做；1=需审批/会签/配置备份；0=强阻塞/无 owner）；
   ⑥ 契约/权限/安全（2=完全只读无影响；1=影响生产配置/成本需授权；0=触契约/权限/凭据/安全红线）。
 - **三档结论**：
-  `adopt`（P0–P2；验收标准已补全或已有可测标准，可交 L2 人工确认）；
+  `adopt`（P0–P2；验收标准已补全或已有可测标准——L0 已有完整验收可直接继承，review 可仅补缺，可交 L2 人工确认）；
   `pending-info`（缺信息/缺可测标准/范围未收窄，退回补料；同键续评，不丢弃）；
   `reject`（不做，写明理由并登记去重键防重复；`reject` 不等于删除）。
 - **去重键**：沿用 L0 公式 `sha256(company | normalized(source_report) | proposal_id | normalized(title))`；
@@ -98,9 +101,10 @@
 
 - `proposalAutoCreate=false` **硬编码/默认关**：工具不读不写自动建单开关；输出恒为 `false`；review 试图设为 `true` 即拒。
 - `l1=observe`：本工具只产出 triage 供人工复核；不自动进入 L2/L3/L4。
-- **kill switch 语义**（与 program §5 一致）：`--kill-switch` 立即 fail-closed——不产出 worksheet/triage、
-  不写 `--out-dir`，stdout 输出 `mode="killed"` 摘要（exit 0）；不停 daemon、不杀 worker、不动在途单；
-  生产侧另有 `daemon_kv proposal.kill=1` 热开关，本只读脚本不读写 `daemon_kv`；恢复后重新跑批，已落盘 triage 不改写。
+- **kill switch 语义**（与 program §5 一致）：L1 只读脚本用 `--kill-switch` 或环境变量 `PROPOSAL_KILL=1` 立即 fail-closed——
+  不产出 worksheet/triage、不写 `--out-dir`，stdout 输出 `mode="killed"` 摘要（exit 0）；不停 daemon、不杀 worker、不动在途单；
+  **本脚本不读写 `daemon_kv`**；`daemon_kv proposal.kill=1` 由 L2 daemon 消费后才生效（热生效、不重启 daemon），
+  L2 入口须同时检查该键；恢复后重新跑批，已落盘 triage 不改写。
 - **零写面**：默认只写 stdout；仅显式 `--out`（prepare）或 `--out-dir`（finalize）原子写指定路径；
   不写平台/台账/公司仓/源报告；不新增 schema/事件词/契约；不触碰生产 yaml。
 
@@ -135,6 +139,8 @@
 node scripts/ops/proposal-review.mjs --prepare --in <l0.jsonl>
 # finalize：默认 stdout JSON；--out-dir 才写 triage-<date>.json|md
 node scripts/ops/proposal-review.mjs --finalize --review <worksheet.json> --in <l0.jsonl> --out-dir <dir>
+# L1 热停：命令行 --kill-switch 或 PROPOSAL_KILL=1（不读 daemon_kv；L2 由 daemon 消费 proposal.kill=1）
+PROPOSAL_KILL=1 node scripts/ops/proposal-review.mjs --finalize --review <worksheet.json>
 # 自测与提交闸
 node --test scripts/ops/proposal-review.test.mjs scripts/ops/proposal-capture.test.mjs
 node scripts/ops/precommit-gate.mjs

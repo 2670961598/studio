@@ -360,3 +360,153 @@ test('run() 纯入口：prepare/finalize 可注入 io；默认输出 JSON；无�
   const triage = buildTriage(JSON.stringify(reviewFixture()), { l0Text: jsonl([R1, R2, R3]), seenKeys: new Set() })
   assert.equal(triage.counts.total, 3)
 })
+
+test('MF-1：L0 已有完整验收可被 adopt 继承，review 可仅补缺；L0 缺且 review 不补仍拒', (t) => {
+  const dir = tmp(t)
+  const l0Complete = writeTmp(dir, 'l0-complete.jsonl', jsonl([R1]))
+  const adoptBase = {
+    proposal_id: 'PROP-20261218-01',
+    dedupe_key: k('a'),
+    verdict: 'adopt',
+    priority: 'P1',
+    scores: SCORES_OK,
+    rationale: '沿用 L0 验收',
+  }
+  const f1 = writeTmp(dir, 'r-inherit.json', JSON.stringify({ date: '2026-12-18', items: [adoptBase] }))
+  const r1 = cli(['--finalize', '--review', f1, '--in', l0Complete])
+  assert.equal(r1.status, 0, r1.stderr)
+  const t1 = JSON.parse(r1.stdout)
+  assert.equal(t1.items[0].verdict, 'adopt')
+  assert.deepEqual(t1.items[0].acceptance_criteria, GOOD_ACC)
+  assert.equal(t1.items[0].mechanical.acceptance_complete, true)
+  const extra = { id: 'A3', check: '补测通知落盘', evidence: '通知文件' }
+  const f2 = writeTmp(dir, 'r-merge.json', JSON.stringify({
+    date: '2026-12-18',
+    items: [{ ...adoptBase, acceptance_criteria: [extra] }],
+  }))
+  const r2 = cli(['--finalize', '--review', f2, '--in', l0Complete])
+  assert.equal(r2.status, 0, r2.stderr)
+  const t2 = JSON.parse(r2.stdout)
+  assert.deepEqual(t2.items[0].acceptance_criteria.map((c) => c.id), ['A3', 'A1', 'A2'])
+  const l0Missing = writeTmp(dir, 'l0-missing.jsonl', jsonl([R2]))
+  const f3 = writeTmp(dir, 'r-noacc.json', JSON.stringify({
+    date: '2026-12-18',
+    items: [{
+      proposal_id: 'PROP-20261218-02',
+      dedupe_key: k('b'),
+      verdict: 'adopt',
+      priority: 'P2',
+      scores: SCORES_OK,
+      acceptance_criteria: [],
+      rationale: '缺验收仍想 adopt',
+    }],
+  }))
+  const r3 = cli(['--finalize', '--review', f3, '--in', l0Missing])
+  assert.equal(r3.status, 1)
+  assert.match(r3.stderr, /adopt requires completed valid acceptance_criteria/)
+  assert.equal(r3.stdout, '')
+})
+
+test('MF-2：--in 下 mechanical 由 L0 重算，review 篡改字段被忽略', (t) => {
+  const dir = tmp(t)
+  const l0File = writeTmp(dir, 'l0.jsonl', jsonl([R1, R2]))
+  const fakeTrue = { schema_ok: true, acceptance_complete: true, acceptance_reason: null, forced_verdict: null, forced_verdict_reason: null, risk_keyword_flags: [] }
+  const fakeFalse = { schema_ok: false, acceptance_complete: false, acceptance_reason: 'forged', forced_verdict: 'pending-info', forced_verdict_reason: 'forged', risk_keyword_flags: ['伪造'] }
+  const bad = writeTmp(dir, 'tampered-adopt.json', JSON.stringify({
+    date: '2026-12-18',
+    items: [{
+      proposal_id: 'PROP-20261218-02',
+      dedupe_key: k('b'),
+      verdict: 'adopt',
+      priority: 'P2',
+      scores: SCORES_OK,
+      acceptance_criteria: [],
+      rationale: '伪造 mechanical 想过闸',
+      mechanical: fakeTrue,
+    }],
+  }))
+  const br = cli(['--finalize', '--review', bad, '--in', l0File])
+  assert.equal(br.status, 1)
+  assert.match(br.stderr, /adopt requires completed valid acceptance_criteria/)
+  const good = writeTmp(dir, 'tampered-out.json', JSON.stringify({
+    date: '2026-12-18',
+    items: [
+      {
+        proposal_id: 'PROP-20261218-01',
+        dedupe_key: k('a'),
+        verdict: 'adopt',
+        priority: 'P2',
+        scores: SCORES_OK,
+        acceptance_criteria: GOOD_ACC,
+        rationale: '真实 L0 验收完整',
+        mechanical: fakeFalse,
+      },
+      {
+        proposal_id: 'PROP-20261218-02',
+        dedupe_key: k('b'),
+        verdict: 'pending-info',
+        priority: 'P2',
+        scores: SCORES_OK,
+        acceptance_criteria: [],
+        acceptance_suggestion: '补验收',
+        rationale: 'L0 缺验收',
+        mechanical: fakeTrue,
+      },
+    ],
+  }))
+  const gr = cli(['--finalize', '--review', good, '--in', l0File])
+  assert.equal(gr.status, 0, gr.stderr)
+  const tr = JSON.parse(gr.stdout)
+  const i1 = tr.items.find((i) => i.proposal_id === 'PROP-20261218-01')
+  const i2 = tr.items.find((i) => i.proposal_id === 'PROP-20261218-02')
+  assert.equal(i1.mechanical.schema_ok, true)
+  assert.equal(i1.mechanical.acceptance_complete, true)
+  assert.equal(i1.mechanical.forced_verdict, null)
+  assert.deepEqual(i1.mechanical.risk_keyword_flags, ['部署'])
+  assert.equal(i2.mechanical.acceptance_complete, false)
+  assert.equal(i2.mechanical.acceptance_reason, 'missing-acceptance-criteria')
+  assert.equal(i2.mechanical.forced_verdict, 'pending-info')
+  assert.deepEqual(i2.mechanical.risk_keyword_flags, [])
+})
+
+test('MF-3：--seen 对象格式兼容 proposal.seen.<key> 与裸 64hex 键', (t) => {
+  const dir = tmp(t)
+  const reviewFile = writeTmp(dir, 'r.json', JSON.stringify({
+    date: '2026-12-18',
+    items: [{ proposal_id: 'PROP-20261218-01', dedupe_key: k('a'), verdict: 'adopt', priority: 'P2', scores: SCORES_OK, acceptance_criteria: GOOD_ACC, rationale: '理由' }],
+  }))
+  for (const [name, obj] of [
+    ['prefixed', { [`proposal.seen.${k('a')}`]: { state: 'triaged' } }],
+    ['bare', { [k('a')]: { state: 'triaged' } }],
+    ['prefixed-arr', { seen: [`proposal.seen.${k('a')}`] }],
+  ]) {
+    const seenFile = writeTmp(dir, `seen-${name}.json`, JSON.stringify(obj))
+    const r = cli(['--finalize', '--review', reviewFile, '--seen', seenFile])
+    assert.equal(r.status, 0, `${name}: ${r.stderr}`)
+    const tr = JSON.parse(r.stdout)
+    assert.equal(tr.items.length, 0, name)
+    assert.equal(tr.counts.skipped, 1, name)
+    assert.equal(tr.skipped_details[0].reason, 'duplicate-key-seen', name)
+  }
+})
+
+test('MF-4：PROPOSAL_KILL=1 环境变量 fail-closed，不产出/不写文件', (t) => {
+  const dir = tmp(t)
+  const l0File = writeTmp(dir, 'l0.jsonl', jsonl([R1]))
+  const reviewFile = writeTmp(dir, 'r.json', JSON.stringify(reviewFixture()))
+  const before = snapshot(dir)
+  const env = { ...process.env, PROPOSAL_KILL: '1' }
+  const kp = cli(['--prepare', '--in', l0File], { env })
+  assert.equal(kp.status, 0, kp.stderr)
+  const kpObj = JSON.parse(kp.stdout)
+  assert.equal(kpObj.mode, 'killed')
+  assert.equal(kpObj.killSwitch, true)
+  const outDir = path.join(dir, 'out')
+  const kf = cli(['--finalize', '--review', reviewFile, '--in', l0File, '--out-dir', outDir], { env })
+  assert.equal(kf.status, 0, kf.stderr)
+  assert.equal(JSON.parse(kf.stdout).mode, 'killed')
+  assert.deepEqual(snapshot(dir), before)
+  const ok = cli(['--prepare', '--in', l0File], { env: { ...process.env, PROPOSAL_KILL: '0' } })
+  assert.equal(ok.status, 0, ok.stderr)
+  assert.notEqual(JSON.parse(ok.stdout).mode, 'killed')
+})
