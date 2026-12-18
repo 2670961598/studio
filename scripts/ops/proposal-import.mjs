@@ -1,29 +1,17 @@
 #!/usr/bin/env node
-/**
- * proposal-import.mjs —— L2 人工确认建单桥 dry-run（task-222，只读）
- *
+/** proposal-import.mjs —— L2 人工确认建单桥 dry-run（task-222，只读）
  * 规则唯一源 = docs/quality/proposal-import-l2.md（冲突以文档为准，停手改文档）。
- *   - 输入：triage-<date>.json、L0 JSONL、可选 approvals 确认文件/--seen 已建清单；
- *   - 校验：triage=adopt、验收标准完整（review ∪ L0 合并）、人工确认记录（proposal_id/actor/role/
- *     时刻/批准内容 hash/签名格式）、L0 一致性、去重键、source_report 相对路径安全、开关默认关；
- *   - 输出：拟建 ticket payloads（title `[提案] PROP-... 标题`，description 固定结构化块）+
- *     rejected/skipped/inputErrors 留痕；默认 stdout JSON，仅 --out 原子写指定文件；
- *   - 只读：不写平台/台账/daemon_kv/公司目录/输入文件；不联网、不调模型、不读密钥；
- *   - 不实现 daemon 消费/建单；不新增 schema/事件词；signature 仅校验格式，验签交 daemon 消费时。
- *
- * 用法：
- *   node scripts/ops/proposal-import.mjs --triage <triage.json> --l0 <l0.jsonl> [--approvals <file>]
- *        [--seen <file>] [--company <name>] [--out <file>] [--kill-switch]
- *   退出码：0=成功（含拒绝/跳过留痕）；1=输入/运行失败或不安全声明；2=用法错误。
- * 自测：node --test scripts/ops/proposal-import.test.mjs
+ * 输入 triage/L0/可选 approvals/seen；校验 adopt、验收合并、审批 hash/签名域/key/名单、路径与宿主路径、开关/kill；
+ * 输出拟建 ticket payloads + rejected/skipped/inputErrors；默认 stdout，仅 --out 原子写；不联网/不读密钥/不建单。
+ * 用法：node scripts/ops/proposal-import.mjs --triage <triage.json> --l0 <l0.jsonl> [--approvals <file>]
+ *   [--seen <file>] [--company <name>] [--out <file>] [--kill-switch]；自测 node --test scripts/ops/proposal-import.test.mjs
  */
 import { createHash } from 'node:crypto'
-import { closeSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { dedupeKey } from './proposal-capture.mjs'
-
 const MAX_BYTES = 4 * 1024 * 1024
 const EXIT = { ok: 0, fail: 1, usage: 2 }
 const HEX64_RE = /^[0-9a-f]{64}$/
@@ -34,7 +22,12 @@ const PRIORITY_ANY_RE = /^P[0-3]$/
 const ADOPT_PRIORITIES = new Set(['P0', 'P1', 'P2'])
 const RISK_LEVELS = new Set(['low', 'medium', 'high'])
 const APPROVER_ROLES = new Set(['lead', 'producer'])
-const HOST_PATH_RE = /(?:^|[\s"'`(])(?:\/(?:Users|home|Volumes|private|var|tmp|opt|etc)\/|[A-Za-z]:\\)/
+const HOST_PATH_RE = /(?:\/(?:Users|home|Volumes|private|var|tmp|opt|etc|root|mnt|srv)\/|[A-Za-z]:[\\/])/i
+const KEY_ID_RE = /^k-[0-9a-f]{16}$/
+const APPROVAL_DOMAIN = 'studio-next/proposal-import/approval'
+const APPROVAL_VERSION = 1
+const DAILY_CAPS = Object.freeze({ P0: 1, P1: 2 })
+const LIMITS = { title: 300, background: 8000, expected: 8000, short: 128, rationale: 4000, reason: 1000, acc: 2000, date: 32, key: 64 }
 const USAGE = `用法：node scripts/ops/proposal-import.mjs --triage <triage.json> --l0 <l0.jsonl>
         [--approvals <approvals.json>] [--seen <file>] [--company <name>] [--out <file>] [--kill-switch]
   --triage <file>     L1 triage-<date>.json（schema_version=proposal-review-v1）
@@ -46,11 +39,8 @@ const USAGE = `用法：node scripts/ops/proposal-import.mjs --triage <triage.js
   --kill-switch       热停：立即 fail-closed（同 PROPOSAL_KILL=1），不产出候选、不写 --out
   --help, -h          显示本说明
 退出码：0=成功（含拒绝/跳过留痕）；1=输入/运行失败或不安全声明；2=用法错误。`
-
 const utf8 = new TextDecoder('utf-8', { fatal: true })
 const sha256Hex = (s) => createHash('sha256').update(s).digest('hex')
-
-/** 规范 JSON：键排序、无额外空白（批准内容 hash 的唯一序列化）。 */
 export function canonicalJson(v) {
   if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`
   if (v !== null && typeof v === 'object') {
@@ -58,8 +48,6 @@ export function canonicalJson(v) {
   }
   return JSON.stringify(v)
 }
-
-/** 批准内容 hash：绑定 proposal_id/title/source_report/priority/dedupe_key/acceptance_criteria。 */
 export function approvedContentHash(content) {
   return sha256Hex(canonicalJson({
     proposal_id: content.proposal_id,
@@ -70,8 +58,6 @@ export function approvedContentHash(content) {
     acceptance_criteria: content.acceptance_criteria,
   }))
 }
-
-/** source_report 安全：相对 POSIX 路径，无盘符/反斜杠/`..`/空段/控制符，长度有界。 */
 export function isSafeSourceReport(p) {
   if (typeof p !== 'string' || p.length === 0 || p.length > 512) return false
   if (/[\u0000-\u001f\u007f]/.test(p)) return false
@@ -80,13 +66,38 @@ export function isSafeSourceReport(p) {
   if (segs.some((s) => s === '' || s === '.' || s === '..')) return false
   return true
 }
-
 const hasHostPath = (s) => typeof s === 'string' && HOST_PATH_RE.test(s)
-
 const nonEmptyStr = (v) => typeof v === 'string' && v.trim() !== ''
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
-
-/** 验收标准合并：L0 ∪ review（按 id，review 覆盖同 id）；返回合并项或问题列表。 */
+const bounded = (v, max) => typeof v === 'string' && v.length <= max
+const classifyUnsafe = (fields) => {
+  for (const [v, max] of fields) {
+    if (typeof v !== 'string') continue
+    if (hasHostPath(v)) return 'host-path-detected'
+    if (v.length > max) return 'field-too-long'
+  }
+  return null
+}
+export function approvalSigningString(a) {
+  return `${APPROVAL_DOMAIN}/v${APPROVAL_VERSION}\n${canonicalJson({
+    actor: typeof a.actor === 'string' ? a.actor.trim() : a.actor,
+    approved_at: a.approved_at,
+    approved_content_hash: a.approved_content_hash,
+    proposal_id: a.proposal_id,
+    role: a.role,
+  })}`
+}
+function scoreProblems(scores) {
+  if (scores === undefined) return null
+  if (!isObj(scores)) return 'invalid-scores'
+  for (const [k, s] of Object.entries(scores)) {
+    if (!/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(k) || !isObj(s)) return 'invalid-scores'
+    if (typeof s.score !== 'number' || !Number.isFinite(s.score)) return 'invalid-scores'
+    if (typeof s.reason === 'string' && s.reason.length > LIMITS.reason) return 'field-too-long'
+    if (hasHostPath(s.reason)) return 'host-path-detected'
+  }
+  return null
+}
 export function mergeAcceptance(l0List, reviewList) {
   const problems = []
   const entries = new Map()
@@ -102,6 +113,7 @@ export function mergeAcceptance(l0List, reviewList) {
       if (!id || !check || !evidence) { problems.push(`${source}:${i}:fields`); return }
       if (!/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(id)) { problems.push(`${source}:${i}:id`); return }
       if ([id, check, evidence].some(hasHostPath)) { problems.push(`${source}:${i}:host-path`); return }
+      if (!bounded(check, LIMITS.acc) || !bounded(evidence, LIMITS.acc)) { problems.push(`${source}:${i}:field-too-long`); return }
       if (!entries.has(id)) order.push(id)
       entries.set(id, { id, check, evidence })
     })
@@ -110,7 +122,6 @@ export function mergeAcceptance(l0List, reviewList) {
   add(reviewList, 'review')
   return { problems, merged: order.map((id) => entries.get(id)) }
 }
-
 function readTextFile(file, label) {
   try {
     const buf = readFileSync(file)
@@ -120,7 +131,6 @@ function readTextFile(file, label) {
     throw new Error(`无法读取 ${label}：${e instanceof Error ? e.message : String(e)}`)
   }
 }
-
 function readJsonFile(file, label) {
   const text = readTextFile(file, label)
   try {
@@ -131,8 +141,6 @@ function readJsonFile(file, label) {
     throw new Error(`${label} 不是合法 JSON 对象：${e instanceof Error ? e.message : String(e)}`)
   }
 }
-
-/** L0 JSONL：逐行校验；坏行只记行号/原因（不回显原文）；重复 id/key 标记。 */
 function parseL0(text) {
   const records = new Map()
   const dupIds = new Set()
@@ -161,7 +169,6 @@ function parseL0(text) {
   }
   return { records, dupIds, dupKeys, inputErrors, errorsByPid }
 }
-
 function validateL0Record(o) {
   if (typeof o.proposal_id !== 'string' || !PROP_ID_RE.test(o.proposal_id)) return 'invalid-proposal-id'
   if (!nonEmptyStr(o.title)) return 'missing-title'
@@ -174,11 +181,10 @@ function validateL0Record(o) {
   if (typeof o.dedupe_key !== 'string' || !HEX64_RE.test(o.dedupe_key)) return 'invalid-dedupe-key'
   if (!nonEmptyStr(o.source_role)) return 'missing-source-role'
   if (typeof o.status !== 'string' || o.status.trim() === '') return 'missing-status'
-  if ([o.title, o.background, o.expected, o.source_report].some(hasHostPath)) return 'host-path-detected'
+  const unsafe = classifyUnsafe([[o.title, LIMITS.title], [o.background, LIMITS.background], [o.expected, LIMITS.expected], [o.source_role, LIMITS.key], [o.status, LIMITS.key], [o.source_report, 512]])
+  if (unsafe !== null) return unsafe
   return null
 }
-
-/** 只读 seen：每行/数组/对象收集 64hex 键与 PROP id；工具永不写该文件。 */
 function parseSeen(text) {
   const ids = new Set()
   const keys = new Set()
@@ -215,17 +221,36 @@ function parseSeen(text) {
   }
   return { ids, keys }
 }
-
 function parseApprovals(text) {
   let root
   try { root = JSON.parse(text) } catch { throw new Error('approvals 不是合法 JSON') }
   if (!isObj(root)) throw new Error('approvals 顶层必须是对象')
-  if (root.schema_version !== 'proposal-import-approvals-v1') throw new Error('approvals schema_version 必须为 proposal-import-approvals-v1')
+  if (root.schema_version !== 'proposal-import-approvals-v2') throw new Error('approvals schema_version 必须为 proposal-import-approvals-v2')
+  if (root.domain !== APPROVAL_DOMAIN || root.signing_version !== APPROVAL_VERSION) throw new Error('approvals domain/signing_version 必须为审批签名域 v1')
   if (root.proposalImportEnabled !== undefined && root.proposalImportEnabled !== false) throw new Error('approvals 不得声明启用（proposalImportEnabled 必须为 false/缺省）')
   if (!Array.isArray(root.approvals)) throw new Error('approvals.approvals 必须是数组')
-  return root.approvals
+  if (!Array.isArray(root.signers) || root.signers.length === 0) throw new Error('approvals.signers 必须是非空受控名单')
+  const signers = new Map()
+  for (let i = 0; i < root.signers.length; i += 1) {
+    const s = root.signers[i]
+    if (!isObj(s) || !nonEmptyStr(s.actor) || !safeSignerText(s.actor) || !APPROVER_ROLES.has(s.role) || typeof s.key_id !== 'string' || !KEY_ID_RE.test(s.key_id)) throw new Error(`approvals.signers[${i}] 非法（actor/role/key_id）`)
+    const actor = s.actor.trim()
+    if (signers.has(actor)) throw new Error(`approvals.signers 重复 actor：index=${i}`)
+    signers.set(actor, { role: s.role, key_id: s.key_id })
+  }
+  return { approvals: root.approvals, signers }
 }
-
+function safeSignerText(s) {
+  return bounded(s, LIMITS.short) && !hasHostPath(s)
+}
+function readApprovalsFile(file) {
+  let st
+  try { st = lstatSync(file) } catch (e) { throw new Error(`无法读取 approvals：${e instanceof Error ? e.message : String(e)}`) }
+  if (st.isSymbolicLink() || !st.isFile()) throw new Error('approvals 必须为常规文件（禁止符号链接/非文件）')
+  if ((st.mode & 0o022) !== 0) throw new Error('approvals 权限过宽（禁止组/其他写，建议 0600）')
+  if (typeof process.getuid === 'function' && st.uid !== process.getuid()) throw new Error('approvals 属主必须为当前运行用户')
+  return readTextFile(file, 'approvals')
+}
 const sortedBy = (arr, keys) => [...arr].sort((a, b) => {
   for (const k of keys) {
     const av = a[k] === undefined || a[k] === null ? '' : String(a[k])
@@ -234,12 +259,11 @@ const sortedBy = (arr, keys) => [...arr].sort((a, b) => {
   }
   return 0
 })
-
 function buildDescription({ triage, l0, merged, approval, reviewer, totalScore }) {
   const scores = isObj(triage.scores)
     ? Object.keys(triage.scores).sort().map((k) => {
       const s = triage.scores[k]
-      return isObj(s) ? `- ${k}: ${String(s.score)}（${typeof s.reason === 'string' ? s.reason : ''}）` : null
+      return isObj(s) ? `- ${k}: ${String(s.score)}（${typeof s.reason === 'string' ? s.reason.trim() : ''}）` : null
     }).filter((x) => x !== null)
     : []
   const lines = [
@@ -277,7 +301,6 @@ function buildDescription({ triage, l0, merged, approval, reviewer, totalScore }
   ]
   return lines.join('\n')
 }
-
 function parseArgs(argv) {
   const o = { triage: null, l0: null, approvals: null, seen: null, company: null, out: null, kill: false, help: false }
   const need = (i) => {
@@ -299,7 +322,6 @@ function parseArgs(argv) {
   }
   return o
 }
-
 function killedPayload() {
   return {
     schema_version: 'proposal-import-dry-run-v1',
@@ -308,14 +330,14 @@ function killedPayload() {
     killSwitch: true,
     proposalAutoCreate: false,
     proposalImportEnabled: false,
-    counts: { triageItems: 0, candidates: 0, rejected: 0, skipped: 0, inputErrors: 0 },
+    counts: { triageItems: 0, candidates: 0, rejected: 0, skipped: 0, inputErrors: 0, candidatesByPriority: { P0: 0, P1: 0, P2: 0 } },
+    dailyCaps: DAILY_CAPS,
     candidates: [],
     rejected: [],
     skipped: [],
     inputErrors: [],
   }
 }
-
 function writeFileAtomic(file, text) {
   const dir = path.dirname(file)
   const tmp = path.join(dir, `.proposal-import.${process.pid}.tmp`)
@@ -328,25 +350,26 @@ function writeFileAtomic(file, text) {
   }
   try { renameSync(tmp, file) } catch (e) { try { unlinkSync(tmp) } catch { /* ignore */ } throw e }
 }
-
-/** 纯只读分析：返回输出对象（不写任何东西）。 */
 function analyze({ triage, l0Text, approvalsText, seenText, company }) {
   if (triage.proposalAutoCreate !== undefined && triage.proposalAutoCreate !== false) {
     throw new Error('triage.proposalAutoCreate 必须为 false（L2 默认 fail-closed，不启用自动建单）')
   }
   if (triage.schema_version !== 'proposal-review-v1') throw new Error('triage schema_version 必须为 proposal-review-v1')
   if (!Array.isArray(triage.items)) throw new Error('triage.items 必须是数组')
-  if (triage.killSwitch === true || triage.mode === 'killed') return killedPayload()
-
+  if (triage.date !== undefined && typeof triage.date !== 'string') throw new Error('triage.date 必须是字符串')
+  if (typeof triage.date === 'string' && !safeSignerText(triage.date)) throw new Error('triage.date 非法（宿主路径/长度超限）')
+  if (triage.mode === 'killed' || (triage.killSwitch !== undefined && triage.killSwitch !== false)) return killedPayload()
   const l0 = parseL0(l0Text)
   const seen = seenText === null ? { ids: new Set(), keys: new Set() } : parseSeen(seenText)
-  const approvalEntries = approvalsText === null ? [] : parseApprovals(approvalsText)
-
+  const parsedApprovals = approvalsText === null ? { approvals: [], signers: new Map() } : parseApprovals(approvalsText)
+  const approvalEntries = parsedApprovals.approvals
+  const signerRoster = parsedApprovals.signers
+  const reviewerRaw = triage.reviewer
+  const reviewerUnsafe = classifyUnsafe([[reviewerRaw, LIMITS.short]])
+  const reviewer = nonEmptyStr(reviewerRaw) && reviewerUnsafe === null ? reviewerRaw.trim() : null
   const rejected = []
   const skipped = []
   const candidates = []
-
-  // approvals 分桶：同 proposal_id 多条=歧义拒绝；未知/坏条目入 rejected 留痕。
   const approvalByPid = new Map()
   const approvalConflicts = new Set()
   for (let i = 0; i < approvalEntries.length; i += 1) {
@@ -358,8 +381,6 @@ function analyze({ triage, l0Text, approvalsText, seenText, company }) {
     if (approvalByPid.has(a.proposal_id)) approvalConflicts.add(a.proposal_id)
     else approvalByPid.set(a.proposal_id, a)
   }
-
-  // triage 分组：按 proposal_id；同时检测重复 dedupe_key。
   const byPid = new Map()
   const keyCount = new Map()
   for (const raw of triage.items) {
@@ -372,11 +393,9 @@ function analyze({ triage, l0Text, approvalsText, seenText, company }) {
       keyCount.set(raw.dedupe_key, (keyCount.get(raw.dedupe_key) ?? 0) + 1)
     }
   }
-
   const rejectedPidSet = new Set()
   const reject = (entry) => { rejected.push(entry) }
   const pids = [...byPid.keys()].sort()
-
   for (const pid of pids) {
     const items = byPid.get(pid)
     if (items.length > 1) { reject({ proposal_id: pid, reason: 'duplicate-proposal-id' }); rejectedPidSet.add(pid); continue }
@@ -395,12 +414,13 @@ function analyze({ triage, l0Text, approvalsText, seenText, company }) {
     if (typeof item.source_report !== 'string' || !isSafeSourceReport(item.source_report)) {
       reject({ proposal_id: pid, reason: 'invalid-source-report' }); rejectedPidSet.add(pid); continue
     }
-    if ([item.title, item.source_report, item.rationale].some(hasHostPath)) {
-      reject({ proposal_id: pid, reason: 'host-path-detected' }); rejectedPidSet.add(pid); continue
+    const itemUnsafe = classifyUnsafe([[item.title, LIMITS.title], [item.source_report, 512], [item.rationale, LIMITS.rationale], [item.source_role, LIMITS.key], [reviewerRaw, LIMITS.short]])
+    if (itemUnsafe !== null) {
+      reject({ proposal_id: pid, reason: itemUnsafe }); rejectedPidSet.add(pid); continue
     }
+    const scoreBad = scoreProblems(item.scores)
+    if (scoreBad !== null) { reject({ proposal_id: pid, reason: scoreBad }); rejectedPidSet.add(pid); continue }
     if (!nonEmptyStr(item.title)) { reject({ proposal_id: pid, reason: 'missing-title' }); rejectedPidSet.add(pid); continue }
-
-    // L0 记录与一致性。
     const rec = l0.records.get(pid)
     if (rec === undefined) {
       const l0Problem = l0.errorsByPid.get(pid)
@@ -418,8 +438,6 @@ function analyze({ triage, l0Text, approvalsText, seenText, company }) {
       const expect = dedupeKey(company, rec.source_report, rec.proposal_id, rec.title)
       if (expect !== rec.dedupe_key) { reject({ proposal_id: pid, dedupe_key: rec.dedupe_key, reason: 'dedupe-key-mismatch' }); rejectedPidSet.add(pid); continue }
     }
-
-    // 人工确认校验。
     if (approvalConflicts.has(pid)) { reject({ proposal_id: pid, reason: 'duplicate-approval' }); rejectedPidSet.add(pid); continue }
     const appr = approvalByPid.get(pid)
     if (appr === undefined) { reject({ proposal_id: pid, dedupe_key: rec.dedupe_key, reason: 'unconfirmed' }); rejectedPidSet.add(pid); continue }
@@ -427,14 +445,24 @@ function analyze({ triage, l0Text, approvalsText, seenText, company }) {
     if (!nonEmptyStr(appr.actor) || !nonEmptyStr(appr.role) || !APPROVER_ROLES.has(appr.role)) {
       reject({ proposal_id: pid, reason: 'invalid-approval-actor' }); rejectedPidSet.add(pid); continue
     }
+    const actorUnsafe = classifyUnsafe([[appr.actor, LIMITS.short], [appr.key_id, LIMITS.key]])
+    if (actorUnsafe !== null) { reject({ proposal_id: pid, reason: actorUnsafe }); rejectedPidSet.add(pid); continue }
+    if (typeof appr.key_id !== 'string' || !KEY_ID_RE.test(appr.key_id)) {
+      reject({ proposal_id: pid, reason: 'invalid-approval-key' }); rejectedPidSet.add(pid); continue
+    }
+    if (appr.signature_alg !== 'hmac-sha256') {
+      reject({ proposal_id: pid, reason: 'invalid-approval-signature-alg' }); rejectedPidSet.add(pid); continue
+    }
     if (typeof appr.approved_at !== 'string' || !ISO_TIME_RE.test(appr.approved_at)) {
       reject({ proposal_id: pid, reason: 'invalid-approval-time' }); rejectedPidSet.add(pid); continue
     }
     if (typeof appr.signature !== 'string' || !HEX64_ANY_RE.test(appr.signature)) {
       reject({ proposal_id: pid, reason: 'missing-approval-signature' }); rejectedPidSet.add(pid); continue
     }
-
-    // 验收标准合并：L0 ∪ review（review 同 id 覆盖）。
+    const signer = signerRoster.get(appr.actor.trim())
+    if (signer === undefined || signer.role !== appr.role || signer.key_id !== appr.key_id) {
+      reject({ proposal_id: pid, reason: 'approval-role-unbound' }); rejectedPidSet.add(pid); continue
+    }
     const acc = mergeAcceptance(rec.acceptance_criteria, item.acceptance_criteria)
     if (acc.problems.length > 0) {
       reject({ proposal_id: pid, reason: 'invalid-acceptance-criteria', detail: acc.problems.slice(0, 4).join(',') }); rejectedPidSet.add(pid); continue
@@ -442,7 +470,6 @@ function analyze({ triage, l0Text, approvalsText, seenText, company }) {
     if (acc.merged.length === 0) {
       reject({ proposal_id: pid, reason: 'missing-acceptance-criteria' }); rejectedPidSet.add(pid); continue
     }
-
     const expectedHash = approvedContentHash({
       proposal_id: pid,
       title: rec.title,
@@ -454,13 +481,10 @@ function analyze({ triage, l0Text, approvalsText, seenText, company }) {
     if (typeof appr.approved_content_hash !== 'string' || !HEX64_RE.test(appr.approved_content_hash) || appr.approved_content_hash !== expectedHash) {
       reject({ proposal_id: pid, dedupe_key: rec.dedupe_key, reason: 'approval-content-hash-mismatch' }); rejectedPidSet.add(pid); continue
     }
-
-    // 幂等：已建（seen）→ skipped 留痕；不生成 payload。
     if (seen.ids.has(pid) || seen.keys.has(rec.dedupe_key)) {
       skipped.push({ proposal_id: pid, dedupe_key: rec.dedupe_key, reason: 'already-created' })
       continue
     }
-
     const reviewer = nonEmptyStr(triage.reviewer) ? triage.reviewer.trim() : null
     const totalScore = typeof item.total_score === 'number' && Number.isFinite(item.total_score) ? item.total_score : null
     const ticket = {
@@ -483,14 +507,15 @@ function analyze({ triage, l0Text, approvalsText, seenText, company }) {
         role: appr.role,
         approved_at: appr.approved_at,
         approved_content_hash: appr.approved_content_hash,
+        key_id: appr.key_id,
         signature_format: 'hmac-sha256-hex',
+        signing_domain: APPROVAL_DOMAIN,
+        signing_version: APPROVAL_VERSION,
         signature_verified: false,
         verification: 'deferred-to-daemon',
       },
     })
   }
-
-  // 审批条目不在 triage、或对应 triage 未通过 adopt：留痕（未采用的审批不进入候选）。
   for (const pid of [...approvalByPid.keys()].sort()) {
     if (!byPid.has(pid)) {
       rejected.push({ proposal_id: pid, reason: 'approval-unknown-proposal' })
@@ -501,7 +526,6 @@ function analyze({ triage, l0Text, approvalsText, seenText, company }) {
       }
     }
   }
-
   const sortedCandidates = sortedBy(candidates, ['proposal_id'])
   const sortedRejected = sortedBy(rejected, ['proposal_id', 'reason', 'detail'])
   const sortedSkipped = sortedBy(skipped, ['proposal_id', 'reason'])
@@ -514,9 +538,9 @@ function analyze({ triage, l0Text, approvalsText, seenText, company }) {
     proposalAutoCreate: false,
     proposalImportEnabled: false,
     triage: {
-      date: typeof triage.date === 'string' ? triage.date : null,
+      date: safeSignerText(triage.date) ? triage.date : null,
       schema_version: triage.schema_version,
-      reviewer: nonEmptyStr(triage.reviewer) ? triage.reviewer.trim() : null,
+      reviewer,
     },
     counts: {
       triageItems: triage.items.length,
@@ -524,14 +548,15 @@ function analyze({ triage, l0Text, approvalsText, seenText, company }) {
       rejected: sortedRejected.length,
       skipped: sortedSkipped.length,
       inputErrors: sortedErrors.length,
+      candidatesByPriority: sortedCandidates.reduce((m, c) => ({ ...m, [c.priority]: (m[c.priority] ?? 0) + 1 }), { P0: 0, P1: 0, P2: 0 }),
     },
+    dailyCaps: DAILY_CAPS,
     candidates: sortedCandidates,
     rejected: sortedRejected,
     skipped: sortedSkipped,
     inputErrors: sortedErrors,
   }
 }
-
 function run(argv, env = process.env) {
   let opts
   try { opts = parseArgs(argv) } catch (e) {
@@ -539,7 +564,8 @@ function run(argv, env = process.env) {
     return EXIT.usage
   }
   if (opts.help) { process.stdout.write(`${USAGE}\n`); return EXIT.ok }
-  const envKill = env.PROPOSAL_KILL === '1' || env.PROPOSAL_KILL === 'true'
+  const rawKill = env.PROPOSAL_KILL
+  const envKill = rawKill !== undefined && rawKill !== '' && rawKill !== '0' && rawKill.toLowerCase() !== 'false'
   try {
     if (opts.kill || envKill) {
       process.stdout.write(`${JSON.stringify(killedPayload(), null, 2)}\n`)
@@ -549,7 +575,7 @@ function run(argv, env = process.env) {
     if (opts.l0 === null) throw Object.assign(new Error('缺 --l0'), { usage: true })
     const triage = readJsonFile(opts.triage, 'triage')
     const l0Text = readTextFile(opts.l0, 'l0')
-    const approvalsText = opts.approvals === null ? null : readTextFile(opts.approvals, 'approvals')
+    const approvalsText = opts.approvals === null ? null : readApprovalsFile(opts.approvals)
     const seenText = opts.seen === null ? null : readTextFile(opts.seen, 'seen')
     const result = analyze({ triage, l0Text, approvalsText, seenText, company: opts.company })
     const text = `${JSON.stringify(result, null, 2)}\n`
@@ -565,6 +591,5 @@ function run(argv, env = process.env) {
     return e !== null && typeof e === 'object' && e.usage === true ? EXIT.usage : EXIT.fail
   }
 }
-
 const invokedDirectly = process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (invokedDirectly) process.exitCode = run(process.argv.slice(2))

@@ -30,8 +30,8 @@
 | webhook 消费 | `apps/daemon/src/engine/intents/taxonomy.ts:292-325,330` | 只落 `delivered` 终态锚点；非工作单 |
 | 平台写网关 | `apps/daemon/src/engine/tools/gated-platform.ts:78,323-325`；`runtime.ts:311`；`wire.ts:100` | 建单唯一合规出口（授权链+wkey+审计） |
 | 既有建单位 | `engine/split/materialize.ts:195`、`engine/hrsync/hrsync.ts:251`、`engine/harvest/breaker.ts:31`、`engine/intents/taxonomy.ts:320,380,440`、`engine/intents/escalate.ts:299`、`engine/intents/drain.ts:134`、`engine/conversation/materialize.ts:134` | 均在 daemon 引擎内经注入 platform；L2 消费件应同路 |
-| 控制面文件通道 | `control/channel/protocol.ts:2`、`paths.ts:15-23`、`file-io.ts:4-5,88,114,130`、`stop-channel.ts:30-43`、`restart/channel.ts:35-41`、`hot-reload/channel.ts:13-24`、`assembly/serve/run.ts:555-565` | 请求/回执/`.consume`/lastSeenId kv；worker 写域不含 `control/`，owner/mode/lstat 防伪造；拍边界消费 |
-| 授权/签名先例 | `assembly/serveconfig/signature.ts:8,108`；`packages/api/src/signature.ts:1-17` | 署名三值/HMAC-SHA256+时间戳/防重放；审批文件签名沿用 HMAC 思路，密钥运行时注入、不入仓 |
+| 控制面文件通道 | `control/channel/protocol.ts:2`、`paths.ts:15-23`、`file-io.ts:4-5,88,114,130`、`apps/daemon/src/control/stop-channel.ts:37,43,107-113`、`restart/channel.ts:35-41`、`hot-reload/channel.ts:13-24`、`assembly/serve/run.ts:555-565` | 请求/回执/`.consume`/lastSeenId kv；worker 写域不含 `control/`，owner/mode/lstat 防伪造；拍边界消费 |
+| 授权/签名先例（仅参照，不复用） | `apps/daemon/src/assembly/serveconfig/signature.ts:6-8,104-108`（署名三值 person/control/system，非 HMAC）；`packages/api/src/signature.ts:1-17,105`（API 入站 hooks HMAC-SHA256+时间戳/nonce） | 审批签名另立域/版本与独立运行时密钥注册表（见 §2.1.4），**不复用** API hooks `signingSecret`；两者不可混作「签名先例」 |
 
 ## 2. 合规契约（L2）
 
@@ -43,21 +43,48 @@
    合并结果非空，且每条 `id/check/evidence` 非空字符串、`id` 唯一合法；任一条非法即拒，不静默丢弃。
 3. **L0 记录一致**：L0 JSONL 含同 `proposal_id`，`title/source_report/dedupe_key` 与 triage 一致；
    `source_report` 为相对公司目录 POSIX 路径，无绝对路径/盘符/反斜杠/`..`/控制字符，长度有界（防越界与宿主路径入仓）。
-4. **人工确认记录（approvals 文件）**：针对该 `proposal_id` 恰一条 `decision=approve`，含：
+   凡进入输出/description 的字段（`approval.actor`、`triage.reviewer`、`scores[].reason`、`source_role`、
+   `title/background/expected/rationale` 等）全部拒绝宿主路径并长度有界（含 CJK 紧邻路径边界），非法即拒。
+4. **人工确认记录（审批文件）**：路径固定 `<companyDir>/control/proposal-import.approvals.json`
+   （受控路径，不在 worker 写域）。顶层：`schema_version=proposal-import-approvals-v2`、
+   `domain=studio-next/proposal-import/approval`、`signing_version=1`、非空受控名单 `signers[]`
+   （每条 `{actor,role,key_id}`，actor 唯一）；针对该 `proposal_id` 恰一条 `decision=approve`，含：
    - `proposal_id`（与 triage/L0 一致）
-   - `actor`（非空具名）与 `role∈{lead,producer}`（制作人/Lead；ENG/评审不得代批）
+   - `actor`（非空具名，trim 后 ≤128，无宿主路径）与 `role∈{lead,producer}`（制作人/Lead；ENG/评审不得代批）
+   - **role 绑定名单/来源**：`actor/role/key_id` 必须与 `signers` 同一 actor 条目完全一致，否则拒
+     `approval-role-unbound`（role 不得仅自报）。dry-run/L0/L1 只记录并校验该名单一致；
+     daemon 消费时须再以运行时密钥注册表（keyId→secret+actor+role）与公司名册交叉核对后才采信
+     （最小 L2：dry-run 校格式/字段绑定/名单一致，daemon 校密钥与权威名单）。
    - `approved_at`（ISO-8601 带时区时刻）
    - `approved_content_hash`：对 `{proposal_id,title,source_report,priority,dedupe_key,acceptance_criteria}`
      的规范 JSON（键排序、无额外空白）取 sha256，与脚本重算值一致
-   - `signature`：审批文件签名（HMAC-SHA256 hex，`packages/api/src/signature.ts:1-17` 同族）；
-     **daemon 消费时用运行时注入密钥验签**，dry-run 只校验存在/格式与内容 hash（不读密钥、不伪称已验证）。
+   - `signature_alg='hmac-sha256'`、`key_id`（`^k-[0-9a-f]{16}$`）、`signature`（64hex）：
+     签名为 `HMAC-SHA256(secret[key_id], 规范串)`；**规范串** =
+     `studio-next/proposal-import/approval/v1\n` + canonical JSON
+     `{"actor":<trim>,"approved_at":…,"approved_content_hash":…,"proposal_id":…,"role":…}`
+     （域分隔+版本，绑定 `proposal_id + approved_content_hash + actor + role + approved_at`）。
+   - **密钥来源/轮换/校验**：审批密钥来自 daemon 运行时注入的独立密钥注册表（keyId→secret，
+     仅运行时注入/受控 secret 文件，不入仓、不进公司目录、不写日志与输出）；**不得复用** API
+     入站 hooks 的 `signingSecret`。轮换支持多 active keyId：新审批用新 keyId，旧 key 仅在宽限期
+     验证既有审批；未知/过期 keyId 一律 fail-closed（`invalid-approval-key`/`unknown-approval-key`）；
+     验签用 `timingSafeEqual` 常量时间比较，只记录 key_id 不记录 secret。dry-run 不读密钥、不验签
+     （`signature_verified=false`/`verification=deferred-to-daemon`），只校验域/版本/格式/五字段
+     绑定/名单一致与内容 hash，不伪称已验证。
+   - **文件安全**：daemon 读取前 `lstat`：必须常规文件（非符号链接）、uid=daemon 运行属主、
+     mode 禁组/其他写（建议 0600，`(mode & 0o022)===0`）、大小有界，且解析后路径 containment 在
+     `<companyDir>/control/`；dry-run 做常规文件/非符号链接/属主/禁组其他写校验。
 5. **去重未命中**：`proposal_id` 与 `dedupe_key` 均未出现在 `daemon_kv` 已建索引（dry-run 用只读 `--seen <file>`
    模拟），且批内无重复 `proposal_id`/`dedupe_key`/审批记录。
 6. **开关**：默认 `proposalAutoCreate=false`、`proposal.import.enabled=false`、`proposalProgram.l2=false`；
    L2 消费仅当 `proposalProgram.enabled=true && proposalProgram.l2=true && proposal.import.enabled=true
    && proposalAutoCreate=false` 才动作（L3 自动建单走另开开关，不混用本通道）。
-7. **kill switch**：`daemon_kv proposal.kill=1` 热生效（消费前检查）；任一未知/缺失态=不动作。
-   CLI dry-run 支持 `--kill-switch`/`PROPOSAL_KILL=1` 同语义 fail-closed（输出 `mode=killed`，不写 `--out`）。
+7. **kill switch**：`daemon_kv proposal.kill=1` 热生效（消费前检查）。仅明确 `false`/缺省视为未置位；
+   `true` 或任意未知/真值态（非布尔/字符串等）一律 fail-closed 停机（不得只判 `===true`/`mode==='killed'`）；
+   daemon 侧读取失败/未知 kill 值同样不动作。CLI dry-run 支持 `--kill-switch`/`PROPOSAL_KILL` 同语义
+   （输出 `mode=killed`，不写 `--out`；`PROPOSAL_KILL` 非空且非 `0`/`false` 均按停机处理）。
+8. **日帽**：人工建单 P0≤1/日、P1≤2/日（沿用 program §5，可调小，默认值写入配置）。daemon 消费前
+   按台账/已建索引统计当日已建 P0/P1 数，超限拒绝/排队不自动绕过；dry-run 输出 `dailyCaps`
+   与 `counts.candidatesByPriority` 供 daemon 计数核对。
 
 ### 2.2 建单动作边界
 
@@ -73,7 +100,8 @@
   与 `proposal.<proposal_id>` 映射；建单前查索引+票据描述 `proposal_id` 二次校验；
   **网关成功后才写索引；失败不写索引、不吞错**，下拍重试仍按同键幂等。
 - **并发**：daemon 单写者顺序消费；请求带 `id`，消费后原子改名 `proposal-import.request.json.consume`，
-  `daemon_kv proposal.import.lastSeenId` 去重（与 `stop.lastSeenId` 同款，`stop-channel.ts:37-43`），
+  `daemon_kv proposal.import.lastSeenId` 去重（与 `stop.lastSeenId` 同款，
+  `apps/daemon/src/control/stop-channel.ts:37,43,107-113`），
   并加消费互斥（同一拍只跑一次）。手工并发写请求由请求 `id`+消费改名兜底。
 - **审计留痕（不新增 schema/事件词）**：建单成功后在新建单上落既有 `PATROL` note
   （先例 `apps/daemon/src/engine/intents/taxonomy.ts:330`），记录
@@ -101,7 +129,8 @@ report/plan.md ─(L0 capture)→ collected
 - **风险与缓解**：
   - 重复建单：索引前后查 + 描述 `proposal_id` 二次校验 + 网关幂等键；失败不写索引可安全重试；并发用单写者+lastSeenId。
   - 伪造审批：`control/` 不在 worker 写域（`control/channel/file-io.ts:4-5`），owner/mode/lstat；
-    内容 hash 绑定批准内容；HMAC 签名消费时验签；actor/role 白名单；内容变更即 hash 失配拒绝。
+    内容 hash 绑定批准内容；HMAC-SHA256 域/版本规范串签名消费时验签；actor/role/keyId 绑受控名单
+    与运行时密钥注册表（不复用 API hooks `signingSecret`）；内容变更即 hash 失配拒绝。
   - 路径越界/宿主路径：`source_report` 词法白名单（相对 POSIX、无 `..`/盘符/反斜杠/控制符）；daemon 消费时再做根目录 containment；
     输出不回显宿主绝对路径。
   - 并发：单写者、拍边界串行、请求 id + 消费改名 + `proposal.import.lastSeenId` 去重、建单互斥。
@@ -110,34 +139,41 @@ report/plan.md ─(L0 capture)→ collected
 ## 5. dry-run 工具（本单交付，只读）
 
 - `scripts/ops/proposal-import.mjs`：
-  - 输入：`--triage <triage-<date>.json>`、`--l0 <l0.jsonl>`（别名 `--in`）、可选 `--approvals <file>`、
+  - 输入：`--triage <triage-<date>.json>`、`--l0 <l0.jsonl>`（别名 `--in`）、可选 `--approvals <file>`
+    （生产路径 `<companyDir>/control/proposal-import.approvals.json`，dry-run 校验常规文件/非符号链接/属主/禁组其他写）、
     可选 `--seen <file>`（只读已建键/ID 清单）、可选 `--company <name>`（重算 dedupe_key）、可选 `--out <file>`；
     `--kill-switch` / `PROPOSAL_KILL=1` 热停。
-  - 行为：仅读文件；校验 §2.1 全部条件；生成拟建 ticket payload 与拒绝/跳过留痕；
+  - 行为：仅读文件；校验 §2.1 全部条件（审批域/版本/格式/五字段绑定/名单一致、全字段宿主路径拒绝
+    与长度有界、kill 未知态 fail-closed）；生成拟建 ticket payload 与拒绝/跳过留痕；
     默认 stdout JSON（`--out` 才原子写该文件）；不写平台/台账/daemon_kv/公司目录/输入文件；不联网、不调模型、不读密钥。
   - 输出 `schema_version=proposal-import-dry-run-v1`，恒带 `dryRun=true`、`proposalAutoCreate=false`、
-    `proposalImportEnabled=false`；候选 `status=would-create`，含 `ticket` 与 approval 摘要
-    （`signature_verified=false`，验签明确标 `deferred-to-daemon`）。
+    `proposalImportEnabled=false`、`dailyCaps`（P0:1/P1:2）与 `counts.candidatesByPriority`；候选
+    `status=would-create`，含 `ticket` 与 approval 摘要（`key_id/signing_domain/signing_version`，
+    `signature_verified=false`，验签明确标 `deferred-to-daemon`）。
   - 拒绝原因码：`unconfirmed`、`not-adopt`、`missing-acceptance-criteria`、`invalid-acceptance-criteria`、
-    `invalid-source-report`、`host-path-detected`、`duplicate-proposal-id`、`duplicate-dedupe-key`、
-    `duplicate-approval`、`approval-content-hash-mismatch`、`missing-approval-signature` 等；
+    `invalid-source-report`、`host-path-detected`、`field-too-long`、`duplicate-proposal-id`、
+    `duplicate-dedupe-key`、`duplicate-approval`、`approval-content-hash-mismatch`、
+    `missing-approval-signature`、`invalid-approval-key`、`invalid-approval-signature-alg`、
+    `approval-role-unbound`、`invalid-scores` 等；
     已建命中记 `skipped`/`already-created`；L0 坏行记 `inputErrors`（只记行号/原因，不回显原文）。
   - 退出码：0=成功（含拒绝/跳过留痕）；1=输入/运行失败或开关不安全（如输入声明 `proposalAutoCreate=true`）；2=用法错误。
   - 确定性：输出按 `proposal_id`/原因排序，无时间戳/无 cwd/无宿主绝对路径，同输入逐字节一致。
-- `scripts/ops/proposal-import.test.mjs`（`node --test`）：覆盖确认/adopt/验收合并完整/未确认/非 adopt/缺验收/重复/坏字段/越界/审批 hash 与签名缺失/kill switch/只读与确定性。
+- `scripts/ops/proposal-import.test.mjs`（`node --test`）：覆盖确认/adopt/验收合并完整/未确认/非 adopt/缺验收/重复/坏字段/越界/全字段宿主路径与长度/审批 hash+签名契约+名单/keyId+lstat/kill 未知态/日帽计数/只读与确定性。
 
 ## 6. 落地步骤（≤4 步）、工时与制作人批复点
 
 1. **本单（已完成）**：设计文档 + dry-run 工具 + 自测；零写面。预估 0.5 人日（已投入）。
-2. **制作人批**：确认 §2 契约、control 请求/审批文件字段与签名机制（复用运行时注入 HMAC 密钥，不新增 schema/事件词/契约）、
-   L2 开关默认全关与 kill switch；批准后方可立 daemon 消费实现单。
+2. **制作人批**：确认 §2 契约、control 请求/审批文件字段与签名机制（审批独立域名+版本与运行时注入
+   密钥注册表，不复用 API hooks `signingSecret`，不新增 schema/事件词/契约）、L2 开关默认全关、
+   日帽与 kill switch；批准后方可立 daemon 消费实现单。
 3. **实现单（另立，不在本单）**：加 `control/proposal-import` 请求读写/拍边界消费/kv 索引/网关建单/审计 note/审批验签，
    默认关；单测+集成（fake platform）覆盖幂等/失败不写索引/越界/伪造/kill/开关关零调用。预估 1–1.5 人日。
 4. **启用与观察**：默认关上线 →（制作人书面批准）开 `proposal.import.enabled` 小流量人工确认 1 张 → 抽检
    `新单` 可被正常流程消费、无重复/无越权；≥2 周后再评 L3。回滚：关开关、保留索引/已建单。
 
-**需制作人批的点（仅必要）**：① 采用 control 文件通道而非独立 job/外部 API（§0）；② approvals 文件签名复用运行时注入
-HMAC 密钥、dry-run 不验签只校验格式+内容 hash（§2.1）；③ 首次开启 L2 建单开关与首张单。其余按 program §12 已批默认执行。
+**需制作人批的点（仅必要）**：① 采用 control 文件通道而非独立 job/外部 API（§0）；② approvals 审批签名
+独立域/规范串+受控名单+独立运行时密钥注册表（不复用 API hooks signingSecret）；dry-run 不验签只校验格式/
+字段绑定/内容 hash（§2.1.4）；③ 首次开启 L2 建单开关与首张单。其余按 program §12 已批默认执行。
 
 ## 7. 不做什么（硬边界）
 

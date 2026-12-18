@@ -6,17 +6,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { approvedContentHash, canonicalJson } from './proposal-import.mjs'
+import { approvalSigningString, approvedContentHash, canonicalJson } from './proposal-import.mjs'
 import { dedupeKey } from './proposal-capture.mjs'
 
 const SCRIPT = fileURLToPath(new URL('./proposal-import.mjs', import.meta.url))
 const COMPANY = 'demo'
 const REPORT = '.AIWS/departments/研发部/PLN-1/tickets/LOCAL-1/att1/deliverables/plan.md'
 const SIG = 'a'.repeat(64)
+const KEY_ID = 'k-0123456789abcdef'
+const HOST = ['', 'Users', 'alice', 'secret.txt'].join('/')
 
 function baseCase(over = {}) {
   const pid = over.proposal_id ?? 'PROP-20261218-02'
@@ -80,12 +82,14 @@ function approvalFor(c, over = {}) {
     role: 'producer',
     approved_at: '2026-12-18T12:00:00Z',
     approved_content_hash: hash,
+    signature_alg: 'hmac-sha256',
+    key_id: KEY_ID,
     signature: SIG,
     ...over.extra,
   }
 }
 
-function makeFixture(dir, { cases, approvals, triageExtra = {}, l0ExtraLines = [] }) {
+function makeFixture(dir, { cases, approvals, triageExtra = {}, l0ExtraLines = [], signers }) {
   const triage = {
     schema_version: 'proposal-review-v1',
     date: '2026-12-18',
@@ -102,9 +106,12 @@ function makeFixture(dir, { cases, approvals, triageExtra = {}, l0ExtraLines = [
   writeFileSync(path.join(dir, 'l0.jsonl'), `${l0Lines.join('\n')}\n`)
   if (approvals !== undefined) {
     writeFileSync(path.join(dir, 'approvals.json'), JSON.stringify({
-      schema_version: 'proposal-import-approvals-v1',
+      schema_version: 'proposal-import-approvals-v2',
+      domain: 'studio-next/proposal-import/approval',
+      signing_version: 1,
       date: '2026-12-18',
       proposalImportEnabled: false,
+      signers: signers ?? [{ actor: '制作人-甲', role: 'producer', key_id: KEY_ID }],
       approvals,
     }, null, 2))
   }
@@ -367,4 +374,127 @@ test('确定性 + 只读：同输入重跑逐字节一致；--out 只写指定�
   }
   // 规范化 hash 与内容无关键序
   assert.equal(canonicalJson({ b: 1, a: [2, { d: 3, c: 4 }] }), '{"a":[2,{"c":4,"d":3}],"b":1}')
+}))
+
+test('审批签名契约：规范串绑五字段+域/版本；名单/角色/keyId 绑定；文件 lstat 校验', () => withTemp((dir) => {
+  const a = {
+    proposal_id: 'PROP-20261218-02',
+    approved_content_hash: 'b'.repeat(64),
+    actor: '制作人-甲',
+    role: 'producer',
+    approved_at: '2026-12-18T12:00:00Z',
+  }
+  const s0 = approvalSigningString(a)
+  assert.ok(s0.startsWith('studio-next/proposal-import/approval/v1\n'))
+  for (const k of ['proposal_id', 'approved_content_hash', 'actor', 'role', 'approved_at']) {
+    assert.ok(s0.includes(k), `signing string must bind ${k}`)
+  }
+  for (const [k, v] of [['proposal_id', 'PROP-20261218-99'], ['approved_content_hash', 'c'.repeat(64)], ['actor', '制作人-乙'], ['role', 'lead'], ['approved_at', '2026-12-18T13:00:00Z']]) {
+    assert.notEqual(approvalSigningString({ ...a, [k]: v }), s0, `field ${k} must be bound`)
+  }
+  const c1 = baseCase({ proposal_id: 'PROP-20261218-26' })
+  const c2 = baseCase({ proposal_id: 'PROP-20261218-27', title: 'k2' })
+  const f = makeFixture(dir, {
+    cases: [c1, c2],
+    approvals: [
+      approvalFor(c1, { extra: { key_id: 'k-ffffffffffffffff' } }),
+      approvalFor(c2, { extra: { key_id: 'bad-key' } }),
+    ],
+  })
+  const res = runCli(['--triage', f.triage, '--l0', f.l0, '--approvals', f.approvals], { cwd: dir })
+  assert.equal(res.status, 0, res.stderr)
+  const out = JSON.parse(res.stdout)
+  assert.equal(out.counts.candidates, 0)
+  assert.ok(out.rejected.some((r) => r.proposal_id === 'PROP-20261218-26' && r.reason === 'approval-role-unbound'))
+  assert.ok(out.rejected.some((r) => r.proposal_id === 'PROP-20261218-27' && r.reason === 'invalid-approval-key'))
+  const c3 = baseCase({ proposal_id: 'PROP-20261218-28' })
+  const dir2 = mkdtempSync(path.join(os.tmpdir(), 'proposal-import-lstat-'))
+  try {
+    const f2 = makeFixture(dir2, { cases: [c3], approvals: [approvalFor(c3)] })
+    chmodSync(f2.approvals, 0o666)
+    const r1 = runCli(['--triage', f2.triage, '--l0', f2.l0, '--approvals', f2.approvals], { cwd: dir2 })
+    assert.equal(r1.status, 1)
+    assert.equal(r1.stdout, '')
+    assert.match(r1.stderr, /权限过宽|0600/)
+    chmodSync(f2.approvals, 0o600)
+    const link = path.join(dir2, 'approvals-link.json')
+    symlinkSync(f2.approvals, link)
+    const r2 = runCli(['--triage', f2.triage, '--l0', f2.l0, '--approvals', link], { cwd: dir2 })
+    assert.equal(r2.status, 1)
+    assert.equal(r2.stdout, '')
+    assert.match(r2.stderr, /常规文件|符号链接/)
+    const bad = JSON.parse(readFileSync(f2.approvals, 'utf8'))
+    bad.domain = 'other/domain'
+    writeFileSync(f2.approvals, JSON.stringify(bad))
+    const r3 = runCli(['--triage', f2.triage, '--l0', f2.l0, '--approvals', f2.approvals], { cwd: dir2 })
+    assert.equal(r3.status, 1)
+    assert.equal(r3.stdout, '')
+    assert.match(r3.stderr, /domain\/signing_version/)
+  } finally { rmSync(dir2, { recursive: true, force: true }) }
+}))
+
+test('全字段宿主路径拒绝+长度有界（含 CJK 邻接、actor/reviewer/scores/source_role/正文）', () => {
+  const runOne = (c, opts = {}) => withTemp((dir) => {
+    const f = makeFixture(dir, { cases: [c], approvals: [approvalFor(c, opts.approvalOver ?? {})], triageExtra: opts.triageExtra ?? {}, l0Extra: opts.l0Extra })
+    const res = runCli(['--triage', f.triage, '--l0', f.l0, '--approvals', f.approvals], { cwd: dir })
+    assert.equal(res.status, 0, res.stderr)
+    assert.ok(!res.stdout.includes(HOST), 'host path must not leak to stdout')
+    return { res, out: JSON.parse(res.stdout) }
+  })
+  const expectReason = (pid, reason) => (r) => r.out.rejected.some((x) => x.proposal_id === pid && x.reason === reason)
+
+  const aHost = baseCase({ proposal_id: 'PROP-20261218-30' })
+  expectReason(aHost.l0.proposal_id, 'host-path-detected')(runOne(aHost, { approvalOver: { extra: { actor: HOST } } }))
+
+  const rHost = baseCase({ proposal_id: 'PROP-20261218-31' })
+  const rr = runOne(rHost, { triageExtra: { reviewer: `评审${HOST}` } })
+  expectReason(rHost.l0.proposal_id, 'host-path-detected')(rr)
+  assert.equal(rr.out.triage.reviewer, null)
+
+  const sHost = baseCase({ proposal_id: 'PROP-20261218-32' })
+  expectReason(sHost.l0.proposal_id, 'host-path-detected')(runOne(sHost, { triageExtra: { scores: { mission: { score: 2, reason: `见${HOST}` } } } }))
+
+  const roleHost = baseCase({ proposal_id: 'PROP-20261218-33', l0Extra: { source_role: `PLN${HOST}` } })
+  expectReason(roleHost.l0.proposal_id, 'host-path-detected')(runOne(roleHost))
+
+  const bgHost = baseCase({ proposal_id: 'PROP-20261218-34', l0Extra: { background: `见${HOST} 说明` } })
+  expectReason(bgHost.l0.proposal_id, 'host-path-detected')(runOne(bgHost))
+
+  const longTitle = baseCase({ proposal_id: 'PROP-20261218-35', title: '长'.repeat(301) })
+  expectReason(longTitle.l0.proposal_id, 'field-too-long')(runOne(longTitle))
+
+  const longActor = baseCase({ proposal_id: 'PROP-20261218-36' })
+  expectReason(longActor.l0.proposal_id, 'field-too-long')(runOne(longActor, { approvalOver: { extra: { actor: '甲'.repeat(129) } } }))
+})
+
+test('未知/真值 kill 态 fail-closed；日帽与按优先级计数输出', () => withTemp((dir) => {
+  const c = baseCase({ proposal_id: 'PROP-20261218-37' })
+  const outFile = path.join(dir, 'out.json')
+  for (const kill of ['yes', 1, 'false', '1']) {
+    const d = mkdtempSync(path.join(os.tmpdir(), 'proposal-import-kill-'))
+    try {
+      const f = makeFixture(d, { cases: [c], approvals: [approvalFor(c)], triageExtra: { killSwitch: kill } })
+      const res = runCli(['--triage', f.triage, '--l0', f.l0, '--approvals', f.approvals, '--out', outFile], { cwd: d })
+      assert.equal(res.status, 0, res.stderr)
+      const out = JSON.parse(res.stdout)
+      assert.equal(out.mode, 'killed')
+      assert.equal(out.killSwitch, true)
+      assert.equal(out.counts.candidates, 0)
+      assert.ok(!readdirSync(d).includes('out.json'))
+    } finally { rmSync(d, { recursive: true, force: true }) }
+  }
+  const envRes = runCli(['--triage', path.join(dir, 't.json'), '--l0', path.join(dir, 'l.jsonl')], { cwd: dir, env: { PROPOSAL_KILL: 'yes' } })
+  assert.equal(envRes.status, 0, envRes.stderr)
+  assert.equal(JSON.parse(envRes.stdout).mode, 'killed')
+
+  const p0 = baseCase({ proposal_id: 'PROP-20261218-40', priority: 'P0', title: 'P0 提案' })
+  const p1a = baseCase({ proposal_id: 'PROP-20261218-41', priority: 'P1', title: 'P1 甲' })
+  const p1b = baseCase({ proposal_id: 'PROP-20261218-42', priority: 'P1', title: 'P1 乙' })
+  const f = makeFixture(dir, { cases: [p0, p1a, p1b], approvals: [approvalFor(p0), approvalFor(p1a), approvalFor(p1b)] })
+  const res = runCli(['--triage', f.triage, '--l0', f.l0, '--approvals', f.approvals], { cwd: dir })
+  assert.equal(res.status, 0, res.stderr)
+  const out = JSON.parse(res.stdout)
+  assert.equal(out.counts.candidates, 3)
+  assert.deepEqual(out.dailyCaps, { P0: 1, P1: 2 })
+  assert.deepEqual(out.counts.candidatesByPriority, { P0: 1, P1: 2, P2: 0 })
 }))
