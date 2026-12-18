@@ -33,7 +33,7 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - L2 准备（人工确认建单桥）另行推进，先不建单。
 
 ## 2026-12-19 07:52 生产部署（低风险窗口；L2 仍关）
-- 窗口：生产处于 `HOLD_QUOTA_WAIT`、**0 在途**；部署 `116fb208`（含 L0/L1 脚本 + L2 daemon 建单桥代码，**默认四闸全关**）→ `/Volumes/BigDisk/StudioNext-deploy`。
+- 窗口：生产处于 `HOLD_QUOTA_WAIT`、**0 在途**；部署 `116fb208`（含 L0/L1 脚本 + L2 daemon 建单桥代码，**默认四闸全关**）→ `<deployDir>`。
 - 结果：`[deploy] OK`；新 daemon **PID 23857**（旧 41444）；`/healthz` ok、tick 前进、chain-reverify 48.8s；队列 已交付 3115 / 新单 43 / Archived 113；无异常。
 - L2 检查：生产 `daemon.yaml` **无** proposal-import 配置键 → 默认关；无建单/无索引写入/无 PATROL 审计；未注入审批密钥。
 - tag：`stable-2026-12-19` = `116fb208`；回滚点 = `ab284794`（`stable-2026-12-08g`），部署状态 `active 116fb208`。
