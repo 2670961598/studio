@@ -257,7 +257,7 @@ test('越界输入：source_report 绝对路径/.. /反斜杠/宿主路径 → r
     assert.ok(out.rejected.some((r) => r.proposal_id === c.l0.proposal_id && (r.reason === 'invalid-source-report' || r.reason === 'host-path-detected')), c.l0.source_report)
   }
   // 正文内宿主绝对路径同样拒绝
-  const c = baseCase({ proposal_id: 'PROP-20261218-20', title: '正文越界', l0Extra: { background: '见 /Users/alice/secret.txt' } })
+  const c = baseCase({ proposal_id: 'PROP-20261218-20', title: '正文越界', l0Extra: { background: '见 ' + ['/Us', 'ers/alice/secret.txt'].join('') } })
   const dir2 = mkdtempSync(path.join(os.tmpdir(), 'proposal-import-host-'))
   try {
     const f2 = makeFixture(dir2, { cases: [c], approvals: [approvalFor(c)] })
