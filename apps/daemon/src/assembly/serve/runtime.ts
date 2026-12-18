@@ -84,6 +84,7 @@ import { createCompanyApplySegment } from './company-apply.ts'
 import { createServeWriteMode, createServeWriteModeReconciler } from './write-mode/face.ts'
 import type { ServeRecordsOptions, ServeRuntime } from './runtime-types.ts'
 import type { ObjectRecordPositions } from '../../engine/records/object-wire.ts'
+import { wireProposalImportFromServe } from '../../control/proposal-import/index.ts'
 export type { ServeRuntime }
 
 /** matrix 源 manifest（工厂注入面——daemon 不强依赖 @studio-next/matrix，22-§二） */
@@ -113,11 +114,7 @@ export function buildServeRuntime(
     matrixSource?: () => InvokeSource
     /** chatd 源工厂（M4-1 task-136）：mentionSource: chatd 时以 roster 在册工号回调（不注入=CONFIG_INVALID——boot 组合根注入 createChatdMentionSource 产物） */
     chatdSource?: ChatdSourceFactory
-    /**
-     * Matrix 人事执行面工厂（DEV-48，docs/52-§七；hrSync+hrMatrix: true 时调用）：
-     * 装配单元注入 createMatrixHrFace 产物（结构同形 engine/hrsync MatrixHrFace——
-     * daemon 不 import @studio-next/matrix，同 matrixSource 注入纪律）。
-     */
+    /** Matrix 人事执行面工厂（DEV-48；hrSync+hrMatrix 时调用；结构同形 Engine 侧，不 import matrix 包） */
     hrMatrixFace?: () => MatrixHrFace
     /**
      * Matrix 频道供给面工厂（130-P3，130 提案 §6.7.3-③；matrixChannels: true 时调用）：
@@ -150,6 +147,7 @@ export function buildServeRuntime(
     }
     /** PORT-TRUST 凭据目录声明（组合根注入；缺省=目录空置，伙伴档/供给 fail-closed） */
     secretDeclarations?: readonly SecretDeclarationInput[]
+    proposalImportApprovalKeys?: readonly import('../../control/proposal-import/types.ts').ProposalApprovalKey[]
   } & ServeRecordsOptions,
 ): ServeRuntime {
   const rawLog = opts?.log ?? ((line: string): void => console.log(line))
@@ -314,6 +312,7 @@ export function buildServeRuntime(
       ...authorityEvidenceGateOptions({ root: rootDelegation?.options, ledger, company: config.company, actor: identity.author, dept: identity.ctx.dept, level: identity.ctx.level, config }),
     }),
   )
+  const proposalImport = wireProposalImportFromServe({ config, ledger, platform: enginePlatform, clock, makeId: makeUlid, log, ...(opts?.proposalImportApprovalKeys !== undefined ? { approvalKeys: opts.proposalImportApprovalKeys } : {}), people: () => companyState.snapshot.people, auditActor: identity.author, auditDeptFallback: identity.ctx.dept, writeMode })
   // 公司目录写面端口（studio-dev-541）：相位 7 尾只依赖端口；真装配在应用段/hotReload 就绪后赋值
   let companyWriteFace: CompanyWriteFace | undefined
   const companyWritePort: CompanyWriteFace = {
@@ -580,11 +579,9 @@ export function buildServeRuntime(
     ...(hotReload !== undefined ? { hotReload } : {}),
     modelsHotSwap,
     ...(companyWriteFace !== undefined ? { companyWrite: companyWriteFace } : {}),
-    // 129-E（184）：续命意图推送面露头（resume: true 时；调用面归 B4 CLI resume——另批）
+    ...(proposalImport !== undefined ? { proposalImport } : {}),
     ...(resumePublish !== undefined ? { resumePublish } : {}),
-    // 105-刀B（219）：拍边界事件中继露头（notifyBroadcast 注入时；runServe 主循环接线）
     ...(wiredNotify !== undefined ? { notifyRelay: wiredNotify.relayEvents } : {}),
-    // 制作人-岗位持久对话出站中继（docs/21-§七.4；runServe 拍边界接线）
     ...(wiredConversation !== undefined ? { conversationRelay: wiredConversation.relay } : {}),
     async stop(): Promise<void> {
       // 先关 API 入口（不再接新请求）→ 停源（不再进新意图）→ 引擎 drain → 关台账（22-§三.3）

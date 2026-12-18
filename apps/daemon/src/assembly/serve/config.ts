@@ -136,6 +136,9 @@ export function parseDaemonConfig(text: string): ServeConfig {
 
 function coerceServeConfig(raw: Record<string, string | number | boolean>): ServeConfig {
   const cfg: ServeConfig = { ...DEFAULT_SERVE_CONFIG }
+  // L2 提案建单桥嵌套配置（浅拷贝缺省避免共享对象被就地改写）
+  cfg.proposalProgram = { ...cfg.proposalProgram }
+  cfg.proposalImport = { ...cfg.proposalImport }
   // seatbelt 三键原文（键间交叉校验在循环后一次性收口——read-only 给 roots/auth 即拒）
   const seatbeltRaw: SeatbeltConfigRaw = {}
   // 无锚声明两键原文（同上：成对/消费面校验在循环后一次收口——SEC-FC-03）
@@ -369,6 +372,24 @@ function coerceServeConfig(raw: Record<string, string | number | boolean>): Serv
       case 'taigaFieldsFile': cfg.taigaFieldsFile = str(value, key); break
       case 'agentYaml': cfg.agentYaml = str(value, key); break
       case 'acceptance': cfg.acceptance = str(value, key); break
+      case 'proposalProgram.enabled': cfg.proposalProgram.enabled = bool(value, key); break
+      case 'proposalProgram.l2': cfg.proposalProgram.l2 = bool(value, key); break
+      case 'proposal.import.enabled': cfg.proposalImport.enabled = bool(value, key); break
+      case 'proposalAutoCreate': cfg.proposalAutoCreate = bool(value, key); break
+      case 'proposalImport.p0DailyCap': cfg.proposalImport.p0DailyCap = intInRange(value, key, 0, 100); break
+      case 'proposalImport.p1DailyCap': cfg.proposalImport.p1DailyCap = intInRange(value, key, 0, 100); break
+      case 'proposalImport.requestFile': {
+        const v = str(value, key)
+        if (!/^[A-Za-z0-9._-]{1,128}$/.test(v) || v.includes('..')) throw new Error(`daemon.yaml：${key} 须为 control/ 下安全文件名（实得 ${v}）`)
+        cfg.proposalImport.requestFile = v
+        break
+      }
+      case 'proposalImport.approvalsFile': {
+        const v = str(value, key)
+        if (!/^[A-Za-z0-9._-]{1,128}$/.test(v) || v.includes('..')) throw new Error(`daemon.yaml：${key} 须为 companyDir/control 下安全文件名（实得 ${v}）`)
+        cfg.proposalImport.approvalsFile = v
+        break
+      }
       default:
         // 受权重启键组（studio-dev-504 S4；值域/交叉校验在 serveconfig/restart.ts）
         if (isRestartKey(key)) {

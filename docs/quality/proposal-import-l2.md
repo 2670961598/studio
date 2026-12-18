@@ -180,3 +180,91 @@ report/plan.md ─(L0 capture)→ collected
 - 不在本单实现 daemon 消费、建单、改单、关单、派工/assign/approve、合并、部署、重启；不改生产 yaml/契约/schema/事件词；
   不写平台/台账/`daemon_kv`/公司目录；不读取或写入密钥/凭据；不 commit/push/部署；不新增宿主绝对路径。
 - dry-run 不冒充已验签、不冒充已建单、不把 triage 分数当验收结论；未确认/非 adopt/缺验收/越界一律拒绝并留痕。
+
+## 8. 实现映射（task-223；默认关，不启用不部署）
+
+> 本节记录 daemon 消费实现落点与本单未做项。**未改生产 yaml/台账/平台/契约/schema/事件词；未启用、未部署、未建单。**
+
+### 8.1 代码落点
+
+| 关注点 | 文件 |
+|---|---|
+| 类型/常量/开关/kv 键/请求与回执形状 | `apps/daemon/src/control/proposal-import/types.ts` |
+| 控制面通道复用（原子写/分类读/lstat 安全读/消费改名 `.consume`/回执） | `apps/daemon/src/control/proposal-import/channel.ts` |
+| 请求/triage/L0 校验、验收按 id 合并、内容 hash、HMAC-SHA256 验签、名单/名册/keyId/时刻、描述渲染 | `apps/daemon/src/control/proposal-import/validation.ts` |
+| 拍边界消费：四重开关、kill fail-closed、幂等索引、日帽、网关建单、失败不写索引、PATROL note | `apps/daemon/src/control/proposal-import/consumer.ts` |
+| serve 装配适配（Ledger→最小 store；默认关返回 undefined） | `apps/daemon/src/control/proposal-import/serve-wire.ts` |
+| 配置缺省/解析（点号扁平键；缺省全关） | `apps/daemon/src/assembly/serve/config-types.ts`、`config.ts` |
+| 拍边界接线（`proposalImport?.check()`；运行时密钥表注入 opts） | `apps/daemon/src/assembly/serve/runtime.ts`、`run.ts`、`runtime-types.ts` |
+| 测试（16 例） | `apps/daemon/test/v2/control/proposal-import.test.ts` |
+
+### 8.2 配置键（daemon.yaml 全景；缺省=关；密钥/名单不入 yaml）
+
+| 键 | 类型 | 缺省 | 说明 |
+|---|---|---|---|
+| `proposalProgram.enabled` | bool | `false` | 提案程序总闸 |
+| `proposalProgram.l2` | bool | `false` | L2 子闸 |
+| `proposal.import.enabled` | bool | `false` | L2 建单通道开关 |
+| `proposalAutoCreate` | bool | `false` | 本通道硬要求严格 `false`；置 `true`=不动作（不可绕过） |
+| `proposalImport.p0DailyCap` / `proposalImport.p1DailyCap` | int 0..100 | `1` / `2` | 人工建单日帽（可调小/0 禁止） |
+| `proposalImport.requestFile` | 安全文件名 | `proposal-import.request.json` | `<rootDir>/control/` 下请求文件名（不得含路径/`..`） |
+| `proposalImport.approvalsFile` | 安全文件名 | `proposal-import.approvals.json` | `<companyDir>/control/` 下审批文件名（固定审批路径默认值） |
+
+**运行时注入（非 yaml）**：`runServe(..., { proposalImportApprovalKeys })` / `buildServeRuntime` opts 注入
+`ProposalApprovalKey[] = { keyId, secret, actor, role: 'lead'|'producer', expiresAt? }`；密钥仅由受控秘密源运行时注入，
+不入仓/公司目录/日志/输出；未注入=空表，审批验签 fail-closed（`missing-approval-key`）。审批 `signers[]` 必须与
+运行时密钥表同 actor/role/key_id 一致，且 actor 必须在公司名册 `people[].id`（`approval-actor-not-in-roster`）。
+
+### 8.3 请求文件形状（ops 输入约定）
+
+`<rootDir>/control/proposal-import.request.json`（原子写；0600；owner=daemon 属主；禁组/其他写）：
+
+```json
+{
+  "id": "req-<唯一id>",
+  "proposal_id": "PROP-YYYYMMDD-NN",
+  "triage_file": "reports/proposals/triage-YYYY-MM-DD.json",
+  "l0_file": "reports/proposals/l0.jsonl",
+  "requestedAt": 1790000000000
+}
+```
+
+`triage_file`/`l0_file` 为相对 `companyDir` 的 POSIX 安全路径（禁绝对/盘符/反斜杠/`..`/控制符），解析后 containment
+在 `companyDir` 内；审批文件固定 `<companyDir>/control/proposal-import.approvals.json`（v2 契约同 §2.1.4）。
+消费结果：成功/终态拒绝写 `proposal-import.result.json`、请求改名 `.consume`、`daemon_kv proposal.import.lastSeenId`
+去重；网关失败不写索引/不消费请求，下一拍同键重试；成功先写 `proposal.seen.<dedupe_key>` 与 `proposal.<proposal_id>`
+（JSON 含 `state/issue_id/triage_ref/decided_at/actor/priority/...`），再落 lastSeenId/消费请求，并在新单落既有
+`PATROL` note（`intent=proposal-import;class=proposal;proposal=...;dedupe=...;triage=...;actor=...;approved_at=...;content_hash=...;key_id=...`，不含 `job=`/密钥/宿主路径）。
+
+### 8.4 启用前检查单（全部满足才可申请启用；本单不执行）
+
+- [ ] 制作人书面批准首次启用 L2 与首张单（§6 批复点②③）。
+- [ ] 受控秘密源生成审批 HMAC 密钥（独立于 API hooks `signingSecret`），经 `proposalImportApprovalKeys` 运行时注入；
+      名单 `signers[]`（actor/role/key_id）与运行时密钥表、公司名册三方一致；轮换/宽限期（`expiresAt`）已演练。
+- [ ] 审批文件位于 `<companyDir>/control/proposal-import.approvals.json`，属主=daemon 运行用户，权限 `0600`（禁组/其他写）。
+- [ ] 已跑通：新测试 16 例、`vitest.v2.config.ts` 相关测试、`tsc --noEmit`、`node scripts/guards/boundaries.mjs`、
+      `node scripts/ops/precommit-gate.mjs` 全部 exit 0。
+- [ ] `daemon_kv proposal.kill` 未置位且语义演练（未知态 fail-closed）；`proposalAutoCreate` 确认为 `false`。
+- [ ] 生产 yaml 启用键变更走单独批准单（本单只改代码/测试/文档，不动生产 yaml）。
+
+### 8.5 canary 步骤（待批准后执行；本单不执行）
+
+1. 默认关上线（新代码 + 生产配置保持缺省；不启用）。
+2. 注入审批密钥/名单（运行时秘密源），确认日志无密钥/宿主路径。
+3. 制作人批准后仅开：`proposalProgram.enabled=true`、`proposalProgram.l2=true`、`proposal.import.enabled=true`
+   （`proposalAutoCreate=false` 保持），先以 `proposalImport.p0DailyCap`/`p1DailyCap` 收紧帽（如 P0=1/P1=1）。
+4. 写一张人工确认请求（单 proposal_id），拍边界消费后抽检：新建单 `type=task`/初始态=`新单`、无 assignee/无 approve、
+   描述含 proposal_id/验收 JSON、有 PATROL note、`proposal.seen.*`/`proposal.<id>` 索引已写、请求已改名 `.consume`。
+5. 同请求重放/同键重复请求应为 `already-created` 跳过，不产生第二张单；失败场景（坏签名/未知 keyId/权限过宽/缺验收/
+   超日帽）均应拒绝且零建单。
+6. 观察 ≥2 周（可先 1 张）：核对新单进入正常 `DISPATCH→GATE→QA→CLOSE` 流程、无重复/无越权、指标正常后再评估扩量/L3。
+
+### 8.6 回滚
+
+- **立即热停（无需重启/不改代码）**：`daemon_kv proposal.kill=1`（daemon 消费前检查，未知态同样 fail-closed 停机；
+  已建单/在途单不动、不删不关；索引保留可查）。恢复需明确置 `false`/缺省并获批准。
+- **开关层关闭（下次启动生效）**：`proposal.import.enabled=false`（或 `proposalProgram.l2=false`/总闸 `enabled=false`）；
+  本实现配置在启动装载，热关配置键需重启（重启另单批准，不在本单）。
+- **已建单**：不自动删除/关闭，保留 `proposal_id` 与索引，人工处置；在途单按正常流程收口。
+- **本单未完成项**：未改生产 yaml/台账/平台/契约/schema/事件词；未启用/未部署/未建单/未改单；未新增事件词
+  （审计复用 `PATROL`）；配置热重载未接入（仅 kill 热生效），如需热改开关另立单。

@@ -98,6 +98,8 @@ export interface RunServeOpts {
   apiStart?: boolean
   /** PORT-TRUST 凭据目录声明（组合根注入；缺省=目录空置，伙伴档/供给 fail-closed） */
   secretDeclarations?: readonly SecretDeclarationInput[]
+  /** L2 提案审批密钥注册表（运行时注入；不入 yaml/公司目录/日志；缺省=空表 fail-closed） */
+  proposalImportApprovalKeys?: readonly import('../../control/proposal-import/types.ts').ProposalApprovalKey[]
   /** 写者围栏租约 TTL 覆盖（可选；最高优先级，次为 env STUDIO_WRITER_LEASE_TTL_MS，缺省 120s——
    * docs/quality/writer-fencing.md §7.1；须正整数毫秒，测试/慢启动验证用，生产走 env 或缺省） */
   writerLeaseTtlMs?: number
@@ -269,6 +271,7 @@ export async function runServe(
       ...(opts?.notifyBroadcast !== undefined ? { notifyBroadcast: opts.notifyBroadcast } : {}),
       ...(opts?.hrMatrixFace !== undefined ? { hrMatrixFace: opts.hrMatrixFace } : {}),
       ...(opts?.secretDeclarations !== undefined ? { secretDeclarations: opts.secretDeclarations } : {}),
+      ...(opts?.proposalImportApprovalKeys !== undefined ? { proposalImportApprovalKeys: opts.proposalImportApprovalKeys } : {}),
       ...(injection.fact !== undefined ? { recordsRootGrant: injection.fact } : {}),
     })
     // —— 根授予无锚启动判定（studio-dev-707 段1；docs/v2/03 §3.1.1）：必须在 records 相位 0 装载后读 ——
@@ -281,7 +284,7 @@ export async function runServe(
     detachSignals()
     throw err
   }
-  const { engine, sources, stop: stopRuntime, hotReload, modelsHotSwap, notifyRelay, conversationRelay, api, ops, restartProbe, writeMode } = runtime
+  const { engine, sources, stop: stopRuntime, hotReload, modelsHotSwap, notifyRelay, conversationRelay, api, ops, restartProbe, writeMode, proposalImport } = runtime
   // —— liveness 链摘要读取器（studio-dev-697／785；task-175）：检查点+delta 同步毫秒级；检查点缺失/失效的
   //    全量校验后台单飞分批（store verifyEventsChainAsync，批间让出），不压 /healthz 处理链与围栏心跳。
   //    boot 主动 kick：无检查点的全量在 guardian 启动宽限内起跑，不等首个被计失败的探测。kick 的同步部分
@@ -499,21 +502,15 @@ export async function runServe(
             orphanSweepRunning = false
           })
       }
-      // —— notify 事件中继（105-刀B，studio-dev-219；notifyBroadcast 注入时存在）：拍边界
-      //    只读本拍新事件（TickReport.events）按冻结路由表广播 #alert/部门频道/总览。
-      //    fire-and-forget：IM 投递永不阻塞/打断主循环（沟通面非执行前置，刀B-6——矩阵
-      //    挂=软失败日志+计量 failed，面板仍第一落点）；relayEvents 恒不抛（双保险 catch）。
+      // —— notify 事件中继（105-刀B；拍边界只读广播；fire-and-forget，relayEvents 恒不抛）——
       if (notifyRelay !== undefined && report.events.length > 0) {
         void notifyRelay(report.events).catch((): void => {})
       }
-      // —— 制作人-岗位持久对话出站中继（docs/21-§七.4，studio-dev-646；conversation 面开时）：
-      //    拍边界处理本拍收割信号（REPORT 正文回写会话）+ 重试出站队列（notify targets.room）。
-      //    fire-and-forget：回信是沟通面非执行前置——失败积压不丢、不阻主循环。
+      // —— 制作人-岗位持久对话出站中继（docs/21-§七.4；fire-and-forget，不阻主循环）——
       if (conversationRelay !== undefined) {
         void conversationRelay.relay().catch((): void => {})
       }
-      // —— 报表产出挂单 commit（studio-dev-705）：拍边界收敛 reports/ 脏路径（fire-and-forget，
-      //    失败只留 error 状态日志、不打断拍；下一拍自动重试）。
+      // —— 报表产出挂单 commit（studio-dev-705）：拍边界收敛 reports/（失败下拍重试）——
       kickReportsCommit()
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err)
@@ -527,6 +524,8 @@ export async function runServe(
     } else {
       answeredRequestId = answerReloadNoCompanyDir(path.resolve(config.rootDir), config.company, answeredRequestId)
     }
+    // —— L2 提案建单桥（task-223；默认关=undefined 空转；拍边界消费） ——
+    await proposalImport?.check()
     // —— models.yaml 动态热切（task-34）：拍边界 hash 去抖检测；失败恒不抛/旧配置继续跑 ——
     await modelsHotSwap?.check()
     // —— 重启后自检（studio-dev-504 S5；#497 §4.8）：tick 窗口/总超时到即跑一次，四口径

@@ -18,12 +18,33 @@ import type { AuthorityServeConfig } from '../serveconfig/authority.ts'
 import type { AnchorAbsenceDeclaration } from '../../control/hot-reload.ts'
 import type { RootGrantAbsenceDeclaration } from './root-grant-absence.ts'
 
+/** L2 人工确认建单桥配置（task-223；docs/quality/proposal-import-l2.md §5；缺省全关） */
+export interface ProposalImportServeConfig {
+  enabled: boolean
+  p0DailyCap: number
+  p1DailyCap: number
+  requestFile: string
+  approvalsFile: string
+}
+
+/** 提案程序总闸/L2 子闸（缺省关；L2 消费仅在 program.enabled && l2 && import.enabled && proposalAutoCreate=false 时动作） */
+export interface ProposalProgramServeConfig {
+  enabled: boolean
+  l2: boolean
+}
+
 
 /**
  * serve 配置（v0 最小面；引擎子配置并入扁平键）。hr* 人事同步器键子面在
  * assembly/hrsync/config.ts 的 HrServeConfig（DEV-48，docs/52-§九——此处 extends 收平）。
  */
 export interface ServeConfig extends HrServeConfig, RestartServeConfig, SignatureServeConfig, AuthorityServeConfig {
+  /** 提案程序总闸/L2 子闸（task-223；缺省 enabled=false/l2=false） */
+  proposalProgram: ProposalProgramServeConfig
+  /** L2 人工确认建单桥（task-223；缺省 enabled=false；密钥/名单运行时注入不在 yaml） */
+  proposalImport: ProposalImportServeConfig
+  /** L3 自动建单开关（本通道硬要求严格 false，不可绕过；缺省 false） */
+  proposalAutoCreate: boolean
   /** 台账库路径（不存在则建库+migrate——store openLedger 语义） */
   db: string
   /** 协作平台：fake（demo）| localfile（docs/23 LocalFile 平台）| taiga（docs/30 推荐 + docs/32 真机试点；接入点见 wirePlatform） */
@@ -367,6 +388,9 @@ export interface ServeConfig extends HrServeConfig, RestartServeConfig, Signatur
 }
 
 export const DEFAULT_SERVE_CONFIG: ServeConfig = {
+  proposalProgram: { enabled: false, l2: false },
+  proposalImport: { enabled: false, p0DailyCap: 1, p1DailyCap: 2, requestFile: 'proposal-import.request.json', approvalsFile: 'proposal-import.approvals.json' },
+  proposalAutoCreate: false,
   db: './var/ledger.sqlite',
   platform: 'fake',
   company: 'demo',

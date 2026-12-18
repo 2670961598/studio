@@ -24,6 +24,7 @@ import type { ServeOpsFace } from '../ops/index.ts'
 import type { DerivationServeFace } from './derivation.ts'
 import type { RootDelegationTrace } from './root-delegation/root-face.ts'
 import type { WriteModeController } from '../../engine/fencing/write-mode.ts'
+import type { ProposalImportFace } from '../../control/proposal-import/types.ts'
 
 /** serve 运行栈（engine + 唤起源注册表 + PORT-OPS 面 + 统一停机面；runServe 与测试共用装配） */
 /** 记录族生产写面注入面（刀B 根授予事实／刀C 决定事实口；#605/#560 两轮落仓，runtime.ts 只留装配行） */
@@ -93,6 +94,8 @@ export interface ServeRuntime extends ServeOpsFace, RestartProbeFace {
   derivation: DerivationServeFace
   /** ARCH-02 I6：运行时写态控制器（宿主不可达/对账期只读禁写） */
   writeMode: WriteModeController
+  /** L2 提案建单桥（task-223；默认关：开关全满足+companyDir 存在才装配；runServe 拍边界 check()） */
+  proposalImport?: ProposalImportFace
   /** 优雅停：先关 API→stopAll 唤起源→在途 drain→关台账（SIGINT/SIGTERM 同一收口，可重入；未消费意图停机即弃，at-most-once——engine.ts 头注）。 */
   stop(): Promise<void>
 }
