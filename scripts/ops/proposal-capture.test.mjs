@@ -1,0 +1,301 @@
+#!/usr/bin/env node
+/**
+ * proposal-capture.test.mjs —— L0 提案机读段只读提取/校验自测（node --test；不联网）
+ *
+ * 夹具：12-18 形态（回执表 + 今日提案）、历史段头基号形态、内嵌验收、缺/坏验收、重复、坏输入、窗口。
+ * 运行：node --test scripts/ops/proposal-capture.test.mjs
+ */
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { dedupeKey, normalizeKeyPart, parseReportText, run } from './proposal-capture.mjs'
+
+const SCRIPT = fileURLToPath(import.meta.url).replace(/\.test\.mjs$/, '.mjs')
+const DAY = 86400000
+const FENCE = '```'
+const ACCEPT_A = `${FENCE}acceptance
+{"criteria":[{"id":"A1","check":"运行 exit=0","evidence":"命令输出"},{"id":"A2","check":"输出非空","evidence":"文件"}]}
+${FENCE}`
+
+const PLAN_A = [
+  '# plan · DEMO-2001 att1（测试夹具）',
+  '',
+  '## 一、上槽提案回执（PROP-20261217-01…05）',
+  '| 提案 | 内容 | 回执 |',
+  '|---|---|---|',
+  '| PROP-20261217-01 | 上槽旧提案（不得当作今日提案） | 零批复 |',
+  '',
+  '## 四、今日提案（PROP-20261218-xx，随 plan 提交制作人批复）',
+  '1. **PROP-20261218-01 合法提案**：背景一。',
+  '   建议：做法一。',
+  `   ${ACCEPT_A.split('\n').join('\n   ')}`,
+  '2. **PROP-20261218-02 缺验收项**：背景二。',
+  '   建议：做法二。',
+  '3. **PROP-20261218-03 坏验收项**：背景三。建议做法三。',
+  `   ${FENCE}acceptance`,
+  '   {"criteria":[{"id":"A1","check":"缺证据"}]}',
+  `   ${FENCE}`,
+  '',
+  '## 五、前沿检索面',
+  '- PROP-20261218-99 正文里的编号不提取。',
+].join('\n') + '\n'
+
+const PLAN_B = [
+  '# plan · DEMO-2002 att1（历史段头基号形态）',
+  '',
+  '## 四、今日提案（PROP-20261216，按文档面留痕）',
+  '- **01（P0）低档接通改写**：models.yaml low 段改写。建议：改配置并复验。',
+  '- **02（P1）inline 验收提案**：正文二。',
+  '   acceptance_criteria: [{"id":"B1","check":"检查项可测","evidence":"证据文件"}]',
+  '',
+  '## 五、其他',
+  '- 无。',
+].join('\n') + '\n'
+
+const PLAN_BAD = [
+  '# plan · DEMO-2003 att1',
+  '',
+  '## 四、今日提案（PROP-20261218-xx）',
+  '1. **PROP-2026-01 坏编号**：正文。',
+  '2. **PROP-20261218-09**：缺标题。',
+  '3. **PROP-20261218-10 好条目**：正常正文。建议：正常做法。',
+  '',
+  '## 五、完',
+].join('\n') + '\n'
+
+const PLAN_DUP = [
+  '# plan · DEMO-2004 att1',
+  '',
+  '## 四、今日提案（PROP-20261218-xx）',
+  '1. **PROP-20261218-01 重复件**：第一次。',
+  '2. **PROP-20261218-01 重复件**：第二次。',
+  '3. **PROP-20261218-02 另一件**：正常。',
+].join('\n') + '\n'
+
+const planPath = (company, ticket, att = 'att1') =>
+  path.join(company, '.AIWS', 'departments', '研发部', 'PLN-1', 'tickets', ticket, att, 'deliverables', 'plan.md')
+
+function makeCompany(t) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'proposal-capture-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const company = path.join(dir, 'demo-co')
+  mkdirSync(path.join(company, '.AIWS'), { recursive: true })
+  return { dir, company }
+}
+
+function putPlan(company, ticket, content, { att = 'att1', mtime = null } = {}) {
+  const file = planPath(company, ticket, att)
+  mkdirSync(path.dirname(file), { recursive: true })
+  writeFileSync(file, content)
+  if (mtime !== null) utimesSync(file, mtime / 1000, mtime / 1000)
+  return file
+}
+
+function snapshot(dir) {
+  const out = {}
+  const walk = (d) => {
+    for (const e of readdirSync(d, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const p = path.join(d, e.name)
+      if (e.isDirectory()) walk(p)
+      else out[path.relative(dir, p)] = { bytes: readFileSync(p).toString('base64'), mtimeMs: statSync(p).mtimeMs }
+    }
+  }
+  walk(dir)
+  return out
+}
+
+const cli = (args) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' })
+const tmpLeft = (dir) => readdirSync(dir).filter((f) => f.includes('.tmp-'))
+
+test('parseReportText：12-18 形态——回执表不提取；合法/缺验收/坏验收；建议切分', () => {
+  const r = parseReportText(PLAN_A)
+  assert.equal(r.found, 3, '只取「今日提案」段 3 条；回执表与正文编号不提取')
+  assert.deepEqual(r.skipped, [])
+  assert.deepEqual(r.entries.map((e) => [e.line, e.proposal_id, e.title, e.priority, e.status]), [
+    [9, 'PROP-20261218-01', '合法提案', 'P2', 'collected'],
+    [14, 'PROP-20261218-02', '缺验收项', 'P2', 'pending-info'],
+    [16, 'PROP-20261218-03', '坏验收项', 'P2', 'pending-info'],
+  ])
+  assert.deepEqual(r.entries[0].acceptance_criteria, [
+    { id: 'A1', check: '运行 exit=0', evidence: '命令输出' },
+    { id: 'A2', check: '输出非空', evidence: '文件' },
+  ])
+  assert.equal(r.entries[0].background, '背景一。')
+  assert.equal(r.entries[0].expected, '做法一。')
+  assert.deepEqual(r.entries[1].acceptance_criteria, [], '缺验收标准=保留并标 pending-info')
+  assert.equal(r.entries[1].pendingReason, 'missing-acceptance-criteria')
+  assert.deepEqual(r.entries[2].acceptance_criteria, [], '坏验收项=保留并标 pending-info')
+  assert.equal(r.entries[2].pendingReason, 'invalid-acceptance-item')
+  assert.equal(r.entries[2].background, '背景三。')
+  assert.equal(r.entries[2].expected, '做法三。')
+})
+
+test('parseReportText：历史段头基号 + 内嵌行验收 + P0/P1 优先级', () => {
+  const r = parseReportText(PLAN_B)
+  assert.equal(r.found, 2)
+  assert.deepEqual(r.entries.map((e) => [e.proposal_id, e.title, e.priority, e.status]), [
+    ['PROP-20261216-01', '低档接通改写', 'P0', 'pending-info'],
+    ['PROP-20261216-02', 'inline 验收提案', 'P1', 'collected'],
+  ])
+  assert.deepEqual(r.entries[1].acceptance_criteria, [{ id: 'B1', check: '检查项可测', evidence: '证据文件' }])
+  assert.equal(r.entries[1].background, '正文二。')
+  assert.equal(r.entries[0].expected, '改配置并复验。')
+})
+
+test('parseReportText：坏编号/缺标题跳过并留痕，好条目保留', () => {
+  const r = parseReportText(PLAN_BAD)
+  assert.equal(r.found, 3)
+  assert.deepEqual(r.skipped, [
+    { line: 4, reason: 'invalid-proposal-id' },
+    { line: 5, reason: 'missing-title' },
+  ])
+  assert.deepEqual(r.entries.map((e) => [e.proposal_id, e.status]), [['PROP-20261218-10', 'pending-info']])
+})
+
+test('dedupeKey：64 位 hex、空白/大小写/标点归一、异题不同键', () => {
+  const a = dedupeKey('demo-co', '.AIWS/x/plan.md', 'PROP-20261218-01', 'Low 档 Sources 化！')
+  const b = dedupeKey('demo-co', '.AIWS/x/plan.md', 'PROP-20261218-01', 'low档sources化')
+  assert.match(a, /^[0-9a-f]{64}$/)
+  assert.equal(a, b)
+  assert.notEqual(a, dedupeKey('demo-co', '.AIWS/x/plan.md', 'PROP-20261218-01', '另一个标题'))
+  assert.equal(normalizeKeyPart(' A b，C！'), 'abc')
+})
+
+test('CLI：JSONL 输出、确定性同字节、源只读、无宿主绝对路径', (t) => {
+  const { dir, company } = makeCompany(t)
+  putPlan(company, 'DEMO-2001', PLAN_A)
+  putPlan(company, 'DEMO-2002', PLAN_B)
+  const before = snapshot(company)
+  const a = cli(['--root', company])
+  const b = cli(['--root', company])
+  assert.equal(a.status, 0, a.stderr)
+  assert.equal(a.stdout, b.stdout, '同输入两次输出逐字节一致')
+  assert.equal(a.stderr, b.stderr)
+  const lines = a.stdout.trim().split('\n').map((l) => JSON.parse(l))
+  assert.equal(lines.length, 5, '3 + 2 条')
+  assert.deepEqual(Object.keys(lines[0]), ['proposal_id', 'title', 'background', 'expected', 'acceptance_criteria', 'priority', 'source_report', 'dedupe_key', 'status'])
+  assert.deepEqual(lines.map((l) => l.proposal_id), ['PROP-20261218-01', 'PROP-20261218-02', 'PROP-20261218-03', 'PROP-20261216-01', 'PROP-20261216-02'], '报告按相对路径排序')
+  assert.ok(lines.every((l) => l.source_report.startsWith('.AIWS/departments/')))
+  assert.ok(lines.every((l) => /^[0-9a-f]{64}$/.test(l.dedupe_key)))
+  assert.ok(!a.stdout.includes(company), '输出不含宿主绝对路径')
+  assert.ok(!a.stderr.includes(company), 'stderr 不含宿主绝对路径')
+  assert.deepEqual(snapshot(company), before, '源文件内容与 mtime 不变、无新增文件')
+
+  const j = cli(['--root', company, '--json'])
+  assert.equal(j.status, 0, j.stderr)
+  const s = JSON.parse(j.stdout)
+  assert.deepEqual([s.found, s.parsed, s.pending, s.skipped], [5, 5, 3, 0])
+  assert.equal(s.reports.length, 2)
+  assert.deepEqual(readdirSync(dir).sort(), ['demo-co'], '默认不落盘任何文件')
+})
+
+test('CLI：重复条目/跨报告同 ID 跳过留痕、不重复输出', (t) => {
+  const { company } = makeCompany(t)
+  putPlan(company, 'DEMO-2004', PLAN_DUP)
+  putPlan(company, 'DEMO-2005', PLAN_DUP.replace('DEMO-2004', 'DEMO-2005'))
+  const r = cli(['--root', company, '--json'])
+  assert.equal(r.status, 0, r.stderr)
+  const s = JSON.parse(r.stdout)
+  assert.equal(s.found, 6)
+  assert.equal(s.parsed, 2, '同内重复 1 次+跨报告同 ID 跳过；每份 3 条里仅 1 唯一')
+  assert.equal(s.skipped, 4)
+  const reasons = s.skipped_details.map((d) => d.reason).slice().sort()
+  assert.deepEqual(reasons, ['duplicate', 'duplicate-proposal-id', 'duplicate-proposal-id', 'duplicate-proposal-id'].sort())
+  const records = cli(['--root', company]).stdout.trim().split('\n').map((l) => JSON.parse(l))
+  assert.deepEqual(records.map((x) => x.proposal_id), ['PROP-20261218-01', 'PROP-20261218-02'])
+})
+
+test('CLI：坏文件/坏行不崩溃、跳过留痕、有效记录照常输出', (t) => {
+  const { company } = makeCompany(t)
+  putPlan(company, 'DEMO-2003', PLAN_BAD)
+  const badUtf8 = planPath(company, 'DEMO-2006')
+  mkdirSync(path.dirname(badUtf8), { recursive: true })
+  writeFileSync(badUtf8, Buffer.from([0xff, 0xfe, 0x00, 0x81, 0x41]))
+  putPlan(company, 'DEMO-2007', '')
+  const r = cli(['--root', company])
+  assert.equal(r.status, 0, r.stderr)
+  assert.deepEqual(r.stdout.trim().split('\n').map((l) => JSON.parse(l).proposal_id), ['PROP-20261218-10'])
+  assert.match(r.stderr, /非 UTF-8 文本/)
+  assert.match(r.stderr, /空文件/)
+  assert.match(r.stderr, /invalid-proposal-id/)
+  assert.match(r.stderr, /missing-title/)
+
+  const s = JSON.parse(cli(['--root', company, '--json']).stdout)
+  assert.equal(s.found, 3)
+  assert.equal(s.parsed, 1)
+  assert.equal(s.pending, 1)
+  assert.equal(s.skipped, 4)
+  const reasons = s.skipped_details.map((d) => d.reason).slice().sort()
+  assert.deepEqual(reasons, ['missing-title', 'invalid-proposal-id', '空文件', '非 UTF-8 文本'].sort())
+})
+
+test('CLI：--report 单文件与 --since-days 窗口过滤', (t) => {
+  const { company } = makeCompany(t)
+  const midnight = new Date().setHours(0, 0, 0, 0)
+  const oldFile = putPlan(company, 'DEMO-2001', PLAN_B, { mtime: midnight - 2 * DAY })
+  const newFile = putPlan(company, 'DEMO-2002', PLAN_A, { mtime: midnight + 3600_000 })
+  const one = cli(['--root', company, '--report', newFile, '--json'])
+  assert.equal(one.status, 0, one.stderr)
+  const j1 = JSON.parse(one.stdout)
+  assert.deepEqual([j1.found, j1.parsed, j1.skipped], [3, 3, 0])
+  assert.equal(j1.reports.length, 1)
+  assert.match(j1.reports[0], /DEMO-2002/)
+
+  const win = cli(['--root', company, '--since-days', '1', '--json'])
+  const jw = JSON.parse(win.stdout)
+  assert.deepEqual([jw.found, jw.parsed], [3, 3])
+  assert.ok(!jw.reports.some((f) => f.includes('DEMO-2001')))
+
+  const all = cli(['--root', company, '--json'])
+  assert.deepEqual([JSON.parse(all.stdout).found, JSON.parse(all.stdout).parsed], [5, 5])
+  assert.ok(statSync(oldFile).isFile() && statSync(newFile).isFile())
+})
+
+test('CLI：--out 才写文件（原子、无临时残留）；默认不写；--json+--out 写 JSONL', (t) => {
+  const { dir, company } = makeCompany(t)
+  putPlan(company, 'DEMO-2001', PLAN_A)
+  const outDir = path.join(dir, 'docs-out')
+  mkdirSync(outDir)
+  const out = path.join(outDir, 'proposals.jsonl')
+  const plain = cli(['--root', company])
+  assert.equal(plain.status, 0, plain.stderr)
+  assert.deepEqual(readdirSync(outDir), [], '默认不写')
+
+  const w = cli(['--root', company, '--out', out])
+  assert.equal(w.status, 0, w.stderr)
+  assert.equal(w.stdout, plain.stdout)
+  assert.equal(readFileSync(out, 'utf8'), plain.stdout)
+  assert.deepEqual(tmpLeft(outDir), [])
+
+  const out2 = path.join(outDir, 'proposals2.jsonl')
+  const j = cli(['--root', company, '--out', out2, '--json'])
+  assert.equal(j.status, 0, j.stderr)
+  assert.equal(JSON.parse(j.stdout).parsed, 3)
+  assert.equal(readFileSync(out2, 'utf8'), plain.stdout)
+  assert.deepEqual(tmpLeft(outDir), [])
+})
+
+test('CLI：用法错误 exit 2；--help exit 0；run() 可注入 IO', (t) => {
+  const { company } = makeCompany(t)
+  for (const args of [['--since-days', '0'], ['--since-days', 'x'], ['--bogus'], ['--out']]) {
+    const r = cli([...args, '--root', company])
+    assert.equal(r.status, 2, `${args.join(' ')} → ${r.status}`)
+    assert.match(r.stderr, /用法：node scripts\/ops\/proposal-capture\.mjs/)
+  }
+  const missing = cli(['--root', path.join(company, 'nope')])
+  assert.equal(missing.status, 2)
+  const help = cli(['--help'])
+  assert.equal(help.status, 0)
+  assert.match(help.stdout, /--since-days/)
+
+  putPlan(company, 'DEMO-2001', PLAN_A)
+  let out = '', err = ''
+  const io = { stdout: { write: (s) => { out += s } }, stderr: { write: (s) => { err += s } } }
+  assert.equal(run(['--root', company], io), 0)
+  assert.equal(out.trim().split('\n').length, 3)
+  assert.equal(err, '')
+})
