@@ -22,7 +22,7 @@
   → `tests 22 / pass 22 / fail 0 / skipped 0 / todo 0`；测试文件无 `skip/only/todo` 调用（仅 `skipped` 断言字段）。
 - 门禁：`node scripts/ops/precommit-gate.mjs` → `scan-repo-secrets PASS（newHits=0）`、
   `v0-doc-check PASS 6/6`、`precommit-gate PASS 2/2`，exit=0。
-- LOCAL-1705 回放（`--root /Volumes/BigDisk/companies/studio-dev --report …/LOCAL-1705/att1/deliverables/plan.md`）：
+- LOCAL-1705 回放（`--root <companyDir> --report …/LOCAL-1705/att1/deliverables/plan.md`）：
   - `--json`：`found=5, parsed=5, pending=5, skipped=0`；5 条均 `pending-info`、`reason=missing-acceptance-criteria`。
   - 样例含新字段：`source_role=PLN`、`priority=P2`、`risk_level=medium`，11 键序固定。
   - 两次运行 `cmp` 逐字节一致；源 `sha256`、`mtime/size` 前后不变；stdout/stderr/JSON 中宿主路径命中 0。
