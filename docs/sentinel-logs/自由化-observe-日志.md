@@ -45,3 +45,9 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 新格式（`PROP-YYYYMMDD-NN`）覆盖：12-16 LOCAL-1591 6/6、12-17 LOCAL-1648 5/5、12-18 LOCAL-1705 5/5 全解析；12-18 triage adopt 2/pending 3；
 - 口径：observe 的「连续 7 日 ≥95%」按 **live 报告日** 计；配额 hold 的 0 提案日如实记；若 7 个自然日内 live 报告日不足，则顺延至满 7 个报告日或另行说明（不伪造 parse 率）。
 - 旧格式兼容是否补（P-n→PROP 映射）留给 L0 后续小单；当前不影响新格式 live observe。
+
+## 2026-12-19 09:05 生产再部署（L2 仍关）
+- 空闲窗口（0 在途、配额 hold）部署 `814b5da8`（含 L2 外部审批人修复：lead/producer 由受控密钥+signers 绑定，不再要求公司名册；L2 开关仍全关）。
+- `[deploy] OK`；新 daemon **PID 43420**（旧 23857）；health ok、tick 前进；部署状态 active。
+- tag：`stable-2026-12-19b` = `814b5da8`；回滚点：`stable-2026-12-19`（`116fb208`）→ 再旧 `stable-2026-12-08g`（`ab284794`）。
+- 说明：代码已含外部审批人修法；L2 启用仍需：制作人批准 + 密钥文件/名单 + 生产 yaml 三闸开启 + 重启；当前未启用、未建单。
