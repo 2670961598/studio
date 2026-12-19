@@ -10,7 +10,7 @@
 | 日期 | 新提案（L0） | triage（adopt/pending/reject） | 备注 |
 |---|---|---|---|
 | 2026-12-18（基线/dry-run） | 5（LOCAL-1705：PROP-20261218-01…05） | 2 / 3 / 0 | 已落 `docs/sentinel-logs/triage-2026-12-18.{json,md}`；L0/L1 独立复验通过（`proposal-capture.review`、`proposal-review.review`、两份 delta-review） |
-| 2026-12-19 | 待当日报告 | 待跑 | 生产处于 HOLD_QUOTA_WAIT（GLM+opencode-go 周额度，12-21 15:48 重置）；09:00 PLN 若被 hold 则当日无新提案，按「0 提案日」记录 |
+| 2026-12-19 | **0**（09:00 PLN 被配额 hold，无新 plan） | 未跑（无新提案） | 生产 HOLD_QUOTA_WAIT（GLM+opencode-go 周额度，12-21 15:48 重置）；09:03 复核：今日 00:00 后无工时、无新 plan、hold 日志续报；队列 已交付 3117 / 新单 46 / Archived 113；按「0 提案日」记录，不计入解析率分母 |
 
 ## 运行命令（只读；不写平台/台账）
 ```bash
