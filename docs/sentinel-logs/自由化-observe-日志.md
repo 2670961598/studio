@@ -38,3 +38,10 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - L2 检查：生产 `daemon.yaml` **无** proposal-import 配置键 → 默认关；无建单/无索引写入/无 PATROL 审计；未注入审批密钥。
 - tag：`stable-2026-12-19` = `116fb208`；回滚点 = `ab284794`（`stable-2026-12-08g`），部署状态 `active 116fb208`。
 - L1 observe 第 1 日：09:00 PLN 任务因配额 hold，预计 0 提案日（09:03 复核）。
+
+## 2026-12-19 08:24 回溯解析基线（L0，非 live 观察日）
+- 近 14 日全量 `plan.md`（424 份，含各角色/历史）：`found=70 / parsed=22 / pending=22 / skipped=48`；
+- 48 条 skipped 全部来自 **PLN-1 旧格式 `P-n`**（reason=`missing-proposal-id`），属 program §2 L0「旧 `P-n` 格式兼容或显式降级」——显式降级、不丢原文（`skipped_details` 留痕）；
+- 新格式（`PROP-YYYYMMDD-NN`）覆盖：12-16 LOCAL-1591 6/6、12-17 LOCAL-1648 5/5、12-18 LOCAL-1705 5/5 全解析；12-18 triage adopt 2/pending 3；
+- 口径：observe 的「连续 7 日 ≥95%」按 **live 报告日** 计；配额 hold 的 0 提案日如实记；若 7 个自然日内 live 报告日不足，则顺延至满 7 个报告日或另行说明（不伪造 parse 率）。
+- 旧格式兼容是否补（P-n→PROP 映射）留给 L0 后续小单；当前不影响新格式 live observe。
