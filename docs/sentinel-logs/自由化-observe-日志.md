@@ -51,3 +51,10 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - `[deploy] OK`；新 daemon **PID 43420**（旧 23857）；health ok、tick 前进；部署状态 active。
 - tag：`stable-2026-12-19b` = `814b5da8`；回滚点：`stable-2026-12-19`（`116fb208`）→ 再旧 `stable-2026-12-08g`（`ab284794`）。
 - 说明：代码已含外部审批人修法；L2 启用仍需：制作人批准 + 密钥文件/名单 + 生产 yaml 三闸开启 + 重启；当前未启用、未建单。
+
+## 2026-12-19 09:20 回溯 triage 样本（retrospective，不计 live observe 天数）
+- 12-16（LOCAL-1591，PLN-1）：L0 found 6 / parsed 6 / pending 6 / skipped 0；triage **adopt 2 / pending-info 4 / reject 0**（adopt：PROP-20261216-01 low档接通 P0、PROP-20261216-05 失败类目计数监控 P2）。
+- 12-17（LOCAL-1648，PLN-1）：L0 found 5 / parsed 5 / pending 5 / skipped 0；triage **adopt 1 / pending-info 4 / reject 0**（adopt：PROP-20261217-02 low档接通改写 P1）。
+- 共性：L0 记录缺结构化验收标准→机械 pending-info；low 档 sources 化连续多日进入 adopt（与 12-18 的 02 一致）；值守/债面多为 pending；adopt 项已补全可测验收（id/check/evidence）。
+- 产物：`docs/sentinel-logs/triage-2026-12-16.{json,md}`、`triage-2026-12-17.{json,md}`；26 tests + gate PASS；零写入/零建单。
+- 口径：retrospective 仅补充观察样本，**不计入 live observe 7 天**；live 仍从 12-19 起（配额 hold 的 0 提案日如实记）。

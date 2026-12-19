@@ -1,0 +1,292 @@
+{
+  "schema_version": "proposal-review-v1",
+  "date": "2026-12-17",
+  "mode": "observe",
+  "observe": true,
+  "reviewer": "PR-1",
+  "proposalAutoCreate": false,
+  "killSwitch": false,
+  "counts": {
+    "total": 5,
+    "adopt": 1,
+    "pending-info": 4,
+    "reject": 0,
+    "skipped": 0
+  },
+  "items": [
+    {
+      "proposal_id": "PROP-20261217-01",
+      "source_role": "PLN",
+      "title": "值守恢复或退役决断（最高优先）",
+      "priority": "P2",
+      "risk_level": "medium",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1648/att1/deliverables/plan.md",
+      "dedupe_key": "5da9afb84a2fa3a2c20586a880ca1825a9042ebb6ff4e5e194fb38107e4275e1",
+      "status": "pending-info",
+      "verdict": "pending-info",
+      "total_score": 8,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "对应 P0 制作人侧双流停摆（哨班 46.9h/23 班、侦察缺席）。"
+        },
+        "acceptance": {
+          "score": 1,
+          "reason": "只给恢复或退役二选一方向，缺 owner/期限/判据/证据。"
+        },
+        "value_cost": {
+          "score": 1,
+          "reason": "消除值守真空收益高，但执行在制作人侧，成本与节奏未定。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "12-16-02 已提值守恢复，属重申可合并。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "依赖制作人侧工作流与排期，需先定 owner 与档位。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "不触契约/权限/凭据/安全/生产写入面。"
+        }
+      },
+      "acceptance_criteria": [],
+      "acceptance_suggestion": "补 A1 决议落盘：恢复或退役二选一，含 owner/时刻/范围/复核日；A2 若恢复：12 班制最低产出＋agy 探针执行证据；A3 若退役：写明哨班/前沿侦察停止后的告警口径与只读查询证据。",
+      "rationale": "值守真空 P0 风险但本项只有方向，缺决断/owner/判据；退回补料。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": false,
+        "acceptance_reason": "missing-acceptance-criteria",
+        "forced_verdict": "pending-info",
+        "forced_verdict_reason": "missing-acceptance-criteria",
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261217-02",
+      "source_role": "PLN",
+      "title": "low 档接通改写",
+      "priority": "P1",
+      "risk_level": "medium",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1648/att1/deliverables/plan.md",
+      "dedupe_key": "4c8e8e92c286386ad42aa423345d5916bb6151eefa6e4650bde89f682e3c2e5d",
+      "status": "pending-info",
+      "verdict": "adopt",
+      "total_score": 8,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "直击 P0 low 档失血（9 日累计 ~$281–328、第 9 日未动）。"
+        },
+        "acceptance": {
+          "score": 1,
+          "reason": "有 sources 形与主源方向，但未给三面可测锚与量化目标，可精确定义。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "mid 双源已验证，日省 ~$40、9 日失血 $281–328，改配置成本低。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "12-16-01/12-15 已提同一改造，属高优先重申，本轮应收敛拍板。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "依赖生产 models.yaml 授权、备份、灰度与回滚。"
+        },
+        "contract_security": {
+          "score": 1,
+          "reason": "只改路由配置不触契约/凭据；但影响生产路由/成本须授权。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "变更前备份 models.yaml，diff 仅限 low 段 sources（主源 go-dsflash，备源/价格/cooldown）。",
+          "evidence": "配置 diff 与备份记录"
+        },
+        {
+          "id": "A2",
+          "check": "reload/生效后 healthz routing.sources 含 low 且结构合法。",
+          "evidence": "healthz 输出"
+        },
+        {
+          "id": "A3",
+          "check": "首张 OPS-1 派发实际走 opencode-go/deepseek-v4.1-flash，台账出对应计费行。",
+          "evidence": "work_records/cost_daily 只读查询"
+        },
+        {
+          "id": "A4",
+          "check": "24h 灰度 OPS-1 成本较 12-17 基线降 ≥60%/约日省 $40，GATE_FAIL/ESCALATE 不上升。",
+          "evidence": "cost_daily 对比"
+        },
+        {
+          "id": "A5",
+          "check": "回滚 ≤5 分钟恢复旧 low 映射并 healthz 复核。",
+          "evidence": "回滚演练记录与 healthz"
+        }
+      ],
+      "acceptance_suggestion": "已补全 A1–A5；建议独立 verifier 复核并制作人/ENG-0 签收。",
+      "rationale": "low 档失血 P0、9 日累计 ~$281–328，补全验收后 adopt P1；生产路由需授权/备份/灰度/回滚。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": false,
+        "acceptance_reason": "missing-acceptance-criteria",
+        "forced_verdict": "pending-info",
+        "forced_verdict_reason": "missing-acceptance-criteria",
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261217-03",
+      "source_role": "PLN",
+      "title": "双触阈值护栏决断",
+      "priority": "P2",
+      "risk_level": "high",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1648/att1/deliverables/plan.md",
+      "dedupe_key": "91a6671f456a49ba72a56cede3618527976b06b28e578cdf41c9e6c8701fe7d1",
+      "status": "pending-info",
+      "verdict": "pending-info",
+      "total_score": 7,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "对应 P1 双触成本阈值（12-15 桶 $65.50、12-16 预计续触）。"
+        },
+        "acceptance": {
+          "score": 1,
+          "reason": "只有设日上限/护栏方向，缺阈值/触发动作/落点/验证口径。"
+        },
+        "value_cost": {
+          "score": 1,
+          "reason": "预算护栏收益真实，但成本上限与实现机制未评估。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "12-16-03 reserve/成本告警线与 12-15 预算讨论属重申可合并。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "依赖制作人/预算授权与配置落点，需前置批准。"
+        },
+        "contract_security": {
+          "score": 1,
+          "reason": "预算面属高风险，须制作人批；不触凭据。"
+        }
+      },
+      "acceptance_criteria": [],
+      "acceptance_suggestion": "补 A1 明确日上限/护栏阈值与落点；A2 超限触发动作（降档/暂停/告警）与可验证证据；A3 回滚或豁免演练记录；并注明制作人对预算面的批复与 owner。",
+      "rationale": "双触 $65.50 真实但只提方向，阈值/执行/授权未定，预算面需制作人批；退回补料。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": false,
+        "acceptance_reason": "missing-acceptance-criteria",
+        "forced_verdict": "pending-info",
+        "forced_verdict_reason": "missing-acceptance-criteria",
+        "risk_keyword_flags": [
+          "预算"
+        ]
+      }
+    },
+    {
+      "proposal_id": "PROP-20261217-04",
+      "source_role": "PLN",
+      "title": "债面清仓",
+      "priority": "P2",
+      "risk_level": "medium",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1648/att1/deliverables/plan.md",
+      "dedupe_key": "0862aeae1d2755a9720a1d9587f681fe80ff2aaf958af2ee7896be20a8d5e2f8",
+      "status": "pending-info",
+      "verdict": "pending-info",
+      "total_score": 6,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "对应 P1 债务滞留（LOCAL-1390 无核收第 5 日、bug 池 23 最老 40 天）。"
+        },
+        "acceptance": {
+          "score": 0,
+          "reason": "两项捆绑，无逐项清单/owner/核收或归档判据，整体不可测。"
+        },
+        "value_cost": {
+          "score": 1,
+          "reason": "清债收益真实，但批处理/归档成本未评估。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "12-16-04/12-18-04 同类债面重申，可收敛。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "需 owner 分工与批处理/归档授权口径。"
+        },
+        "contract_security": {
+          "score": 1,
+          "reason": "归档/批处理可能涉权限或平台写操作，需授权边界。"
+        }
+      },
+      "acceptance_criteria": [],
+      "acceptance_suggestion": "拆为 LOCAL-1390 核收决断与 bug 池 23 清仓两项；逐项给清单/owner/批处理或归档判据及台账只读证据，最老 40 天项优先，注明平台写操作授权人。",
+      "rationale": "债面真实但两包捆绑、无清单/owner/验收口径；退回拆分补料。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": false,
+        "acceptance_reason": "missing-acceptance-criteria",
+        "forced_verdict": "pending-info",
+        "forced_verdict_reason": "missing-acceptance-criteria",
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261217-05",
+      "source_role": "PLN",
+      "title": "路由面卫生",
+      "priority": "P2",
+      "risk_level": "medium",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1648/att1/deliverables/plan.md",
+      "dedupe_key": "c3120dbf6b4c9adc67edbdf77a0b8ab9608ef734d498a92f2a5957b82b343839",
+      "status": "pending-info",
+      "verdict": "pending-info",
+      "total_score": 6,
+      "scores": {
+        "mission": {
+          "score": 1,
+          "reason": "路由面卫生属 P2 观测尾项，与头号风险间接相关。"
+        },
+        "acceptance": {
+          "score": 1,
+          "reason": "两项动作具体（首验/降位、价行补录），但二选一判据与证据未定。"
+        },
+        "value_cost": {
+          "score": 1,
+          "reason": "可消除 never-success 9 日与缺价行，成本低但收益有限。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "12-16-06 尾项包已含同两项，属重复重申。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "首验依赖配额/路由授权，价行补录依赖价格来源确认。"
+        },
+        "contract_security": {
+          "score": 1,
+          "reason": "改路由/价目配置需授权，不触凭据红线。"
+        }
+      },
+      "acceptance_criteria": [],
+      "acceptance_suggestion": "补 A1 GLM-5.4 首验或降位的二选一判据、时限与 owner；A2 GLM-5.3-Flash 价行补录的价格来源、字段与证据（价目文件只读输出）；A3 变更后 healthz/价目只读复核。",
+      "rationale": "两项路由尾项可精确定义但未定二选一与价格证据，且与 12-16 尾项包重复；退回补料。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": false,
+        "acceptance_reason": "missing-acceptance-criteria",
+        "forced_verdict": "pending-info",
+        "forced_verdict_reason": "missing-acceptance-criteria",
+        "risk_keyword_flags": []
+      }
+    }
+  ],
+  "skipped_details": []
+}
