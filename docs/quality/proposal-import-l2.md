@@ -268,7 +268,7 @@ report/plan.md ─(L0 capture)→ collected
       开启但缺密钥/文件坏须启动拒启（fail-closed）。
 - [ ] 审批文件位于 `<companyDir>/control/proposal-import.approvals.json`，属主=daemon 运行用户，权限 `0600`（禁组/其他写）。
 - [ ] 已修复启用前阻塞：原实现要求 actor ∈ 公司名册 `people[]`，但 Lead/制作人为外部审批人、公司名册
-      （38 人）无 LEAD/PRODUCER 工号，开闸后无法审批/建单；修法=lead/producer 仅由受控密钥+signers 绑定
+      （29 人）无 LEAD/PRODUCER 工号，开闸后无法审批/建单；修法=lead/producer 仅由受控密钥+signers 绑定
       （名册内 actor 仍可，非 lead/producer 角色才查名册），并补齐外部/名册内通过及未知 actor/错 key/role
       不匹配/坏签名拒绝测试（§2.1.4）。
 - [ ] 已跑通：新测试 26 例（`proposal-import.test.ts` 19 例 + `proposal-import-wiring.test.ts` 7 例）、
