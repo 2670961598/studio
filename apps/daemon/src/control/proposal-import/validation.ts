@@ -398,7 +398,11 @@ function verifyApproval(
   }
   if (typeof key.secret !== 'string' || key.secret === '') return { ok: false, reason: 'invalid-approval-key' }
   if (key.actor.trim() !== actor || key.role !== appr['role']) return { ok: false, reason: 'approval-role-unbound' }
-  if (!people.some((p) => p.id === actor)) return { ok: false, reason: 'approval-actor-not-in-roster' }
+  // Lead/制作人为外部审批人：由受控审批密钥（key.actor/keyId/HMAC）与 signers 名单绑定即可，
+  // 不要求存在于公司名册 people[]；仅非 lead/producer 角色（若未来存在）才校验名册。
+  if (appr['role'] !== 'lead' && appr['role'] !== 'producer' && !people.some((p) => p.id === actor)) {
+    return { ok: false, reason: 'approval-actor-not-in-roster' }
+  }
   const signing = approvalSigningString({
     actor,
     approved_at: appr['approved_at'],

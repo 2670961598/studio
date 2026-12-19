@@ -53,8 +53,12 @@
    - `actor`（非空具名，trim 后 ≤128，无宿主路径）与 `role∈{lead,producer}`（制作人/Lead；ENG/评审不得代批）
    - **role 绑定名单/来源**：`actor/role/key_id` 必须与 `signers` 同一 actor 条目完全一致，否则拒
      `approval-role-unbound`（role 不得仅自报）。dry-run/L0/L1 只记录并校验该名单一致；
-     daemon 消费时须再以运行时密钥注册表（keyId→secret+actor+role）与公司名册交叉核对后才采信
-     （最小 L2：dry-run 校格式/字段绑定/名单一致，daemon 校密钥与权威名单）。
+     daemon 消费时须再以运行时密钥注册表（keyId→secret+actor+role）复核后才采信
+     （最小 L2：dry-run 校格式/字段绑定/名单一致，daemon 校密钥）。
+   - **外部审批人**：`role` 为 `lead` 或 `producer` 时，actor 由受控审批密钥文件
+     （`key.actor`/`keyId`/HMAC）与 `signers` 名单绑定即可，**不要求**存在于公司名册 `people[]`；
+     若 actor 恰在名册也不影响。公司名册校验仅适用于非 `lead`/`producer` 角色（当前不存在；若未来新增）。
+     仍须拒绝：key 不匹配、role 不匹配、keyId 未知、签名坏、actor 未在 `signers` 或 keys。
    - `approved_at`（ISO-8601 带时区时刻）
    - `approved_content_hash`：对 `{proposal_id,title,source_report,priority,dedupe_key,acceptance_criteria}`
      的规范 JSON（键排序、无额外空白）取 sha256，与脚本重算值一致
@@ -191,13 +195,13 @@ report/plan.md ─(L0 capture)→ collected
 |---|---|
 | 类型/常量/开关/kv 键/请求与回执形状 | `apps/daemon/src/control/proposal-import/types.ts` |
 | 控制面通道复用（原子写/分类读/lstat 安全读/消费改名 `.consume`/回执） | `apps/daemon/src/control/proposal-import/channel.ts` |
-| 请求/triage/L0 校验、验收按 id 合并、内容 hash、HMAC-SHA256 验签、名单/名册/keyId/时刻、描述渲染 | `apps/daemon/src/control/proposal-import/validation.ts` |
+| 请求/triage/L0 校验、验收按 id 合并、内容 hash、HMAC-SHA256 验签、名单/外部审批人绑定/keyId/时刻、描述渲染 | `apps/daemon/src/control/proposal-import/validation.ts` |
 | 拍边界消费：四重开关、kill fail-closed、幂等索引、日帽、网关建单、失败不写索引、PATROL note | `apps/daemon/src/control/proposal-import/consumer.ts` |
 | serve 装配适配（Ledger→最小 store；默认关返回 undefined） | `apps/daemon/src/control/proposal-import/serve-wire.ts` |
 | 配置缺省/解析（点号扁平键；缺省全关） | `apps/daemon/src/assembly/serve/config-types.ts`、`config.ts` |
 | 拍边界接线（`proposalImport?.check()`；运行时密钥表注入 opts） | `apps/daemon/src/assembly/serve/runtime.ts`、`run.ts`、`runtime-types.ts` |
 | 审批密钥受控文件装载（lstat/属主/禁组其他写/格式校验；默认关零读取；开闸缺失=fail-closed 拒启） | `apps/daemon/src/control/proposal-import/approval-keys.ts`、`serve-wire.ts` |
-| 测试（25 例） | `apps/daemon/test/v2/control/proposal-import.test.ts`（18 例）、`proposal-import-wiring.test.ts`（7 例） |
+| 测试（26 例） | `apps/daemon/test/v2/control/proposal-import.test.ts`（19 例）、`proposal-import-wiring.test.ts`（7 例） |
 
 ### 8.2 配置键（daemon.yaml 全景；缺省=关；密钥/名单不入 yaml）
 
@@ -229,7 +233,8 @@ report/plan.md ─(L0 capture)→ collected
 四重开关全开（`proposalAutoCreate=false`）但未注入密钥、文件缺失/格式坏/权限过宽/属主不符/符号链接时，
 装配期 `CONFIG_INVALID/proposal-import-approval-keys-*` **拒启**（fail-closed，不静默降级为空表）；错误与日志只报
 原因/把数，不含密钥、keyId 或宿主路径。`ProposalApprovalKey = { keyId, secret, actor, role: 'lead'|'producer', expiresAt? }`；
-审批 `signers[]` 必须与运行时密钥表同 actor/role/key_id 一致，且 actor 必须在公司名册 `people[].id`
+审批 `signers[]` 必须与运行时密钥表同 actor/role/key_id 一致；**Lead/制作人为外部审批人**，actor 由受控
+密钥+signers 绑定即可，公司名册非必需（名册内 actor 仍可）；名册校验仅适用于非 lead/producer 角色
 （`approval-actor-not-in-roster`）。
 
 ### 8.3 请求文件形状（ops 输入约定）
@@ -258,10 +263,15 @@ report/plan.md ─(L0 capture)→ collected
 - [ ] 制作人书面批准首次启用 L2 与首张单（§6 批复点②③）。
 - [ ] 受控秘密源生成审批 HMAC 密钥（独立于 API hooks `signingSecret`），写入 0600 受控密钥文件（属主=daemon，
       禁组/其他写），经 env `STUDIO_PROPOSAL_IMPORT_APPROVAL_KEYS_FILE` 或 yaml `proposalImport.approvalKeysFile`
-      （或编程注入 `proposalImportApprovalKeys`）接线；名单 `signers[]`（actor/role/key_id）与运行时密钥表、
-      公司名册三方一致；轮换/宽限期（`expiresAt`）已演练；开启但缺密钥/文件坏须启动拒启（fail-closed）。
+      （或编程注入 `proposalImportApprovalKeys`）接线；名单 `signers[]`（actor/role/key_id）与运行时密钥表
+      一致（Lead/制作人为外部审批人，无需公司名册工号；名册内 actor 仍可）；轮换/宽限期（`expiresAt`）已演练；
+      开启但缺密钥/文件坏须启动拒启（fail-closed）。
 - [ ] 审批文件位于 `<companyDir>/control/proposal-import.approvals.json`，属主=daemon 运行用户，权限 `0600`（禁组/其他写）。
-- [ ] 已跑通：新测试 25 例（`proposal-import.test.ts` 18 例 + `proposal-import-wiring.test.ts` 7 例）、
+- [ ] 已修复启用前阻塞：原实现要求 actor ∈ 公司名册 `people[]`，但 Lead/制作人为外部审批人、公司名册
+      （38 人）无 LEAD/PRODUCER 工号，开闸后无法审批/建单；修法=lead/producer 仅由受控密钥+signers 绑定
+      （名册内 actor 仍可，非 lead/producer 角色才查名册），并补齐外部/名册内通过及未知 actor/错 key/role
+      不匹配/坏签名拒绝测试（§2.1.4）。
+- [ ] 已跑通：新测试 26 例（`proposal-import.test.ts` 19 例 + `proposal-import-wiring.test.ts` 7 例）、
       `vitest.v2.config.ts` 相关测试、`tsc --noEmit`、`node scripts/guards/boundaries.mjs`、
       `node scripts/ops/precommit-gate.mjs` 全部 exit 0。
 - [ ] `daemon_kv proposal.kill` 未置位且语义演练（未知态 fail-closed）；`proposalAutoCreate` 确认为 `false`。

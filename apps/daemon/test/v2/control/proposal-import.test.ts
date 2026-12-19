@@ -60,6 +60,7 @@ interface CaseOver {
   approvalsMode?: number
   noApprovalsFile?: boolean
   people?: Array<{ id: string }>
+  role?: string
   id?: string
   pid?: string
   listIssues?: IssueRecord[]
@@ -105,7 +106,7 @@ function makeFixture(over: CaseOver = {}) {
   })
   const keyId = over.keyId ?? KEY_ID
   const actor = ACTOR
-  const role = 'producer'
+  const role = over.role ?? 'producer'
   const approvedAt = '2026-12-18T12:00:00Z'
   const signature = over.signatureOverride ?? (awaitHmac(SECRET, approvalSigningString({
     actor, approved_at: approvedAt, approved_content_hash: hash, proposal_id: pid, role,
@@ -159,7 +160,7 @@ function makeFixture(over: CaseOver = {}) {
     appendEvent: (rec) => { events.push(rec) },
     listProposalEntries: () => [...kv.entries()].map(([key, value]) => ({ key, value })),
   }
-  const keys = over.keys ?? [{ keyId: KEY_ID, secret: SECRET, actor: ACTOR, role: 'producer' }]
+  const keys = over.keys ?? [{ keyId: KEY_ID, secret: SECRET, actor: ACTOR, role }]
   const switches: ProposalImportSwitches = {
     programEnabled: true, l2: true, importEnabled: true, proposalAutoCreate: false,
     ...over.switches,
@@ -294,9 +295,35 @@ describe('L2 消费前置条件 fail-closed', () => {
     expect(await badTime.face.check()).toMatchObject({ kind: 'rejected', reason: 'invalid-approval-time' })
     expect(badTime.created.length).toBe(0)
 
-    const noRoster = makeFixture({ people: [{ id: 'OTHER-1' }] })
-    expect(await noRoster.face.check()).toMatchObject({ kind: 'rejected', reason: 'approval-actor-not-in-roster' })
-    expect(noRoster.created.length).toBe(0)
+    const actorKeyMismatch = makeFixture({
+      keys: [{ keyId: KEY_ID, secret: SECRET, actor: 'OTHER-1', role: 'producer' }],
+    })
+    expect(await actorKeyMismatch.face.check()).toMatchObject({ kind: 'rejected', reason: 'approval-role-unbound' })
+    expect(actorKeyMismatch.created.length).toBe(0)
+
+    const actorNotInSigners = makeFixture({
+      signers: [{ actor: 'OTHER-1', role: 'producer', key_id: KEY_ID }],
+    })
+    expect(await actorNotInSigners.face.check()).toMatchObject({ kind: 'rejected', reason: 'approval-role-unbound' })
+    expect(actorNotInSigners.created.length).toBe(0)
+
+    const actorNotInKeys = makeFixture({
+      signers: [{ actor: 'OTHER-1', role: 'producer', key_id: KEY_ID }],
+      approvals: [{ ...baseApproval(), actor: 'OTHER-1' }],
+    })
+    expect(await actorNotInKeys.face.check()).toMatchObject({ kind: 'rejected', reason: 'approval-role-unbound' })
+    expect(actorNotInKeys.created.length).toBe(0)
+  })
+
+  it('外部 Lead/制作人（不在公司名册）可按受控密钥+signers 通过建单；名册内 actor 仍可通过', async () => {
+    for (const role of ['producer', 'lead']) {
+      const external = makeFixture({ role, people: [{ id: 'OTHER-1' }] })
+      expect(await external.face.check()).toMatchObject({ kind: 'created', proposalId: PID, issueId: 'T-1' })
+      expect(external.created.length).toBe(1)
+    }
+    const inRoster = makeFixture({ people: [{ id: ACTOR }] })
+    expect(await inRoster.face.check()).toMatchObject({ kind: 'created', proposalId: PID, issueId: 'T-1' })
+    expect(inRoster.created.length).toBe(1)
   })
 
   it('审批文件权限过宽（组/其他写）=rejected 不建单', async () => {
