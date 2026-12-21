@@ -1,0 +1,304 @@
+{
+  "schema_version": "proposal-review-v1",
+  "date": "2026-12-20",
+  "mode": "observe",
+  "observe": true,
+  "reviewer": "PR-1",
+  "proposalAutoCreate": false,
+  "killSwitch": false,
+  "counts": {
+    "total": 4,
+    "adopt": 3,
+    "pending-info": 1,
+    "reject": 0,
+    "skipped": 0
+  },
+  "items": [
+    {
+      "proposal_id": "PROP-20261220-01",
+      "source_role": "PLN",
+      "title": "canary 启用/升级重启纪律执行规程（P1）",
+      "priority": "P1",
+      "risk_level": "medium",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1819/att1/deliverables/plan.md",
+      "dedupe_key": "83c14db5c9a4266c23a9746b0596103af27a5a7ea3f9f00a700ccd64a1b56cbd",
+      "status": "collected",
+      "verdict": "adopt",
+      "total_score": 10,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "直击 R9 新 P1：L2 canary 三连重启打断 4 在途作业，重启纪律是恢复期头号操作风险。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "A1–A5 覆盖规程文本、硬门与例外审批、下次实例留痕、例外演练与量化对照，均有可测 check/evidence。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "一份前置检查单即可收敛重启违纪复发面，成本低且无需先改调度实现。"
+        },
+        "duplication": {
+          "score": 2,
+          "reason": "既往 triage 无重启纪律提案，属首次针对该违纪面提出。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "规程件本身无强阻塞，但硬门与例外审批依赖制作人/Lead 签批及受权通道配合。"
+        },
+        "contract_security": {
+          "score": 1,
+          "reason": "触及生产重启操作与在途作业安全，需授权与审计留痕；不触契约/凭据红线。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "规程文档落盘 docs 下，含前置检查单三段：在途工单只读查询命令、择窗判据、受权通道触发条件；并引用 docs/17-§2 控制面与 12-21 L2 首单运行档 §五",
+          "evidence": "规程文档相对路径＋三段对应行号"
+        },
+        {
+          "id": "A2",
+          "check": "规程含「在途非零禁直接重启」硬门，并定义制作人或 Lead 二选一签批的例外路径与记录字段",
+          "evidence": "规程硬门段落行号＋审批记录样例字段"
+        },
+        {
+          "id": "A3",
+          "check": "下一次 canary/升级重启实例执行前留存只读在途清单快照，在途为零或附受权通道审批与事件留痕",
+          "evidence": "在途清单查询输出＋事件行或操作留痕（只读）"
+        },
+        {
+          "id": "A4",
+          "check": "完成 1 次例外分支回放演练：在途非零时走择窗或受权通道二选一，并产出演练记录",
+          "evidence": "演练记录文件相对路径＋步骤与结果"
+        },
+        {
+          "id": "A5",
+          "check": "量化对照表：12-21 三连重启在途打断数基线 vs 规程执行后实例的在途打断数",
+          "evidence": "对照表（报告内，含两列数值与取数时刻）"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "直击 R9 恢复期重启违纪且验收完整；adopt P1 交 L2 人工确认，执行实例按规程留痕。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261220-02",
+      "source_role": "PLN",
+      "title": "L2 canary 坏单处置件（P2）",
+      "priority": "P2",
+      "risk_level": "low",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1819/att1/deliverables/plan.md",
+      "dedupe_key": "561a6c9c675d91df0a84acb4f4b6db8c4cf4b1d075bc2b29d99fac80323f5819",
+      "status": "collected",
+      "verdict": "adopt",
+      "total_score": 10,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "直接解锁已 adopt 的 19-04/19-05 落地并清理 3 张坏单与 pinned 滞留，关联 R4 通道吞吐。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "A1–A4 覆盖三单处置表签收、状态前后对照、pinned 清理留痕与两案恢复派发，均可测。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "三张坏单卡住两件已采纳案，逐单处置表成本低且可直接恢复通道吞吐。"
+        },
+        "duplication": {
+          "score": 2,
+          "reason": "此前无坏单处置提案，属 canary 首启用后的新问题，非重复项。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "处置表需制作人签收，pinned 清理与状态变更需择无在途窗或受权通道。"
+        },
+        "contract_security": {
+          "score": 1,
+          "reason": "涉及新单状态修正与生产配置 pinnedTickets 清理，需授权、留痕与回滚；不触契约/凭据。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "处置表覆盖 LOCAL-1896/1897/1898 全量，逐单含单号、卡点归因、修描述/归档/重发三选一、推荐项与制作人签收列",
+          "evidence": "处置表文件相对路径＋签收行"
+        },
+        {
+          "id": "A2",
+          "check": "处置执行后三单离开新单态或状态与决议一致，并给执行前后计数对照",
+          "evidence": "ticket_mirror 前后对照（只读查询输出）"
+        },
+        {
+          "id": "A3",
+          "check": "pinnedTickets 清理完成且执行窗在途为零，或附受权通道审批与事件留痕",
+          "evidence": "配置前后对照＋事件行"
+        },
+        {
+          "id": "A4",
+          "check": "关联 19-04/19-05 的两张实现单重新可派发，或给出明确改期决议并留档",
+          "evidence": "派发记录或改期决议文件"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "三坏单卡住已采纳案，处置表与清理验收完整且成本低；adopt P2 交 L2 人工确认。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261220-03",
+      "source_role": "PLN",
+      "title": "槽位延迟三段观测面（P2）",
+      "priority": "P2",
+      "risk_level": "low",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1819/att1/deliverables/plan.md",
+      "dedupe_key": "6cd7926be47d8bc2ddeb6122eea0d9e53e38daf78ba1b455e459f7497898393d",
+      "status": "collected",
+      "verdict": "adopt",
+      "total_score": 9,
+      "scores": {
+        "mission": {
+          "score": 1,
+          "reason": "为积压补跑提供可复算延迟指标，支撑 R2/R8 观测但未直接解除停摆。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "A1–A4 明确三段定义、两槽回放命中 31.2h/36.2h、连续 3 份日报复算与零行为改动，均可测。"
+        },
+        "value_cost": {
+          "score": 1,
+          "reason": "纯观测收益真实，但键面与日报口径二选一使实现范围与成本待收敛。"
+        },
+        "duplication": {
+          "score": 2,
+          "reason": "既往 triage 无槽位延迟观测提案，属首次提出。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "日报口径可由 PLN 直接落盘；若选 daemon_kv 只读键则依赖 daemon 改动与发布授权。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "纯只读观测或日报固定口径，零调度/派发/计费行为改动；不触权限/凭据。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "在 daemon_kv 只读键 slot_latency（job/fire_ms/dispatch_ms/harvest_ms）与 PLN 日报固定三行口径中选定其一并落盘，写明 fire→dispatch→harvest 三段定义与计算式",
+          "evidence": "键样例输出或口径文档＋路由选定说明"
+        },
+        {
+          "id": "A2",
+          "check": "以 12-19/12-20 两 PLN 槽回放，31.2h/36.2h 两值命中",
+          "evidence": "回放计算输出"
+        },
+        {
+          "id": "A3",
+          "check": "连续 3 份日报含该行，且数值可按复算式独立复算",
+          "evidence": "三份日报行＋复算式"
+        },
+        {
+          "id": "A4",
+          "check": "零调度/派发/计费行为改动，仅纯只读新增",
+          "evidence": "行为前后对照（只读查询）"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "观测口径缺口明确、验收可复算且零行为改动；adopt P2，实施前在键面与日报口径中选定其一并留档。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261220-04",
+      "source_role": "PLN",
+      "title": "notify 链归因件补料重申（P3）",
+      "priority": "P3",
+      "risk_level": "low",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1819/att1/deliverables/plan.md",
+      "dedupe_key": "1e0c91f8b0e08749915c65460d4292fb5389c029d9d8ded99c291f609818e815",
+      "status": "collected",
+      "verdict": "pending-info",
+      "total_score": 8,
+      "scores": {
+        "mission": {
+          "score": 1,
+          "reason": "notify 全败影响汇报通知链，与 R6 间接相关，不阻塞主流程。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "补料后 A1–A4 已含 owner=PLN-1、目标窗、近 3 窗取数口径、样本节与动作 owner/排期，可测。"
+        },
+        "value_cost": {
+          "score": 1,
+          "reason": "只读归因成本低，但收益限于通知链降噪且 P3 排序靠后。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "系 19-06 退回后的补料重申，同议题收敛而非新主题。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "需访问 chatd/网关日志并确认日志属主，动作排期依赖后续窗口。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "只读日志归因与报告落盘，不改运行时/契约/凭据。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "归因报告头三行含 owner=PLN-1/目标窗/取数口径（样本窗与抽取规则）",
+          "evidence": "报告文件头三行"
+        },
+        {
+          "id": "A2",
+          "check": "样本节覆盖近 3 窗（12-18 13 例＋12-21 53 例＋空窗申报），错误原文/时刻/链层齐",
+          "evidence": "报告样本节＋行号"
+        },
+        {
+          "id": "A3",
+          "check": "可复现只读定位命令清单（含日志读路径与属主标注）",
+          "evidence": "命令与输出片段"
+        },
+        {
+          "id": "A4",
+          "check": "1-3 条后续动作各含 owner 与排期，排入 P0-P2 之后队列",
+          "evidence": "报告结论节"
+        }
+      ],
+      "acceptance_suggestion": "维持 P3 排队；将补料三件（owner=PLN-1、目标窗=下槽起 3 日内、取数口径=近 3 窗 notify PATROL 全量）与 A1–A4 在报告中逐项对齐后复审；若通知链失败升级为业务阻塞，再提优先级至 P2 并重评。",
+      "rationale": "补料已齐但 P3 低影响未达建单阈值；维持 P3 退回补料排队，待优先级重评或阻塞升级再议。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": []
+      }
+    }
+  ],
+  "skipped_details": []
+}
