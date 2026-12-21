@@ -11,6 +11,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import type { EventRecord, FlowPlatform, IssueCreate, IssueRecord } from '@studio-next/contract'
+import { DEFAULT_FLOW_TABLE, resolveTicketFlow } from '@studio-next/core'
 import { parseDaemonConfig } from '../../../src/assembly/serve/config.ts'
 import {
   approvalSigningString,
@@ -424,6 +425,13 @@ describe('L2 消费前置条件 fail-closed', () => {
   })
 })
 
+describe('L2 建单 level=0 保证 task 回退 L0 流', () => {
+  it('resolveTicketFlow(task, 0) 命中 L0 流（缺 level 则为 undefined）', () => {
+    expect(resolveTicketFlow(DEFAULT_FLOW_TABLE, 'task', 0)?.mainline[0]).toBe('新单')
+    expect(resolveTicketFlow(DEFAULT_FLOW_TABLE, 'task', undefined)).toBeUndefined()
+  })
+})
+
 describe('L2 成功建单/索引/审计/失败不写索引', () => {
   it('成功：经注入 platform.issues.create 建单（type=task/初始态=新单/不 assign 不 approve），写双索引+lastSeenId+消费请求+PATROL note', async () => {
     const f = makeFixture()
@@ -433,11 +441,12 @@ describe('L2 成功建单/索引/审计/失败不写索引', () => {
     const payload = f.created[0] as unknown as Record<string, unknown>
     expect(payload['type']).toBe('task')
     expect(payload['initialState']).toBe('新单')
+    expect(payload['level']).toBe(0)
     expect(payload['title']).toBe(`[提案] ${PID} ${TITLE}`)
     expect(String(payload['description'])).toContain('## 验收标准')
     expect(Object.prototype.hasOwnProperty.call(payload, 'assignee')).toBe(false)
     expect(Object.prototype.hasOwnProperty.call(payload, 'approve')).toBe(false)
-    expect(Object.keys(payload).sort()).toEqual(['description', 'initialState', 'title', 'type'])
+    expect(Object.keys(payload).sort()).toEqual(['description', 'initialState', 'level', 'title', 'type'])
 
     const seen = JSON.parse(f.kv.get(`proposal.seen.${DEDUPE}`) ?? 'null') as Record<string, unknown>
     expect(seen['state']).toBe('ticket-created')

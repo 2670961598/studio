@@ -97,7 +97,9 @@
 - 建单 payload（字段语义；daemon 实现时映射到既有网关 `issues.create`）：
   - `title` = `[提案] <proposal_id> <title>`
   - `description` 含固定块：背景、期望、验收标准 JSON 块、来源报告、去重键、评审摘要（reviewer/rationale/总分）
-  - `type='task'`、`initialState='新单'`；不传 assignee/approve 类指令。
+  - `type='task'`、`initialState='新单'`、`level=0`；不传 assignee/approve 类指令。
+    必须带 `level=0`：`task` 是保留词无 `T:task` 类型流，缺 level/level=1 时 `resolveTicketFlow` 解析失败→NOOP_UNKNOWN_FLOW 永不派发；不改变不 assign/approve 语义。
+  - `level=0` 使 `task` 经等级回退落入 L0 流（`resolveTicketFlow('task',0)`→L0，首态=新单）。
 - **幂等**：键=`sha256(company | normalized(source_report) | proposal_id | normalized(title))`
   （沿用 `scripts/ops/proposal-capture.mjs:51-55`；`--company` 给定时 dry-run 重算校验）。
   索引沿用 `daemon_kv` 既有键：`proposal.seen.<dedupe_key>`（`{state, issue_id?, triage_ref, decided_at, actor}`）
@@ -188,6 +190,8 @@ report/plan.md ─(L0 capture)→ collected
 ## 8. 实现映射（task-223；默认关，不启用不部署）
 
 > 本节记录 daemon 消费实现落点与本单未做项。**未改生产 yaml/台账/平台/契约/schema/事件词；未启用、未部署、未建单。**
+
+> 建单 payload 固定带 `level=0`（`task` 保留词无类型流，缺省会 NOOP_UNKNOWN_FLOW；不改变不 assign/approve 语义）。
 
 ### 8.1 代码落点
 

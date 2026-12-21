@@ -535,6 +535,7 @@ export function analyzeProposal(input: {
     }),
     type: 'task',
     initialState: '新单',
+    level: 0,
   }
   return {
     ok: true,

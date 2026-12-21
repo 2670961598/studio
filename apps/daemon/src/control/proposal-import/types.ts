@@ -121,6 +121,7 @@ export interface CreatedTicketPayload {
   description: string
   type: 'task'
   initialState: '新单'
+  level: 0
 }
 
 export type ProposalImportIssue = IssueRecord

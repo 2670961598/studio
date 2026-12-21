@@ -323,6 +323,7 @@ export function createProposalImportFace(deps: ProposalImportDeps): ProposalImpo
           description: candidate.ticket.description,
           type: 'task',
           initialState: '新单',
+          level: candidate.ticket.level,
         })
       } catch (err) {
         const reason = sanitizeError(err, deps)
