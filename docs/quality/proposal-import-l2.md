@@ -96,7 +96,11 @@
   `DISPATCH→GATE_PASS→QA_PASS→CLOSE`（四要件/QA/独立 verifier 不降级）。
 - 建单 payload（字段语义；daemon 实现时映射到既有网关 `issues.create`）：
   - `title` = `[提案] <proposal_id> <title>`
-  - `description` 含固定块：背景、期望、验收标准 JSON 块、来源报告、去重键、评审摘要（reviewer/rationale/总分）
+  - `description` 含固定块：背景、期望、验收标准 JSON 块、来源报告、去重键、评审摘要（reviewer/rationale/总分），
+    并**必含**机器可读验收标记块 `<!-- acceptance: {"criteria":[...],"risk_level":"low|medium|high","verification_mode":"code"} -->`
+    （`criteria`=最终合并判据，每项 id/check/evidence 非空；`risk_level` 取 triage 项 risk_level，缺省 `medium`；
+    `verification_mode` 缺省 `code`）。缺该块/坏 JSON/空 criteria 会被派发入口验收闸 `evaluateDispatchAcceptance`
+    在 `acceptanceEnforce: enforce` 下以 `ACCEPTANCE_BLOCKED` 拒派（task-39）。
   - `type='task'`、`initialState='新单'`、`level=0`；不传 assignee/approve 类指令。
     必须带 `level=0`：`task` 是保留词无 `T:task` 类型流，缺 level/level=1 时 `resolveTicketFlow` 解析失败→NOOP_UNKNOWN_FLOW 永不派发；不改变不 assign/approve 语义。
   - `level=0` 使 `task` 经等级回退落入 L0 流（`resolveTicketFlow('task',0)`→L0，首态=新单）。
@@ -205,7 +209,21 @@ report/plan.md ─(L0 capture)→ collected
 | 配置缺省/解析（点号扁平键；缺省全关） | `apps/daemon/src/assembly/serve/config-types.ts`、`config.ts` |
 | 拍边界接线（`proposalImport?.check()`；运行时密钥表注入 opts） | `apps/daemon/src/assembly/serve/runtime.ts`、`run.ts`、`runtime-types.ts` |
 | 审批密钥受控文件装载（lstat/属主/禁组其他写/格式校验；默认关零读取；开闸缺失=fail-closed 拒启） | `apps/daemon/src/control/proposal-import/approval-keys.ts`、`serve-wire.ts` |
-| 测试（26 例） | `apps/daemon/test/v2/control/proposal-import.test.ts`（19 例）、`proposal-import-wiring.test.ts`（7 例） |
+| 测试（28 例） | `apps/daemon/test/v2/control/proposal-import.test.ts`（21 例）、`proposal-import-wiring.test.ts`（7 例） |
+
+**验收标记块形状（§2.2，必含）**：
+
+```text
+<!-- acceptance: {"criteria":[{"id":"A1","check":"...","evidence":"..."}],"risk_level":"low","verification_mode":"code"} -->
+```
+
+- `criteria`：最终合并判据（L0 ∪ review，按 id 合并）原样写入，非空数组，每项 `id/check/evidence` 非空；
+- `risk_level`：取 triage 项 `risk_level`（`low|medium|high`），缺省 `medium`；signoff 由 risk 推导
+  （low→lead-verifier / medium→eng0 / high→producer）；
+- `verification_mode`：固定 `code`；
+- 由 `apps/daemon/src/control/proposal-import/validation.ts:buildDescription` 生成；缺块/坏 JSON/空 criteria
+  将使派发入口验收闸（`apps/daemon/src/engine/acceptance/index.ts:parseAcceptanceCriteria`）在 enforce 下拒派
+  `ACCEPTANCE_BLOCKED`。既有「## 验收标准」JSON 块保留。
 
 ### 8.2 配置键（daemon.yaml 全景；缺省=关；密钥/名单不入 yaml）
 

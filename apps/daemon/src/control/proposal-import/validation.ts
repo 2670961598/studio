@@ -139,6 +139,7 @@ export interface TriageItem {
   scores?: unknown
   total_score?: number
   source_role?: string
+  risk_level?: string
 }
 
 export interface L0Record {
@@ -253,6 +254,7 @@ function parseTriageItem(raw: Record<string, unknown>, proposalId: string): { ok
       ...(raw['scores'] !== undefined ? { scores: raw['scores'] } : {}),
       ...(typeof raw['total_score'] === 'number' && Number.isFinite(raw['total_score']) ? { total_score: raw['total_score'] } : {}),
       ...(typeof raw['source_role'] === 'string' ? { source_role: raw['source_role'] } : {}),
+      ...(typeof raw['risk_level'] === 'string' && RISK_LEVELS.has(raw['risk_level']) ? { risk_level: raw['risk_level'] } : {}),
     },
   }
 }
@@ -421,6 +423,18 @@ function verifyApproval(
   }
 }
 
+
+/** 合法 acceptance 标记块（验收闸 parseAcceptanceCriteria 解析；JSON 内转义 <>&，避免闭合注释/控制符） */
+function acceptanceMarker(risk: unknown, merged: AcceptanceCriterion[]): string {
+  const riskLevel = typeof risk === 'string' && RISK_LEVELS.has(risk) ? risk : 'medium'
+  const json = JSON.stringify({ criteria: merged, risk_level: riskLevel, verification_mode: 'code' })
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
+  return `<!-- acceptance: ${json} -->`
+}
+
 export function buildDescription(input: {
   triage: TriageItem
   l0: L0Record
@@ -455,6 +469,7 @@ export function buildDescription(input: {
     '```json',
     JSON.stringify(merged, null, 2),
     '```',
+    acceptanceMarker(triage.risk_level, merged),
     '',
     '## 评审摘要',
     '- verdict: adopt',

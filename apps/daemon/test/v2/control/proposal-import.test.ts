@@ -13,6 +13,7 @@ import { afterAll, describe, expect, it } from 'vitest'
 import type { EventRecord, FlowPlatform, IssueCreate, IssueRecord } from '@studio-next/contract'
 import { DEFAULT_FLOW_TABLE, resolveTicketFlow } from '@studio-next/core'
 import { parseDaemonConfig } from '../../../src/assembly/serve/config.ts'
+import { evaluateDispatchAcceptance, parseAcceptanceCriteria } from '../../../src/engine/acceptance/index.ts'
 import {
   approvalSigningString,
   approvedContentHash,
@@ -64,6 +65,7 @@ interface CaseOver {
   role?: string
   id?: string
   pid?: string
+  triageRiskLevel?: string | null
   listIssues?: IssueRecord[]
 }
 
@@ -88,7 +90,8 @@ function makeFixture(over: CaseOver = {}) {
     { id: 'A1', check: 'healthz routing.sources 含 low', evidence: '只读 healthz 输出' },
   ]
   const item = {
-    proposal_id: pid, source_role: 'PLN', title, priority, risk_level: 'low',
+    proposal_id: pid, source_role: 'PLN', title, priority,
+    ...(over.triageRiskLevel === null ? {} : { risk_level: over.triageRiskLevel ?? 'low' }),
     source_report: SOURCE_REPORT, dedupe_key: DEDUPE, status: 'pending-info',
     verdict: over.verdict ?? 'adopt', total_score: 9, rationale: '直击失血面且验收可测',
     acceptance_criteria: reviewCriteria,
@@ -444,6 +447,26 @@ describe('L2 成功建单/索引/审计/失败不写索引', () => {
     expect(payload['level']).toBe(0)
     expect(payload['title']).toBe(`[提案] ${PID} ${TITLE}`)
     expect(String(payload['description'])).toContain('## 验收标准')
+    const description = String(payload['description'])
+    expect(description).toMatch(/<!-- acceptance: \{[\s\S]*?\} -->/)
+    const parsed = parseAcceptanceCriteria(description)
+    expect(parsed.ok).toBe(true)
+    if (parsed.ok) {
+      expect(parsed.criteria.criteria).toEqual([
+        { id: 'A1', check: 'healthz routing.sources 含 low', evidence: '只读 healthz 输出' },
+      ])
+      expect(parsed.criteria.riskLevel).toBe('low')
+      expect(parsed.criteria.verificationMode).toBe('code')
+      expect(parsed.criteria.signoffLevel).toBe('lead-verifier')
+    }
+    const gate = evaluateDispatchAcceptance({
+      mode: 'enforce', enforceSince: 0, company: COMPANY,
+      ledger: { queryEvents: () => [] } as unknown as Parameters<typeof evaluateDispatchAcceptance>[0]['ledger'],
+    }, {
+      id: 'T-1', title: String(payload['title']), state: '新单', type: 'task',
+      updated: new Date(NOW).toISOString(), description,
+    })
+    expect(gate).toMatchObject({ allow: true, kind: 'ok' })
     expect(Object.prototype.hasOwnProperty.call(payload, 'assignee')).toBe(false)
     expect(Object.prototype.hasOwnProperty.call(payload, 'approve')).toBe(false)
     expect(Object.keys(payload).sort()).toEqual(['description', 'initialState', 'level', 'title', 'type'])
@@ -468,6 +491,15 @@ describe('L2 成功建单/索引/审计/失败不写索引', () => {
     expect(evt?.note).toContain(`actor=${ACTOR}`)
     expect(evt?.note).not.toContain(SECRET)
     expect(evt?.note).not.toContain('job=')
+  })
+
+  it('triage 缺 risk_level 时 acceptance 块缺省 medium；L0/评审合并判据原样保留', async () => {
+    const f = makeFixture({ triageRiskLevel: null })
+    expect((await f.face.check()).kind).toBe('created')
+    const parsed = parseAcceptanceCriteria(String((f.created[0] as unknown as Record<string, unknown>)['description']))
+    expect(parsed.ok && parsed.criteria.riskLevel).toBe('medium')
+    expect(parsed.ok && parsed.criteria.signoffLevel).toBe('eng0')
+    expect(parsed.ok && parsed.criteria.criteria.map((c) => c.id)).toEqual(['A1'])
   })
 
   it('网关建单失败：不写索引、不消费请求、不落 PATROL；下一拍同键重试成功', async () => {
