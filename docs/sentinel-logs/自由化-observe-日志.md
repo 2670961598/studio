@@ -10,7 +10,7 @@
 | 日期 | 新提案（L0） | triage（adopt/pending/reject） | 备注 |
 |---|---|---|---|
 | 2026-12-18（基线/dry-run） | 5（LOCAL-1705：PROP-20261218-01…05） | 2 / 3 / 0 | 已落 `docs/sentinel-logs/triage-2026-12-18.{json,md}`；L0/L1 独立复验通过（`proposal-capture.review`、`proposal-review.review`、两份 delta-review） |
-| 2026-12-19 | **0**（09:00 PLN 被配额 hold，无新 plan） | 未跑（无新提案） | 生产 HOLD_QUOTA_WAIT（GLM+opencode-go 周额度，12-21 15:48 重置）；09:03 复核：今日 00:00 后无工时、无新 plan、hold 日志续报；队列 已交付 3117 / 新单 46 / Archived 113；按「0 提案日」记录，不计入解析率分母 |
+| 2026-12-19 | **6**（LOCAL-1762，16:40 产出；12-19 槽 12-21 补派；L0 6/6 parsed，6 条均内嵌完整 acceptance_criteria） | **adopt 5 / pending-info 1 / reject 0** | live 报告日（迟到）；triage `docs/sentinel-logs/triage-2026-12-19.*`；adopt：PROP-20261219-01 配额窗口提前恢复工作流 P1、-02 tierExecutors 移除 P1、-03 值守恢复决议落盘 P2、-04 债面清仓拆分三件套 P2、-05 failover 兜底同源披露位 P2；pending：-06 notify 归因 P3（缺 owner/取数窗/排期） |
 
 ## 运行命令（只读；不写平台/台账）
 ```bash
@@ -58,3 +58,10 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 共性：L0 记录缺结构化验收标准→机械 pending-info；low 档 sources 化连续多日进入 adopt（与 12-18 的 02 一致）；值守/债面多为 pending；adopt 项已补全可测验收（id/check/evidence）。
 - 产物：`docs/sentinel-logs/triage-2026-12-16.{json,md}`、`triage-2026-12-17.{json,md}`；26 tests + gate PASS；零写入/零建单。
 - 口径：retrospective 仅补充观察样本，**不计入 live observe 7 天**；live 仍从 12-19 起（配额 hold 的 0 提案日如实记）。
+
+## 2026-12-21 恢复与 observe 进展
+- 15:48:40 配额窗口到期；15:49:30 从我 15:45 误配的 tierExecutors（dsh-high 非法）还原为备份值；15:51:04 daemon 恢复（PID 68359）；15:51:54 起恢复派发（probe LOCAL-1726/1740）。
+- 16:12:51 LOCAL-1740 done；16:27:16 LOCAL-1726 done（low probe 成功，opencode-go 池恢复）；16:14–16:42 LOCAL-1762（12-19 PLN 报告补派）运行并产出 plan/REPORT；triage 已跑（见上表）。
+- 12-20（LOCAL-1819）、12-21（LOCAL-1876）报告单仍在队列；12-22 09:00 起恢复日常。
+- 逐日证据（尽快口径）：回溯 12-16/17/18（3 日，retrospective）+ live 12-19（已 triage）+ 待 live 12-20/21/22（3 日）= 7 日证据；满足后按程序启用 L2（首单候选将按最新 adopt 择优，含 PROP-20261219-02 / 12-18-02）。
+- L2 备料已过 daemon `analyzeProposal` 实测（PROP-20261218-02：ok=true）；生产开关仍未启用；先修 tierExecutors（正确法=移除该行）需无在途窗口。

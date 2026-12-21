@@ -1,0 +1,453 @@
+{
+  "schema_version": "proposal-review-v1",
+  "date": "2026-12-19",
+  "mode": "observe",
+  "observe": true,
+  "reviewer": "PR-1",
+  "proposalAutoCreate": false,
+  "killSwitch": false,
+  "counts": {
+    "total": 6,
+    "adopt": 5,
+    "pending-info": 1,
+    "reject": 0,
+    "skipped": 0
+  },
+  "items": [
+    {
+      "proposal_id": "PROP-20261219-01",
+      "source_role": "PLN",
+      "title": "配额窗口提前恢复工作流（P1）",
+      "priority": "P1",
+      "risk_level": "high",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1762/att1/deliverables/plan.md",
+      "dedupe_key": "388a78213b45ccb42391cd5ce47ad00f58c38b8194a888e8fae864b93e2cdf7e",
+      "status": "collected",
+      "verdict": "adopt",
+      "total_score": 10,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "直击 R2 新 P1：12-18 双池 QUOTA_HOLD 致生产停摆 69.8h、净积压 94 单，且 resetAt 前同机同凭据双路只读探针已可用，属当前头号可用性风险。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "L0 已内嵌 A1–A5：工作流文档判据、探针清窗动作与前置条件、单写者留痕、拒批回放、耗时对照均可测；本评审补齐探针口径与回滚证据。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "以一条探针工作流替代最长 69.8h 锁死，自动到期仍为兜底，改面集中在控制面流程。"
+        },
+        "duplication": {
+          "score": 2,
+          "reason": "R2 为本窗新立风险，12-16/17/18 未见配额窗口提前恢复提案，属首次。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "需制作人批准、控制面新增动作与事件审计，依赖守护写权限边界确认，非纯只读。"
+        },
+        "contract_security": {
+          "score": 1,
+          "reason": "涉及控制面清窗写入 daemon_kv 与探针凭据使用，须走单写者授权与审计，禁止直改库。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "工作流文档落盘：写明 low/mid 各 1 路只读探针连续 2 拍成功的判据、制作人批准人、事件/审计留痕格式，并引用 supply-quota-gating §2.2 与 12-19 事故档 B②",
+          "evidence": "docs 文件相对路径＋关键段落行号"
+        },
+        {
+          "id": "A2",
+          "check": "控制面探针清窗动作或等价流程单上线，执行前置条件=连续 2 拍双路探针成功且批准记录存在",
+          "evidence": "事件行/操作留痕（台账只读查询输出）"
+        },
+        {
+          "id": "A3",
+          "check": "清窗仅经守护合法控制面写入，变更前后 daemon_kv/事件对照无直接改库行",
+          "evidence": "变更前后只读查询对照输出"
+        },
+        {
+          "id": "A4",
+          "check": "回放演练 1 次覆盖拒批分支：未批准或仅单拍成功时不清窗",
+          "evidence": "演练记录文件路径"
+        },
+        {
+          "id": "A5",
+          "check": "量化对照：提前恢复实际耗时 vs 自动到期 69.8h 基线",
+          "evidence": "报告内对照表"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "R2 首次提案且已有结构化验收，以合法控制面替代直改库；adopt P1 交 L2 人工确认，执行前锁定探针口径、审批与回滚演练。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": [
+          "凭据"
+        ]
+      }
+    },
+    {
+      "proposal_id": "PROP-20261219-02",
+      "source_role": "PLN",
+      "title": "tierExecutors 移除（low/high 档正确接线）（P1）",
+      "priority": "P1",
+      "risk_level": "medium",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1762/att1/deliverables/plan.md",
+      "dedupe_key": "c10143f84ab462fbac6ad6b332d1d40db25eafbb86bd2de97275f5f11c010ca4",
+      "status": "collected",
+      "verdict": "adopt",
+      "total_score": 9,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "直击 R3 low 档错配失血与 high 未走 GLM-5.4；12-21 事故确诊 tierExecutors 全 dsh 为根因。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "A1–A5 覆盖备份与解析校验、healthz 双档复核、24h 成本 −60%、≤5min 回滚及与 12-18-02 并档，全部可测。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "移除一行错误配置即可止血并修正高/低档路由，成本低且可备份回滚。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "与已 adopt 的 12-18-02 同属 low 档路由配套，非新主题，需并档避免双改。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "依赖生产配置授权、备份、零在途重启窗与回滚预案，需制作人/ENG 协同。"
+        },
+        "contract_security": {
+          "score": 1,
+          "reason": "改生产路由与计费面，需授权、备份、灰度与回滚；不触契约/凭据/安全红线。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "变更前备份与本地 config 解析校验各 1 份，记录文件与校验输出齐全",
+          "evidence": "备份文件名＋解析校验输出"
+        },
+        {
+          "id": "A2",
+          "check": "生效后 healthz routing：high 主源模型=GLM-5.4；low 首张 OPS-1 实走 opencode-go/deepseek-v4.1-flash",
+          "evidence": "healthz 输出＋work_records/cost_daily 只读查询"
+        },
+        {
+          "id": "A3",
+          "check": "24h 灰度 OPS-1 成本较 12-17 基线降 ≥60%，且 GATE_FAIL/ESCALATE 计数不上升",
+          "evidence": "cost_daily 前后对照表"
+        },
+        {
+          "id": "A4",
+          "check": "回滚演练 ≤5min 恢复旧映射并 healthz 复核通过",
+          "evidence": "演练记录＋healthz 输出"
+        },
+        {
+          "id": "A5",
+          "check": "与已 adopt 的 PROP-20261218-02 验收 A1–A5 并档互证，避免重复或冲突改动",
+          "evidence": "并档报告路径"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "根因明确、修复面小且验收可测，与 12-18-02 并档执行；adopt P1 交 L2 人工确认生产变更授权与回滚预案。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261219-03",
+      "source_role": "PLN",
+      "title": "值守恢复决议落盘件（P2）",
+      "priority": "P2",
+      "risk_level": "low",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1762/att1/deliverables/plan.md",
+      "dedupe_key": "54a453ca8ab2e23a60ed4b00a588068e089be03544ecb7bf427fd5f24a23258a",
+      "status": "collected",
+      "verdict": "adopt",
+      "total_score": 10,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "对应 R1 制作人三流断档 94.7h（第 4 日）；同窗 33 commit 说明「流停、人未停」，缺显式决议使观测面无法分辨停摆与改频。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "A1–A4 覆盖三选一决议四要素及恢复/暂停/改频各分支 7 日复核证据，结构化可测。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "一页决议成本极低，可消除缺班告警噪声并建立复核基线。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "承接 12-16-02/12-17-01/12-18-01 同一值守议题，本轮收窄为决议落盘件，可收敛旧项。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "依赖制作人本人拍板与署名，非工程实现可代办。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "只写 sentinel-logs 文档与日报口径，不改代码/契约/权限/凭据。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "决议文件落盘 sentinel-logs，含 actor/时刻/范围/复核日四要素与恢复|暂停|改频三选一结论",
+          "evidence": "文件相对路径＋要素核对清单"
+        },
+        {
+          "id": "A2",
+          "check": "若选恢复：连续 7 日每日 ≥1 哨班记录＋≥1 前沿侦察版",
+          "evidence": "7 日文件列表（只读列出）"
+        },
+        {
+          "id": "A3",
+          "check": "若选暂停：PLN 日报停止缺班告警并改报决议符合性 1 行",
+          "evidence": "两份日报对照"
+        },
+        {
+          "id": "A4",
+          "check": "若选改频：按新频次核对 7 日文件覆盖率达标",
+          "evidence": "覆盖率核对表"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "三选一决议与分支验收已补齐，成本低且直击 R1 观测真空；adopt P2，交制作人确认后落盘。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261219-04",
+      "source_role": "PLN",
+      "title": "债面清仓拆分三件套（P2）",
+      "priority": "P2",
+      "risk_level": "high",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1762/att1/deliverables/plan.md",
+      "dedupe_key": "be4f7c47b55858131298817199d64ecdc482aff283cbd7f4a2b30e899a2fb9a2",
+      "status": "collected",
+      "verdict": "adopt",
+      "total_score": 10,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "对应 R5 债面滞留：1390 无核收第 7 日、bug 池 23 零进零出、legacy sidecar 143 件无 sentinel，影响池健康。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "A1–A4 明确三域清单数量（1/23/143+2）、逐项处置表、前后计数与复核阈值，拆分后可验收。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "先出零改动清单件、处置另批，把不可验收的三包拆为低成本只读清点。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "是 12-18-04 退回后的拆分回应，同议题收敛而非全新提案。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "处置/归档需制作人签收与多 owner 协同；本轮清单件本身只读。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "本轮仅只读清点与计数对照，不改台账/单据/权限；后续处置另批授权。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "清单件覆盖三域全量：1390 单 1 项、bug 池 23 项、legacy sidecar 143 项＋结构残缺 2 项，逐项含单号/状态/龄期/归因",
+          "evidence": "清单文件路径＋行数/计数"
+        },
+        {
+          "id": "A2",
+          "check": "逐项处置表含 保留|复现|归档|核收 四选一及制作人签收列",
+          "evidence": "处置表文件路径"
+        },
+        {
+          "id": "A3",
+          "check": "执行前后计数对照一致且无未授权改动（零改动声明）",
+          "evidence": "对照表＋只读查询输出"
+        },
+        {
+          "id": "A4",
+          "check": "清单件末节给出复核窗口与复发阈值",
+          "evidence": "清单件末节段落行号"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "三包已拆为可计数清点且先零改动，补齐逐项验收与复核窗；adopt P2。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": [
+          "契约"
+        ]
+      }
+    },
+    {
+      "proposal_id": "PROP-20261219-05",
+      "source_role": "PLN",
+      "title": "failover 兜底同源披露位（P2）",
+      "priority": "P2",
+      "risk_level": "high",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1762/att1/deliverables/plan.md",
+      "dedupe_key": "53c6fdb06d0261f14473470facc629762ad6d2fbf8ede6c15a9ff8b19945b788",
+      "status": "collected",
+      "verdict": "adopt",
+      "total_score": 9,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "对应 R7 单点风险：本窗 10:00 FAILOVER（task-56）以 cooldown 251.3M ms 二次实战触发，mid/high 共用 go-dsflash 兜底。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "A1–A4 已明确 healthz 字段 failover_shared_source、交集判定、正反例回放与零行为改动，可测。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "只读字段加日报转述即可暴露隐性单点，成本低。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "承接 12-18-05 退回补料，本轮补出字段与输出形态，同议题收敛。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "依赖 healthz/routing 代码改动与常规发布授权，需确认字段兼容。"
+        },
+        "contract_security": {
+          "score": 1,
+          "reason": "新增只读观测字段但需改生产 healthz 输出并走发布复核；不改路由/冷却/计费，不触契约/凭据。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "healthz routing 新增只读字段 failover_shared_source：mid 与 high 兜底源集合交集非空时输出源名列表",
+          "evidence": "healthz 输出样例（交集非空/空两态）"
+        },
+        {
+          "id": "A2",
+          "check": "以 12-18/12-21 配置样本回放命中（共用 go-dsflash），输出与配置一致",
+          "evidence": "回放输出文件"
+        },
+        {
+          "id": "A3",
+          "check": "非同源反例样本不输出该字段且不告警",
+          "evidence": "反例样本输出"
+        },
+        {
+          "id": "A4",
+          "check": "路由选择/冷却/计费行为前后对照零改动，且不改契约/schema",
+          "evidence": "只读行为对照＋变更清单"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "上槽缺输出形态已补齐为具体 healthz 字段与正反例验收，不改路由/计费；adopt P2，发布前确认字段兼容。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261219-06",
+      "source_role": "PLN",
+      "title": "notify 链全败归因件（P3）",
+      "priority": "P3",
+      "risk_level": "low",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1762/att1/deliverables/plan.md",
+      "dedupe_key": "8c016ebc4c4ecb912581a48911d539d3115ffa4e48f902a59f3e3a401c09e10f",
+      "status": "collected",
+      "verdict": "pending-info",
+      "total_score": 8,
+      "scores": {
+        "mission": {
+          "score": 1,
+          "reason": "notify 12/12 全败仅影响汇报通知链，未阻塞主流程；与 R6 低优先债务间接相关。"
+        },
+        "acceptance": {
+          "score": 1,
+          "reason": "A1–A4 有结构化产出，但未定义归因报告 owner、目标完成窗与「近 3 窗」取数口径，需补齐。"
+        },
+        "value_cost": {
+          "score": 1,
+          "reason": "只读归因成本低，但收益限于通知链降噪，P3 排序靠后。"
+        },
+        "duplication": {
+          "score": 2,
+          "reason": "notify 链归因为首次提出，12-16/17/18 无同名项。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "需访问 chatd/网关日志并明确日志读权限 owner，当前无责任人。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "只读日志归因与报告落盘，不改运行时/契约/凭据。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "归因报告覆盖近 3 窗全败样本（错误原文/时刻/链层归因）",
+          "evidence": "报告文件＋样本行号"
+        },
+        {
+          "id": "A2",
+          "check": "可复现只读定位命令清单",
+          "evidence": "命令与输出片段"
+        },
+        {
+          "id": "A3",
+          "check": "1-3 条后续动作各含 owner",
+          "evidence": "报告结论节"
+        },
+        {
+          "id": "A4",
+          "check": "报告落盘非空且过独立评审",
+          "evidence": "评审记录"
+        }
+      ],
+      "acceptance_suggestion": "补 A1 明确报告 owner 与目标日期，并定义「近 3 窗」时间范围与样本抽取口径；A2 列出可复现只读日志查询命令及权限所有者；A3 写明失败分层归因判据与 1–3 条动作的 owner；A4 排入 P0–P2 之后处理队列，若升级为业务阻塞再重评优先级。",
+      "rationale": "P3 低影响且缺 owner/取数窗/排期，未达建单优先级；退回补料并维持 P3 排队。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": []
+      }
+    }
+  ],
+  "skipped_details": []
+}
