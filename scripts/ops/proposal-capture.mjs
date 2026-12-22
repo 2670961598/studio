@@ -86,31 +86,45 @@ function matchJsonAt(text, start) {
   return null
 }
 
-/** 拆出「今日提案」段的候选块（列表项/编号项/含 PROP 的表格行）；其他段（如回执表）不提取。 */
+/** 拆出候选块：既有「今日提案」段的列表/编号/表格行 + 新段 `### PROP-YYYYMMDD-NN` 标题块。 */
 function splitBlocks(text) {
   const lines = text.split(/\r?\n/)
   const blocks = []
-  let inSection = false, sectionLevel = 0, baseDate = null, fence = null, cur = null
+  let inSection = false, sectionLevel = 0, baseDate = null, fence = null, cur = null, ncur = null
   const flush = () => { if (cur) { blocks.push(cur); cur = null } }
+  const flushNew = () => { if (ncur) { blocks.push(ncur); ncur = null } }
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i], t = raw.trim()
     if (fence) {
-      if (cur) cur.lines.push(raw)
+      if (ncur) ncur.lines.push(raw)
+      else if (cur) cur.lines.push(raw)
       if (fenceCloseRe(fence.marker, fence.len).test(raw)) fence = null
       continue
     }
     const h = /^(#{1,6})\s+(.*)$/.exec(raw)
     if (h) {
-      flush()
       const lvl = h[1].length
+      if (ncur) {
+        if (lvl <= 3) flushNew()
+        else { ncur.lines.push(raw); continue }
+      }
+      flush()
       if (/今日提案/.test(h[2])) { inSection = true; sectionLevel = lvl; baseDate = /PROP-(\d{8})/.exec(h[2])?.[1] ?? null }
       else if (inSection && lvl <= sectionLevel) inSection = false
+      if (lvl === 3 && /^PROP-\d{8}-\d{2,}(?![A-Za-z0-9-])/.test(h[2])) {
+        ncur = { kind: 'new', lines: [raw], startLine: i + 1, heading: h[2], baseDate }
+      }
+      continue
+    }
+    const f = /^\s*(```+|~~~+)\s*([^\s`]*)/.exec(raw)
+    if (ncur) {
+      ncur.lines.push(raw)
+      if (f) fence = { marker: f[1][0], len: f[1].length }
       continue
     }
     if (!inSection) continue
-    const f = /^\s*(```+|~~~+)\s*([^\s`]*)/.exec(raw)
     if (f) {
-      if (!cur) cur = { lines: [], startLine: i + 1, baseDate }
+      if (!cur) cur = { kind: 'old', lines: [], startLine: i + 1, baseDate }
       cur.lines.push(raw)
       fence = { marker: f[1][0], len: f[1].length }
       continue
@@ -118,10 +132,12 @@ function splitBlocks(text) {
     if (!t) { flush(); continue }
     const list = /^(?:[-*+]|\d+[.)、])\s+(.*)$/.exec(raw)
     const tableRow = t.startsWith('|') && /\bPROP-\d{8}-\d{2,}\b/.test(t)
-    if (list || tableRow) { flush(); cur = { lines: [raw], startLine: i + 1, baseDate }; continue }
+    if (list || tableRow) { flush(); cur = { kind: 'old', lines: [raw], startLine: i + 1, baseDate }; continue }
     if (cur) cur.lines.push(raw)
   }
+  flushNew()
   flush()
+  blocks.sort((a, b) => a.startLine - b.startLine)
   return blocks
 }
 
@@ -348,15 +364,90 @@ function parseBlock(block) {
   }
 }
 
+const NEW_FIELD_RE = /^\s*(?:[-*+]\s+)?(background|expected|acceptance_criteria|priority|risk_level)\s*[:：=]\s*(.*)$/i
+
+function extractNewFields(lines) {
+  const map = { background: [], expected: [] }
+  let cur = null
+  for (const line of lines) {
+    const m = NEW_FIELD_RE.exec(line)
+    if (m) {
+      const key = m[1].toLowerCase()
+      if (key === 'background' || key === 'expected') { cur = key; map[key].push(m[2]) }
+      else cur = null
+      continue
+    }
+    if (cur) map[cur].push(line)
+  }
+  return { background: squash(map.background.join('\n')), expected: squash(map.expected.join('\n')) }
+}
+
+function newPriorityOf(heading, fullText) {
+  const paren = /[（(\[【]\s*P([0-3])\s*[）)\]】]/i.exec(heading)
+  if (paren) return `P${paren[1]}`
+  const label = /(?:优先级|priority)\s*[:：=]\s*P([0-3])/i.exec(fullText)
+  if (label) return `P${label[1]}`
+  return 'P2'
+}
+
+/** 新段 risk_level：显式 `risk_level=low|medium|high` / `- risk_level：`（或风险等级）；缺省 medium。 */
+function newRiskLevelOf(fullText) {
+  const m = /(?:risk_level|风险等级)\s*[:：=]\s*(low|medium|high|低|中|高)/i.exec(fullText)
+  if (!m) return 'medium'
+  const v = m[1].toLowerCase()
+  return ({ 低: 'low', 中: 'medium', 高: 'high' })[v] ?? v
+}
+
+/** 解析新段 `### PROP-YYYYMMDD-NN（P1）标题` + `- background：`/`- expected：`/`- acceptance_criteria：`。 */
+function parseNewBlock(block) {
+  const idMatch = /^(PROP-\d{8}-\d{2,})(?![A-Za-z0-9-])/.exec(block.heading ?? '')
+  if (!idMatch) return { ok: false, reason: 'missing-proposal-id' }
+  const title = cleanTitle(block.heading, false)
+  if (!title) return { ok: false, reason: 'missing-title' }
+  const fullText = block.lines.join('\n')
+  const ev = evaluateAcceptance(fullText)
+  const bodyLines = stripAcceptance(block.lines.slice(1).join('\n')).split('\n')
+  const { background, expected } = extractNewFields(bodyLines)
+  const priority = newPriorityOf(block.heading, fullText)
+  const risk_level = newRiskLevelOf(fullText)
+  const pendingReason = ev.ok ? null : (ev.reason === 'missing-acceptance-criteria' ? 'prose-acceptance-criteria' : ev.reason)
+  return {
+    ok: true,
+    entry: {
+      line: block.startLine,
+      proposal_id: idMatch[1],
+      title,
+      background,
+      expected,
+      acceptance_criteria: ev.ok ? ev.criteria : [],
+      priority,
+      risk_level,
+      status: ev.ok ? 'collected' : 'pending-info',
+      pendingReason,
+    },
+  }
+}
+
 /** 解析单份 plan.md 文本 → { blocks, entries, skipped }（纯函数；不做跨文件去重）。 */
 export function parseReportText(text, sourceReport = '') {
   const blocks = splitBlocks(text)
   const source_role = sourceRoleOf(sourceReport)
   const entries = [], skipped = []
-  for (const b of blocks) {
-    const r = parseBlock(b)
-    if (r.ok) entries.push({ ...r.entry, source_role })
-    else skipped.push({ line: b.startLine, reason: r.reason })
+  const parsed = blocks.map((b) => ({ b, kind: b.kind === 'new' ? 'new' : 'old', r: b.kind === 'new' ? parseNewBlock(b) : parseBlock(b) }))
+  const oldIds = new Set()
+  for (const p of parsed) if (p.kind === 'old' && p.r.ok) oldIds.add(p.r.entry.proposal_id)
+  const seenNew = new Set()
+  for (const p of parsed) {
+    if (!p.r.ok) { skipped.push({ line: p.b.startLine, reason: p.r.reason }); continue }
+    if (p.kind === 'new') {
+      const id = p.r.entry.proposal_id
+      if (oldIds.has(id) || seenNew.has(id)) {
+        skipped.push({ line: p.b.startLine, reason: 'duplicate-proposal-id' })
+        continue
+      }
+      seenNew.add(id)
+    }
+    entries.push({ ...p.r.entry, source_role })
   }
   return { found: blocks.length, entries, skipped }
 }

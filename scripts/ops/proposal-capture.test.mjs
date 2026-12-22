@@ -354,3 +354,132 @@ test('CLI：--report 在公司目录外时拒绝并留痕，不泄漏宿主路�
   assert.ok(!r.stdout.includes(dir), 'stdout 不含宿主绝对路径')
   assert.ok(!r.stderr.includes(dir), 'stderr 不含宿主绝对路径')
 })
+
+const PLAN_1222 = [
+  '# plan · DEMO-2009 att1（12-22 本槽新提案段样式）',
+  '',
+  '## 一、上槽移交',
+  '- PROP-20261221-01 回执引用，不得提取。',
+  '',
+  '## 五、本槽新提案（PROP-20261222-01…04，供 L0/L1 收割）',
+  '',
+  '### PROP-20261222-01（P1）L2 坏单归档与核收件',
+  '- background：1896/1897/1898 三单卡 24h+。level=0；risk_level=medium；priority=P1。',
+  '- expected：①受控平台写通道；②回执核收；③1899 签收决议。',
+  '- acceptance_criteria：ticket_mirror 新单=23；回执存在；1899 终态留痕。',
+  '',
+  '### PROP-20261222-02 (P2) bug 池决断件',
+  '- background：bug 新单 23 张，最老 studio-dev-936 44.8 日。',
+  '- expected：全池 triage 三选一逐单留痕。',
+  '- acceptance_criteria：bug 新单 23→≤12 或全池决断表落盘。',
+  '',
+  '### PROP-20261222-03 notify 失败链归因件',
+  '- background：notify-meter 120 事件 sent=0/failed=122。',
+  '- priority：P3',
+  '- expected：chat.sock 三查→根因归因→修复验证。',
+  '- risk_level：low',
+  '- acceptance_criteria：连续 24h sent>0；或根因档案+制作人豁免留痕。',
+  '',
+  '### PROP-20261222-04 部署面与 infra 宿主对账件',
+  '- background：热修直更部署树无记录；infra 六靶断链。priority=P1。',
+  '- expected：补留档；闪断根因判定。',
+  '- risk_level=low',
+  '- acceptance_criteria：部署对账记录落盘；闪断归因档案。',
+  '',
+  '## 六、行数与红线自管',
+  '本单四件全部新建。',
+].join('\n') + '\n'
+
+const PLAN_1219 = [
+  '# plan · DEMO-2010 att1（12-19 今日提案样式）',
+  '',
+  '## 四、今日提案（PROP-20261219-01…06，全部内嵌 acceptance_criteria）',
+  '1. **PROP-20261219-01 配额窗口提前恢复工作流（P1）**：十二日背景。',
+  '   建议：做法一。',
+  `   ${FENCE}acceptance`,
+  '   {"criteria":[{"id":"A1","check":"恢复可测","evidence":"恢复记录"}]}',
+  `   ${FENCE}`,
+  '2. **PROP-20261219-02 tierExecutors 移除（low/high 档正确接线）（P1）**：背景二。建议：做法二。',
+  `   ${FENCE}acceptance`,
+  '   {"criteria":[{"id":"B1","check":"接线正确","evidence":"配置"}]}',
+  `   ${FENCE}`,
+  '',
+  '## 五、前沿检索面',
+].join('\n') + '\n'
+
+test('parseReportText：12-22 新段格式——4 条全 pending-info、priority/risk_level、background/expected', () => {
+  const r = parseReportText(PLAN_1222, '.AIWS/departments/研发部/PLN-1/tickets/DEMO-2009/att1/deliverables/plan.md')
+  assert.equal(r.found, 4)
+  assert.deepEqual(r.skipped, [])
+  assert.deepEqual(r.entries.map((e) => [e.proposal_id, e.title, e.priority, e.risk_level, e.status]), [
+    ['PROP-20261222-01', 'L2 坏单归档与核收件', 'P1', 'medium', 'pending-info'],
+    ['PROP-20261222-02', 'bug 池决断件', 'P2', 'medium', 'pending-info'],
+    ['PROP-20261222-03', 'notify 失败链归因件', 'P3', 'low', 'pending-info'],
+    ['PROP-20261222-04', '部署面与 infra 宿主对账件', 'P1', 'low', 'pending-info'],
+  ])
+  assert.ok(r.entries.every((e) => e.pendingReason === 'prose-acceptance-criteria'))
+  assert.ok(r.entries.every((e) => e.acceptance_criteria.length === 0), '散文验收不得伪造结构化验收')
+  assert.ok(r.entries.every((e) => e.source_role === 'PLN'))
+  assert.equal(r.entries[0].background, '1896/1897/1898 三单卡 24h+。level=0；risk_level=medium；priority=P1。')
+  assert.equal(r.entries[0].expected, '①受控平台写通道；②回执核收；③1899 签收决议。')
+  assert.equal(r.entries[1].background, 'bug 新单 23 张，最老 studio-dev-936 44.8 日。')
+  assert.equal(r.entries[1].expected, '全池 triage 三选一逐单留痕。')
+  assert.equal(r.entries[2].expected, 'chat.sock 三查→根因归因→修复验证。')
+  assert.equal(r.entries[3].background, '热修直更部署树无记录；infra 六靶断链。priority=P1。')
+})
+
+test('parseReportText：新段正文不含 acceptance 散文；结构化新段仍可 collected', () => {
+  const txt = [
+    '## 五、本槽新提案',
+    '### PROP-20261222-20（P2）结构化新段',
+    '- background：背景。',
+    '- expected：做法。',
+    `${FENCE}acceptance`,
+    '{"criteria":[{"id":"C1","check":"可测","evidence":"证据文件"}]}',
+    FENCE,
+  ].join('\n') + '\n'
+  const r = parseReportText(txt)
+  assert.equal(r.entries.length, 1)
+  assert.equal(r.entries[0].status, 'collected')
+  assert.equal(r.entries[0].acceptance_criteria.length, 1)
+  assert.equal(r.entries[0].background, '背景。')
+  assert.equal(r.entries[0].expected, '做法。')
+})
+
+test('parseReportText：新段标题优先级优先于行内；旧格式同 ID 不重复产出', () => {
+  const txt = [
+    '## 四、今日提案（PROP-20261222-xx）',
+    '1. **PROP-20261222-10 旧格式件**：背景。建议：做法。',
+    '',
+    '## 五、本槽新提案',
+    '### PROP-20261222-10（P1）旧格式同 ID 重复段',
+    '- background：重复。',
+    '- expected：重复。',
+    '- acceptance_criteria：散文。',
+    '',
+    '### PROP-20261222-11（P1）标题优先件',
+    '- background：背景。priority=P3；risk_level=low。',
+    '- expected：做法。',
+    '- acceptance_criteria：散文。',
+  ].join('\n') + '\n'
+  const r = parseReportText(txt)
+  assert.deepEqual(r.entries.map((e) => e.proposal_id), ['PROP-20261222-10', 'PROP-20261222-11'])
+  assert.equal(r.entries[0].status, 'pending-info', '旧格式仍走既有缺验收口径')
+  assert.equal(r.entries[0].pendingReason, 'missing-acceptance-criteria')
+  assert.equal(r.entries[1].priority, 'P1', '标题括号优先于行内 priority')
+  assert.equal(r.entries[1].risk_level, 'low')
+  assert.deepEqual(r.skipped, [{ line: 5, reason: 'duplicate-proposal-id' }])
+})
+
+test('parseReportText：12-19 式今日提案不受新段解析影响', () => {
+  const r = parseReportText(PLAN_1219, '.AIWS/departments/研发部/PLN-1/tickets/DEMO-2010/att1/deliverables/plan.md')
+  assert.equal(r.found, 2)
+  assert.deepEqual(r.skipped, [])
+  assert.deepEqual(r.entries.map((e) => [e.proposal_id, e.priority, e.status]), [
+    ['PROP-20261219-01', 'P1', 'collected'],
+    ['PROP-20261219-02', 'P1', 'collected'],
+  ])
+  assert.equal(r.entries[0].background, '十二日背景。')
+  assert.equal(r.entries[0].expected, '做法一。')
+  assert.deepEqual(r.entries[1].acceptance_criteria, [{ id: 'B1', check: '接线正确', evidence: '配置' }])
+})

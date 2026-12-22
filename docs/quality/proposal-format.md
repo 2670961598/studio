@@ -26,7 +26,7 @@
 | `title` | 非空字符串 | 去 Markdown 粗体/编号/优先级括注；空 → 坏块跳过 |
 | `background` | 字符串 | 正文中首个「建议」标记之前的背景（无标记时同正文） |
 | `expected` | 字符串 | 「建议：」之后/「建议」之后的期望做法；无标记时同正文 |
-| `acceptance_criteria` | 数组 `[{id,check,evidence}]` | 三项均须非空字符串；缺失/坏 → `[]` + `pending-info` |
+| `acceptance_criteria` | 数组 `[{id,check,evidence}]` | 三项均须非空字符串；缺失/坏/新段散文 → `[]` + `pending-info`（不伪造） |
 | `priority` | `P0` \| `P1` \| `P2` \| `P3` | 取标题/显式 `优先级：P0..P3`；未标注 → 默认 `P2`；P3 保留（program `:30`） |
 | `risk_level` | `low` \| `medium` \| `high` | 规则见 §2.2（program `:30`） |
 | `source_report` | 相对公司目录的 POSIX 路径 | 以 `.AIWS/` 开头；不含宿主绝对路径 |
@@ -53,6 +53,8 @@
 3. 否则显式标签为 `medium`/`low` 时采用该值；
 4. 否则按 `priority`：`P0`/`P1`→`high`、`P2`→`medium`、`P3`→`low`；
 5. 缺省（未标注 priority 默认 `P2`，或来源缺失）→ `medium`。
+
+- 新段格式（§3.1）兼容口径：显式 `risk_level=low|medium|high` / `- risk_level：`（或 `风险等级：`）为准；未标注缺省 `medium`。既有「今日提案」格式仍按上面 1–5。
 
 ### 2.3 L0 `state` 映射（与 program §2 `:36` 及基线 §四 dry-run 兼容）
 
@@ -88,6 +90,23 @@
 6. **坏块跳过留痕**：`missing-proposal-id`、`invalid-proposal-id`、`missing-title`；坏文件（空文件/
    非 UTF-8/超 2MiB/不可读）整份跳过并留痕。
 
+### 3.1 新段格式兼容（12-22 起）
+
+- **标题形态**：`### PROP-YYYYMMDD-NN（P1）标题`、`### PROP-YYYYMMDD-NN (P1) 标题`，
+  或无括号但正文/行内给出 `priority` 的 `### PROP-YYYYMMDD-NN 标题`；块范围到下一个
+  `### ` 或 `## ` 标题（围栏内标题不算边界）。
+- **字段提取**：`- background：`、`- expected：`（中英文冒号；续行并入直到下一字段/标题）；
+  `priority` 取标题括号 `P0–P3`，否则 `- priority：`/行内 `priority=`，否则 `P2`；
+  `risk_level` 取显式 `risk_level=low|medium|high` / `- risk_level：`，缺省 `medium`。
+- **散文验收**：`- acceptance_criteria：…` 或块内无结构化 JSON/fenced 验收 → `acceptance_criteria=[]`、
+  `status=pending-info`、`pending_details.reason=prose-acceptance-criteria`；绝不伪造结构化验收；
+  `title`/`background`/`expected` 仍正常提取。若块内提供合法结构化验收（fenced `acceptance`/`json`、
+  注释、行内 JSON），仍按既有规则判 `collected`。
+- **不重复解析**：已按既有「今日提案」格式识别的 `PROP` 不再由新段解析重复产出；文件内同
+  `proposal_id` 去重（后续块记 `duplicate-proposal-id` 入 `skipped_details`）。
+- **既有格式不变**：12-18/12-19 列表/编号/表格与历史段头基号口径不受影响。
+- **规范推荐仍为结构化验收**（§3 第 5 条）；新段兼容只做诚实采集与 `pending-info` 留痕，不降低验收要求。
+
 ## 4. 只读提取命令行
 
 ```sh
@@ -118,12 +137,15 @@ node scripts/ops/proposal-capture.mjs --root <companyDir> [--report <companyDir>
 # 只读回放（不写仓/不写台账；<companyDir> 为公司目录）
 node scripts/ops/proposal-capture.mjs --root <companyDir> \
   --report <companyDir>/.AIWS/departments/研发部/PLN-1/tickets/LOCAL-1705/att1/deliverables/plan.md --json
-node --test scripts/ops/proposal-capture.test.mjs scripts/ops/proposal-pool.test.mjs
+node --test scripts/ops/proposal-capture.test.mjs scripts/ops/proposal-review.test.mjs
 node scripts/ops/precommit-gate.mjs
 ```
 
 - 12-18 `LOCAL-1705`：5 条 `PROP-20261218-01…05` 全部解析、全部 `pending-info`（缺 `acceptance_criteria`），
   `source_role=PLN`、`risk_level=medium`、`priority=P2`（未标注），无跳过。
+- 12-19 `LOCAL-1762`：6 条 `PROP-20261219-01…06` 仍 `found=6/parsed=6/skipped=0`（内嵌验收）。
+- 12-22 `LOCAL-1937`（新段格式）：4 条 `PROP-20261222-01…04` 均识别，`found=4/parsed=4/pending=4/skipped=0`，
+  散文验收全 `pending-info`（`prose-acceptance-criteria`），`priority` 取标题，`risk_level` 显式/缺省。
 - 历史抽样：`LOCAL-1648` 5 条、`LOCAL-1591` 6 条（段头基号）均为 `pending-info`。
 - 验收：A1 解析/计数正确；A2 重跑同字节、重复不重出、源不改；A3 零平台/台账/schema/事件词改动，
   `node --test` 与 `precommit-gate` exit=0；A4 独立 verifier + Lead 验收。
