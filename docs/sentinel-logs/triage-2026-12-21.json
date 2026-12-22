@@ -1,0 +1,244 @@
+{
+  "schema_version": "proposal-review-v1",
+  "date": "2026-12-21",
+  "mode": "observe",
+  "observe": true,
+  "reviewer": "PR-1",
+  "proposalAutoCreate": false,
+  "killSwitch": false,
+  "counts": {
+    "total": 3,
+    "adopt": 3,
+    "pending-info": 0,
+    "reject": 0,
+    "skipped": 0
+  },
+  "items": [
+    {
+      "proposal_id": "PROP-20261221-01",
+      "source_role": "PLN",
+      "title": "恢复期收尾对账件（P1）",
+      "priority": "P1",
+      "risk_level": "low",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1876/att1/deliverables/plan.md",
+      "dedupe_key": "6d0269b7c567ed282bb23d451d32b4715475a39a7ef94980bdeddd76e4084d44",
+      "status": "collected",
+      "verdict": "adopt",
+      "total_score": 9,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "直击 12-21 恢复期主叙事：恢复后 105 派发/积压 75→46 尚无统一收尾判据，需一次收口 orphan 与成本桶。"
+        },
+        "acceptance": {
+          "score": 1,
+          "reason": "A1-A4 有查询与证据，但缺报告落盘路径/行号锚点，A2 燃烧曲线与收尾主题关联弱。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "全部为只读台账/池查询与报告落节，成本低、无需生产改动。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "与 20-03 槽位延迟观测面部分重叠，但收尾判据与 orphan 终态为新增内容。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "依赖 12-22 槽报告窗口与只读查询权限，无阻塞性前置。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "只读报告与查询，不触契约/凭据/生产写入。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "恢复期收尾判据落 12-22 槽报告首节，三条件（镜像队列排空/当日槽当日交付/orphan 零滞留）各配只读查询与读时刻",
+          "evidence": "报告文件路径＋首节三条件对应行号＋查询输出"
+        },
+        {
+          "id": "A2",
+          "check": "新单燃烧曲线逐拍续表（46 起读，含终值与每拍读时刻）",
+          "evidence": "ticket_mirror 快照序列"
+        },
+        {
+          "id": "A3",
+          "check": "12-21 桶关账复核（REPORT_COST_CLOSE 实值/行数＋stale/bridge/unpriced）",
+          "evidence": "台账查询输出"
+        },
+        {
+          "id": "A4",
+          "check": "boot-orphan 回退三单（1733/1735/1739）再派终态清单（issue/attempt/终态/时刻）",
+          "evidence": "事件行＋池快照"
+        },
+        {
+          "id": "A5",
+          "check": "12-22 槽报告落盘路径＋首节与 A1-A4 逐项对应行号",
+          "evidence": "报告路径＋行号"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "恢复期收尾对账是当前主线且验收已补齐为可测报告节与查询证据；adopt P1，交由 L2 人工确认后按 12-22 槽执行，实施时合并 20-03 观测面避免重复取数。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261221-02",
+      "source_role": "PLN",
+      "title": "重启纪律实例留痕件（P1，接 20-01）",
+      "priority": "P2",
+      "risk_level": "medium",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1876/att1/deliverables/plan.md",
+      "dedupe_key": "8f7320ba90f95019c6ceba9ab6ce99b000f7b56b8676b79c342733ae23d62c54",
+      "status": "collected",
+      "verdict": "adopt",
+      "total_score": 9,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "针对 12-21 崩溃环与 pinnedTickets 生效重启的实例级风险，直接关系在途作业安全。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "A1-A4 覆盖事故档、规程落盘、生效读回与量化对照，均可留痕验证；补 A5 防与 20-01 双轨。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "以文档留痕＋只读快照/读回为主，成本低，不需先改调度实现。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "20-01 已覆盖规程/硬门/下次实例，本件增量是崩溃环事故档与 pinnedTickets 生效确认，部分重叠。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "依赖下一个重启窗口、配置读回与受权操作配合，存在时序依赖但无硬阻塞。"
+        },
+        "contract_security": {
+          "score": 1,
+          "reason": "触及生产重启与配置面，需授权/审计留痕；不涉及契约或凭据变更。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "崩溃环事故档落盘（07:37-07:47 段：guardian 5 连＋brake 07:47:32Z＋child-exited code=1 链，含根因已定位/未定位状态）",
+          "evidence": "docs/sentinel-logs 事故档相对路径＋行号"
+        },
+        {
+          "id": "A2",
+          "check": "重启规程件落盘，含「在途非零禁直接重启」硬门与制作人/Lead 例外审批路径，与 20-01 A1-A2 口径一致",
+          "evidence": "规程相对路径＋硬门段落行号"
+        },
+        {
+          "id": "A3",
+          "check": "pinnedTickets 生效确认：重启后 daemon 配置读回无 pinnedTickets 键，且执行前留存只读在途快照",
+          "evidence": "配置读回输出＋在途快照（读时刻标注）"
+        },
+        {
+          "id": "A4",
+          "check": "量化对照表：违纪基线（07-09 两段重启在途打断数）vs 规程实例打断数",
+          "evidence": "报告内两列表格＋取数时刻"
+        },
+        {
+          "id": "A5",
+          "check": "与 20-01 已 adopt 验收项的映射表，明确本件只补事故档与生效实例、不重复建单",
+          "evidence": "映射表（报告内）＋20-01 引用"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "崩溃环根因未记档且下一次重启在路上，必须留痕；但主体是 20-01 的执行续件，adopt 后按 P2 归并执行，避免与已 adopt 的 P1 双轨。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261221-03",
+      "source_role": "PLN",
+      "title": "债面实测改报与并档件（P2）",
+      "priority": "P2",
+      "risk_level": "low",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1876/att1/deliverables/plan.md",
+      "dedupe_key": "52aef0d702fa0b9a0c3ac6b36f40d29ed7332dcabc3a7420f0839f3dc27907b2",
+      "status": "collected",
+      "verdict": "adopt",
+      "total_score": 8,
+      "scores": {
+        "mission": {
+          "score": 1,
+          "reason": "修正 1390 起算笔误并并档债面进度，属口径卫生，非恢复期主阻塞但影响基线可信度。"
+        },
+        "acceptance": {
+          "score": 1,
+          "reason": "A1-A4 可测，但缺并档表落盘路径/起算锚字段，A3 直接要求归档执行状态可能与平台通道现状冲突。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "单张只读进度表＋口径修正，成本低且能消除逐槽重复起算差异。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "与 19-04 债面三件套、20-02 坏单处置表部分重叠，本件价值在并档续表而非新动作。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "A3 归档执行依赖受控平台写通道与制作人签收，其余只读无阻塞。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "只读查询与报告并档，不触契约/凭据/生产写入。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "1390 口径修正行：CLOSE 12-12T12:17:55Z 台账实测输出＋新旧口径对照",
+          "evidence": "台账查询输出＋对照行"
+        },
+        {
+          "id": "A2",
+          "check": "bug 池实测行：23 张/最老 936 造 11-07T05:44:55Z/44.4 日，附池快照读时刻",
+          "evidence": "ticket_mirror 查询输出"
+        },
+        {
+          "id": "A3",
+          "check": "L2 三坏单处置表签收状态行：制作人「均以你推荐即可」已档，并如实标注正式签收/归档通道当前阻塞状态",
+          "evidence": "处置表引用＋事件/池状态"
+        },
+        {
+          "id": "A4",
+          "check": "债面处置进度表落盘（1390/bug 池/三坏单三行，含实测口径与起算锚）并逐槽续表",
+          "evidence": "进度表相对路径＋三行对应行号"
+        },
+        {
+          "id": "A5",
+          "check": "下槽复测三行（数值更新、口径不变、读时刻标注）",
+          "evidence": "下槽报告债面节＋行号"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "1390 基线笔误需正式改报，并档表可降低重复起算；adopt P2，A3 改为如实记录阻塞状态而非硬要求完成归档，避免验收不可达。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": []
+      }
+    }
+  ],
+  "skipped_details": []
+}

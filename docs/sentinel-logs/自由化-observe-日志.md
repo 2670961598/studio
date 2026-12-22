@@ -13,6 +13,8 @@
 | 2026-12-19 | **6**（LOCAL-1762，16:40 产出；12-19 槽 12-21 补派；L0 6/6 parsed，6 条均内嵌完整 acceptance_criteria） | **adopt 5 / pending-info 1 / reject 0** | live 报告日（迟到）；triage `docs/sentinel-logs/triage-2026-12-19.*`；adopt：PROP-20261219-01 配额窗口提前恢复工作流 P1、-02 tierExecutors 移除 P1、-03 值守恢复决议落盘 P2、-04 债面清仓拆分三件套 P2、-05 failover 兜底同源披露位 P2；pending：-06 notify 归因 P3（缺 owner/取数窗/排期） |
 
 | 2026-12-20 | **4**（LOCAL-1819，12-20 槽 12-21 补派，21:49 产出；L0 4/4，均完整验收） | **adopt 3 / pending-info 1 / reject 0** | live 报告日（迟到）；triage `triage-2026-12-20.*`；adopt：-01 重启纪律规程 P1、-02 L2 坏单处置件 P2、-03 槽位延迟观测 P2；pending：-04 notify 归因 P3（P3 优先级门槛） |
+| 2026-12-21 | **3**（LOCAL-1876，12-21 槽 12-22 00:34 产出；L0 3/3，均完整验收） | **adopt 3 / pending-info 0 / reject 0** | live 报告日（迟到）；triage `triage-2026-12-21.*`；adopt：-01 恢复期收尾对账件 P1、-02 重启纪律实例留痕件 P2、-03 债面实测改报与并档件 P2 |
+| 2026-12-22 | **0（解析 0/4）**（LOCAL-1937，09:32 已交付；plan 用「本槽新提案」+散文验收，L0 旧格式漏采 4 条 PROP-20261222-01…04） | 待重跑（L0 兼容修复中） | **解析失败日**（observe 捕获格式漂移）；不计成功 live 日；修复后重采重评；如仍失败则 12-22 记缺；不伪造 |
 
 ## 运行命令（只读；不写平台/台账）
 ```bash
