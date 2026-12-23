@@ -91,3 +91,9 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 哨班 ✓（`哨班-2026-12-23-0930.md`）；前沿侦察 ✓（`前沿侦察-2026-12-23.md`）；12:00 前落盘。
 - 观察：12-23 PLN 报告 LOCAL-1994 09:28 已交付；L0 4/4（结构化恢复，pending 0）；12-22 格式漂移未延续。
 - 1899 CLOSE 仍 HOLD（need-evidence；A2 第1/7日）；坏单 1896-1898 仍未归档（待受控通道）；L2 canary 开启；未用 agy。
+
+## 2026-12-23 10:16 12-23 报告 triage 完成
+- LOCAL-1994：L0 4/4（pending 0）；triage **adopt 2 / pending-info 2 / reject 0**：PROP-20261223-01 A2 值守符合性核收件 P1、-02 cost-close 双面口径对账 P1（均 11 分）；03 infra 拆件补料（P2 pending，缺宿主 owner/拆件验收）、04 parse 失败类目 P3（pending，复盘缺 owner/时限）。
+- 证据：7/7 报告日 + 12-23 第 8 日；累计 triage 21 条（adopt 16 / pending 5 / reject 0）。
+- 日批次：12-23 已建 3 张（1999/2000 运行中；2001 新单）；P1 日帽 1/日已用（2001），12-23 的 P1 adopt（01/02）顺延至 12-24 日批（UTC 日切 08:00 后）；P2 可继续从 12-20/21/22 adopt 补批。
+- L3 自动建单/每日调度仍未实现（下一步待批）。

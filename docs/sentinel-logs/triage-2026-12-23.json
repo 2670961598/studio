@@ -1,0 +1,302 @@
+{
+  "schema_version": "proposal-review-v1",
+  "date": "2026-12-23",
+  "mode": "observe",
+  "observe": true,
+  "reviewer": "PR-1",
+  "proposalAutoCreate": false,
+  "killSwitch": false,
+  "counts": {
+    "total": 4,
+    "adopt": 2,
+    "pending-info": 2,
+    "reject": 0,
+    "skipped": 0
+  },
+  "items": [
+    {
+      "proposal_id": "PROP-20261223-01",
+      "source_role": "PLN",
+      "title": "A2 值守决议符合性核收件（P1）",
+      "priority": "P1",
+      "risk_level": "high",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1994/att1/deliverables/plan.md",
+      "dedupe_key": "3b1134c484f436d469d787e4e9e7df01d5073d98b132c042a3b902eb6a1a9be6",
+      "status": "collected",
+      "verdict": "adopt",
+      "total_score": 11,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "直击决议-值守三流-2026-12-22 的 A2 义务与 1899 ACCEPTANCE_HOLD 收口：7 日晨间记录逐日核收是 12-30 复核的前置，防证据断档。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "A1-A4 均为可测动作+证据（文件 mtime/行数、日报摘录、逐槽续表、7/7 预核表），L0 完整解析且可复核。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "全为既有 sentinel-logs 与报告的只读核对和落行，近乎零新增成本，可避免观察期无据导致决议失效返工。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "延续已 adopt 的 12-19-03 值守决议落盘与 12-22-01 的 1899 收口，本件增量是 A2 逐日符合性核收，执行应并入原义务避免双轨。"
+        },
+        "dependency": {
+          "score": 2,
+          "reason": "不依赖生产改动或审批，复用现有 PLN 复盘槽与晨间哨班/侦察产物即可起跑。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "只读 docs/sentinel-logs 与日报行，不写平台/台账，不改代码/契约/权限/凭据。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "12-23 晨间双档核收行：哨班与前沿侦察各 ≥1，记录落盘时点 ≤12-23T04:00Z（12:00+08）；缺档如实标注",
+          "evidence": "docs/sentinel-logs 文件名+mtime+行数（标注读时刻）"
+        },
+        {
+          "id": "A2",
+          "check": "决议符合性行入 12-23 起日报：值守=恢复晨间最低档、进度 n/7、昨晨两档 ✓✗",
+          "evidence": "daily-report 工单 REPORT 摘录（路径+行号）"
+        },
+        {
+          "id": "A3",
+          "check": "12-23..12-29 逐槽续表：每日连续计数，断档即标注缺口与补证状态",
+          "evidence": "PLN 复盘槽报告逐槽行（标注读时刻）"
+        },
+        {
+          "id": "A4",
+          "check": "12-29 槽出 7/7 预核表：达标/未达 n/7 + 失效判据触发状态，供 12-30 复核",
+          "evidence": "预核表段落+实测计数（报告内）"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "A2 观察期首日即需逐日核收且 1899 收口押在其上，验收已可测；adopt P1，执行并入 12-19-03/12-22-01 原义务，只做只读核对与报告落行。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261223-02",
+      "source_role": "PLN",
+      "title": "cost-close 双面口径对账件（P1）",
+      "priority": "P1",
+      "risk_level": "high",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1994/att1/deliverables/plan.md",
+      "dedupe_key": "a43877588a27704eced354cf9964f4f4b5847cc1e2a640d6b48976788d371a35",
+      "status": "collected",
+      "verdict": "adopt",
+      "total_score": 11,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "12-21 桶实关与预测差 −$15.3394（约 28.6%），且 12-22 桶 12-23T11:55Z 即关，成本口径是当前报告主线事实源。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "A1-A4 给出两面对照、12-22 实关核验（定时事件后）、INT-1 切分实测与口径成文+查询模板，均带证据且可复测。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "仅只读台账查询与报告段落，成本低，可避免此后每槽重复同口径预测错误。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "承接 12-21-01 收尾对账中的关账复核行并升级为两面对账，属同线收敛，执行应合并取数避免重复。"
+        },
+        "dependency": {
+          "score": 2,
+          "reason": "只读查询；A2 仅需等 12-23T11:55Z 自然关账事件，无审批或生产变更。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "只读 work_records/cost_daily/events 与报告落盘，不改台账/契约/凭据。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "两面对账行：12-21 桶预测面 133 行/$53.5628 vs 实关面 9 行/$38.2234 + 根因三件（聚合面/+08 日界/interrupted $0）",
+          "evidence": "台账只读查询输出（读时刻标注）"
+        },
+        {
+          "id": "A2",
+          "check": "12-22 桶实关核验行：12-23T11:55Z REPORT_COST_CLOSE 实值 vs +08 预核 $20.1595/6 行",
+          "evidence": "事件 note+cost_daily 查询输出"
+        },
+        {
+          "id": "A3",
+          "check": "INT-1 跨日界用量切分实测行：+08-12-21 起算 $29.8845 vs 关账 $26.9467，差 −$2.95",
+          "evidence": "work_records/cost_daily 对照查询"
+        },
+        {
+          "id": "A4",
+          "check": "口径成文行：关账面=cost_daily 人×模型用量聚合 + +08 日界；预测一律用 +08 起算面，附两查询模板",
+          "evidence": "对账段落相对路径+行号+查询模板"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "偏差 −$15.34 已定根因但口径未成文、12-22 桶即将关账；adopt P1 并并入 12-21-01 执行，按 A1-A4 做只读复核与口径成文。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261223-03",
+      "source_role": "PLN",
+      "title": "infra 六靶拆两件补料件（P2，承 PROP-20261222-04 退回）",
+      "priority": "P2",
+      "risk_level": "high",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1994/att1/deliverables/plan.md",
+      "dedupe_key": "a8698fcac1989210f11bc06eb4a0ce5858d442a3a7f489f4f1d4b98e7d830711",
+      "status": "collected",
+      "verdict": "pending-info",
+      "total_score": 5,
+      "scores": {
+        "mission": {
+          "score": 1,
+          "reason": "部署日志 29.2 日断流与 infra 六靶 32.4 日断链是真实治理债，但对当前 L2/值守/成本主线仅间接相关。"
+        },
+        "acceptance": {
+          "score": 1,
+          "reason": "较 22-04 有改善（拆件标签、无条件实测、证据源），但仍未拆成两件各配 A1–A4，未具名宿主访问 owner，缺部署热修哈希/对照命令与对账记录路径行号。"
+        },
+        "value_cost": {
+          "score": 1,
+          "reason": "对账本身只读低成本，但宿主侧归因需访问授权与 owner，收益范围待确认。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "为 12-22-04 退回后的补料重申，同一债面，应收敛而非新立。"
+        },
+        "dependency": {
+          "score": 0,
+          "reason": "宿主访问/授权 owner 仍未具名，属评分卡「无 owner」强阻塞前置。"
+        },
+        "contract_security": {
+          "score": 1,
+          "reason": "读取部署树/宿主日志需授权与只读边界确认，不改部署树/生产配置/契约凭据。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "拆件一：部署对账行（deploy.log 末条 deploy-done 时点+部署树 HEAD+mtime 三面对照）",
+          "evidence": "文件路径+读时刻+HEAD 值"
+        },
+        {
+          "id": "A2",
+          "check": "拆件一：直更补留档规程行（热修直更需事后 24h 内补对账记录的门规文本落盘）",
+          "evidence": "规程段落+落盘路径"
+        },
+        {
+          "id": "A3",
+          "check": "拆件二：六靶实测行（各靶 lastOkAt/断链日数/窗内告警条数，studioDev 单列 0 失败）",
+          "evidence": "watchdog-state 快照+alert 行计数"
+        },
+        {
+          "id": "A4",
+          "check": "拆件二：根因判定标准行（宿主访问 owner+recoveryTimes 读面/宿主日志取证路径+无条件式验收口径）",
+          "evidence": "判定标准文本（提案件内）"
+        }
+      ],
+      "acceptance_suggestion": "按 12-22-04 评审意见真正拆为两条独立提案（各自 dedupe_key 与 A1–A4）：①部署对账件补两热修哈希（ef32d6f6/edf379b4）与 HEAD 对照命令、对账记录相对路径+行号；②infra 宿主件具名宿主访问/授权 owner 与取证窗，保留无条件 lastOkAt/告警实测并给根因判定标准。补齐后再复审。",
+      "rationale": "补料仅把两债在单条内分段、各给 2 项且未具名宿主 owner，未达 12-22-04 退回要求；保留 P2 pending-info 退回拆件补料。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": [
+          "deploy",
+          "部署"
+        ]
+      }
+    },
+    {
+      "proposal_id": "PROP-20261223-04",
+      "source_role": "PLN",
+      "title": "worker 工具调用 parse 失败类目件（P3）",
+      "priority": "P3",
+      "risk_level": "low",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-1994/att1/deliverables/plan.md",
+      "dedupe_key": "ffd4334e00b817356acb65f9c0b740f403e88f45df265a278165ec468991d3c6",
+      "status": "collected",
+      "verdict": "pending-info",
+      "total_score": 10,
+      "scores": {
+        "mission": {
+          "score": 1,
+          "reason": "parse 类 GATE_FAIL 48h 3 例但均 att2 4s 级自愈、损失≈$0，属执行器可靠性观测次线，未阻塞主流程。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "A1-A4 给定当窗/累计计数、自愈率与时距成本、第 3 例触发标注，检查与证据明确可测。"
+        },
+        "value_cost": {
+          "score": 1,
+          "reason": "只读计数成本低且第 3 例已达复盘触发线，但当前影响近零，根因复盘范围与工时未定。"
+        },
+        "duplication": {
+          "score": 2,
+          "reason": "parse 失败类目首次成案，12-19/12-22 无同类提案，不重复。"
+        },
+        "dependency": {
+          "score": 2,
+          "reason": "全部复用现有事件与工录只读查询，可随下次复盘槽立即执行。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "仅报告计数行与只读查询，不改执行器/生产/契约/凭据。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "parse 失败类目当窗计数行（本窗 1 例：1944 att1，事件+工录双面）",
+          "evidence": "GATE_FAIL note+work_records status"
+        },
+        {
+          "id": "A2",
+          "check": "累计计数行（48h 3 例：1771/1826/1944，逐单重派→自愈时距）",
+          "evidence": "事件查询输出（读时刻）"
+        },
+        {
+          "id": "A3",
+          "check": "自愈率行（3/3 att2 全绿重派，重派延迟与成本损失实测）",
+          "evidence": "工录 cost/时距对照"
+        },
+        {
+          "id": "A4",
+          "check": "触发条件行（第 3 例已达：根因复盘档欠账标注，执行器序列化边界清单化转后续）",
+          "evidence": "复盘档状态行（报告内）"
+        }
+      ],
+      "acceptance_suggestion": "补第 3 例触发的根因复盘档 owner、截止槽与产物路径（含 JSON 序列化边界清单）；计数行并回现有报告沿报；维持 P3 排队，若再现或耗时/损失上升再升 P2 复审。",
+      "rationale": "3 例均 4s 自愈、损失≈$0 且根因复盘无 owner/时限，P3 未达建单优先级；pending-info 退回补料并维持 P3 排队。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": []
+      }
+    }
+  ],
+  "skipped_details": []
+}
