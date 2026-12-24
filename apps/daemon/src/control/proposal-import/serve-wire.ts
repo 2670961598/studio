@@ -13,7 +13,6 @@ import { resolveProposalImportApprovalKeys } from './approval-keys.ts'
 import { createProposalSourceHold, type ProposalSourceHoldFace } from './l4-source-hold.ts'
 import { readControlSecure } from './proposal-auto-io.ts'
 import {
-  AUTO_ACTOR,
   PROPOSAL_AUTO_DEFAULT_ALLOWLIST,
   PROPOSAL_AUTO_MODES,
   PROPOSAL_L4_ACTOR,
@@ -60,7 +59,10 @@ function ledgerStore(ledger: Ledger): ProposalImportStore {
     },
     appendEvent: (rec) => ledger.appendEvent(rec),
     listProposalEntries: () => {
-      const rows = ledger.db.prepare("SELECT key, value FROM daemon_kv WHERE key LIKE 'proposal.%'").all() as unknown as Array<Record<string, unknown>>
+      // 仅取 L2/L3/S 需要的索引族（每拍有界；不扫 events/PATROL，不返回 l4.*/auto.run.* 等累积键）。
+      const rows = ledger.db
+        .prepare("SELECT key, value FROM daemon_kv WHERE key LIKE 'proposal.seen.%' OR key LIKE 'proposal.PROP-%' OR key LIKE 'proposal.auto.pending.%'")
+        .all() as unknown as Array<Record<string, unknown>>
       const out: Array<{ key: string; value: string }> = []
       for (const row of rows) {
         if (typeof row['key'] === 'string' && typeof row['value'] === 'string') {
@@ -248,15 +250,6 @@ export function wireProposalSourceHoldFromServe(p: {
     clock: p.clock,
     makeId: p.makeId,
     ...(p.log !== undefined ? { log: p.log } : {}),
-    ...(p.writeMode !== undefined ? { writeMode: p.writeMode } : {}),
-    listPatrolL3Issues: (): readonly string[] | null => {
-      try {
-        const rows = p.ledger.db
-          .prepare("SELECT DISTINCT issue FROM events WHERE company = ? AND event = 'PATROL' AND actor = ? AND note LIKE '%intent=proposal-auto-create%'")
-          .all(p.config.company, AUTO_ACTOR) as unknown as Array<Record<string, unknown>>
-        return rows.map((r) => r['issue']).filter((v): v is string => typeof v === 'string' && v !== '')
-      } catch { return null }
-    },
     hasEscalate: (ticket, reason): boolean => {
       try {
         return p.ledger

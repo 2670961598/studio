@@ -47,7 +47,6 @@ function makeStore(entries: Array<{ key: string; value: string }> = [], opts: { 
 
 function faceOf(store: ProposalImportStore, over: {
   makeId?: (ts: number) => string
-  patrol?: readonly string[] | null
   hasEscalate?: (ticket: string, reason: string) => boolean
   logs?: string[]
 } = {}) {
@@ -59,7 +58,6 @@ function faceOf(store: ProposalImportStore, over: {
     makeId: over.makeId ?? (() => 'EV-1'),
     deptFallback: 'HQ',
     ...(over.logs !== undefined ? { log: (l: string) => over.logs!.push(l) } : {}),
-    ...(over.patrol !== undefined ? { listPatrolL3Issues: () => over.patrol ?? null } : {}),
     ...(over.hasEscalate !== undefined ? { hasEscalate: over.hasEscalate } : {}),
   })
 }
@@ -102,7 +100,7 @@ describe('S 默认关：不装配零读取/零写/零日志', () => {
       { key: 'proposal.PROP-20261222-02', value: indexL2('T-2') },
     ], { appendThrows: true })
     const logs: string[] = []
-    const face = faceOf(f.store, { patrol: [], logs })!
+    const face = faceOf(f.store, { logs })!
     const tick = face.beginTick()
     expect(tick.check(issue('T-1', '普通单：无提案标记'))).toEqual({ hold: false })
     expect(tick.check(issue('T-2', L2_DESC()))).toEqual({ hold: false })
@@ -112,7 +110,7 @@ describe('S 默认关：不装配零读取/零写/零日志', () => {
   })
 })
 
-describe('S 来源识别：索引/pending/PATROL/描述多信号与 fail-closed', () => {
+describe('S 来源识别：索引/pending/描述多信号与 fail-closed（不扫 events/PATROL）', () => {
   it('L3 索引（created_by=l3-auto）→ provenance-l3；ESCALATE 每 ticket+reason 恰一次，actor=daemon:auto-l4', () => {
     const f = makeStore([{ key: 'proposal.PROP-20261222-01', value: indexL3('T-1') }])
     const face = faceOf(f.store, { makeId: f.makeId })!
@@ -140,17 +138,13 @@ describe('S 来源识别：索引/pending/PATROL/描述多信号与 fail-closed'
     expect(t2.check(issue('T-9', L3_DESC())).hold).toBe(true)
   })
 
-  it('pending 与 PATROL 正向信号均按 L3 hold；重启后 hasEscalate 命中不重写', () => {
+  it('pending 正向信号按 L3 hold；重启后 hasEscalate 命中不重写', () => {
     const pending = makeStore([
       { key: 'proposal.auto.pending.PROP-20261222-03', value: JSON.stringify({ issue_id: 'T-3', auto_day: '2026-12-22', created_day: '2026-12-22', content_hash: 'b'.repeat(64) }) },
     ])
     const t1 = faceOf(pending.store)!.beginTick()
     expect(t1.check(issue('T-3', '无描述'))).toMatchObject({ hold: true, reason: 'provenance-l3' })
     expect(pending.events).toHaveLength(1)
-
-    const patrol = makeStore([])
-    const t2 = faceOf(patrol.store, { patrol: ['T-4'] })!.beginTick()
-    expect(t2.check(issue('T-4', '无描述'))).toMatchObject({ hold: true, reason: 'provenance-l3' })
 
     const restarted = makeStore([{ key: 'proposal.PROP-20261222-01', value: indexL3('T-1') }])
     let has = 0
@@ -178,10 +172,9 @@ describe('S 来源识别：索引/pending/PATROL/描述多信号与 fail-closed'
     expect(tick.check(issue('T-ORD', '普通单'))).toEqual({ hold: false })
   })
 
-  it('索引读取失败：已确认 L3（PATROL/描述）与 proposal_id 未知仍 fail-closed；L2 人工单/普通单不误 hold', () => {
+  it('索引读取失败：描述 L3 与 proposal_id 未知仍 fail-closed；L2 人工单/普通单不误 hold', () => {
     const broken = makeStore([], { listThrows: true })
-    const tick = faceOf(broken.store, { patrol: ['T-P'] })!.beginTick()
-    expect(tick.check(issue('T-P', '无描述'))).toMatchObject({ hold: true, reason: 'provenance-l3' })
+    const tick = faceOf(broken.store)!.beginTick()
     expect(tick.check(issue('T-SUS', L3_DESC()))).toMatchObject({ hold: true, reason: 'provenance-suspect' })
     expect(tick.check(issue('T-UNK', '- proposal_id: PROP-20261222-94'))).toMatchObject({ hold: true, reason: 'provenance-unknown' })
     expect(tick.check(issue('T-L2', L2_DESC()))).toEqual({ hold: false })
@@ -198,6 +191,40 @@ describe('S 来源识别：索引/pending/PATROL/描述多信号与 fail-closed'
     expect(t.check(issue('T-1', L3_DESC()))).toMatchObject({ hold: true, reason: 'provenance-l3', escalate: false })
     expect(logs).toHaveLength(1)
     expect(faceOf(f.store, { logs: logs2 })!.beginTick().check(issue('T-1', L3_DESC())).hold).toBe(true)
+  })
+})
+
+describe('S 性能回归：不扫全表 PATROL，每拍读取次数有界', () => {
+  it('每拍仅 1 次索引列表读取、0 次 kvGet；大量无关键不改变判定/不超时', () => {
+    const entries: Array<{ key: string; value: string }> = [
+      { key: 'proposal.PROP-20261222-01', value: indexL3('T-1') },
+    ]
+    for (let i = 0; i < 3000; i += 1) {
+      entries.push({ key: `proposal.l4.dispatch.T-${i}`, value: '{"status":"dispatched"}' })
+      entries.push({ key: `proposal.auto.run.2026-12-${String((i % 28) + 1).padStart(2, '0')}`, value: '{}' })
+    }
+    let listCalls = 0
+    let kvGetCalls = 0
+    const events: EventRecord[] = []
+    const store: ProposalImportStore = {
+      kvGet: () => { kvGetCalls += 1; return null },
+      kvSet: () => {},
+      appendEvent: (rec) => { events.push(rec) },
+      listProposalEntries: () => { listCalls += 1; return entries },
+    }
+    const face = faceOf(store)!
+    const started = Date.now()
+    const tick = face.beginTick()
+    expect(tick.check(issue('T-1', L3_DESC()))).toMatchObject({ hold: true, reason: 'provenance-l3', escalate: true })
+    expect(tick.check(issue('T-ORD', '普通单'))).toEqual({ hold: false })
+    expect(Date.now() - started).toBeLessThan(500)
+    expect(listCalls).toBe(1)
+    expect(kvGetCalls).toBe(0)
+    expect(events).toHaveLength(1)
+    const tick2 = face.beginTick()
+    expect(tick2.check(issue('T-1', L3_DESC()))).toMatchObject({ hold: true, reason: 'provenance-l3' })
+    expect(listCalls).toBe(2)
+    expect(kvGetCalls).toBe(0)
   })
 })
 

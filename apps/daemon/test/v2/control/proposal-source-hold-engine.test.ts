@@ -176,6 +176,61 @@ describe('S 开=true：仅 L3 来源 hold，L2/普通单正常派发（1999 式�
   })
 })
 
+describe('S 性能回归（真实台账）：大量 PATROL 事件下 beginTick 有界且不扫 events', () => {
+  it('不执行 events/PATROL 查询；PATROL-only 历史单不 hold；索引 L3 仍 hold；计时 <500ms', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'source-hold-perf-'))
+    TMP.push(dir)
+    const ledger = openLedger(path.join(dir, 'ledger.sqlite'))
+    for (let i = 0; i < 400; i += 1) {
+      ledger.appendEvent({
+        id: `0`.repeat(10) + String(900000 + i).padStart(16, '0'),
+        ts: T0 + i,
+        company: SNAPSHOT.slug,
+        issue: `OLD-${i}`,
+        event: 'PATROL',
+        actor: 'daemon:auto-l3',
+        attempt: 1,
+        level: 1,
+        dept: 'HQ',
+        tokens: { input: 0 },
+        note: 'intent=proposal-auto-create;auto=l3;mode=canary;proposal=PROP-20261222-99',
+      })
+    }
+    for (let i = 0; i < 400; i += 1) {
+      ledger.kvSet(`proposal.l4.dispatch.OLD-${i}`, '{"status":"dispatched"}')
+      ledger.kvSet(`proposal.auto.run.2026-12-${String((i % 28) + 1).padStart(2, '0')}.${i}`, '{}')
+    }
+    ledger.kvSet(`proposal.${PID_L3}`, JSON.stringify({
+      state: 'ticket-created', issue_id: 'T-1', actor: 'daemon:auto-l3', proposal_id: PID_L3, created_by: 'l3-auto',
+    }))
+    const face = wireProposalSourceHoldFromServe({
+      config: { company: SNAPSHOT.slug, proposalSourceHold: true },
+      ledger,
+      clock: () => T0,
+      makeId: deterministicIds(),
+    })!
+    const origPrepare = ledger.db.prepare.bind(ledger.db)
+    const sqls: string[] = []
+    ledger.db.prepare = ((sql: string) => {
+      sqls.push(sql)
+      return origPrepare(sql)
+    }) as typeof ledger.db.prepare
+    const started = Date.now()
+    const tick = face.beginTick()
+    const elapsed = Date.now() - started
+    expect(elapsed).toBeLessThan(500)
+    expect(sqls).toHaveLength(1)
+    expect(sqls.some((sql) => /\bevents\b/i.test(sql) || /PATROL/i.test(sql))).toBe(false)
+    expect(tick.inspect(await_issue('OLD-1', '无描述'))).toEqual({ hold: false })
+    expect(tick.inspect(await_issue('T-1', L3_DESC))).toMatchObject({ hold: true, reason: 'provenance-l3' })
+    ledger.close()
+  })
+})
+
+function await_issue(id: string, description?: string): IssueRecord {
+  return { id, title: id, state: '新单', type: 'task', level: 0, updated: '2026-12-22T00:00:00.000Z', ...(description !== undefined ? { description } : {}) }
+}
+
 describe('S 默认关（proposalSourceHold=false）：S 不装配且 L3 行为与现状一致', () => {
   it('wire 返回 undefined；L3 单照常自动派发、无 L3_SOURCE_HOLD/ESCALATE', async () => {
     const s = buildStack('off', false)

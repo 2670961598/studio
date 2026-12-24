@@ -58,13 +58,13 @@
 ### 2.1 作用域：仅 L3 已建单（部件 S 的来源识别）
 
 - **只处理 L3 自动建单**（程序 §L4「仅对 L3 已建」`:75`）；L2 人工建单、普通单、其他来源单一律不走 S/A 闸（保持既有路径）。
-- **S 的生效范围**：`proposalSourceHold=false`（默认）时 S 不装配，**不读任何索引/描述/PATROL、不写、不打日志**；`proposalSourceHold=true` 时每拍只读构建一次 `issue_id → provenance` 映射（从 `daemon_kv` 读 `proposal.*` 索引/`proposal.auto.pending.*`，不逐单扫平台），仅在识别到 L3 来源或疑似 L3 时参与 hold。
+- **S 的生效范围**：`proposalSourceHold=false`（默认）时 S 不装配，**不读任何索引/描述、不写、不打日志**；`proposalSourceHold=true` 时每拍只读构建一次 `issue_id → provenance` 映射（从 `daemon_kv` 只取 `proposal.PROP-*`/`proposal.seen.*`/`proposal.auto.pending.*` 索引族，不逐单扫平台、**不扫描 `events`/PATROL**），仅在识别到 L3 来源或疑似 L3 时参与 hold。
 - **来源识别（多信号，避免伪冒）**：
   - L3 建单索引 `proposal.seen.<dedupe_key>`/`proposal.<proposal_id>` 中 `created_by='l3-auto'` 且 `issue_id=<ticket>`（L3 设计 `:165`；实现 `materialize.ts`/`l3-recovery.ts`）；
-  - `proposal.auto.pending.<proposal_id>`（含 `issue_id`）作为正向信号（S1）：覆盖「L3 建单成功但索引/PATROL 写失败」窗口；
-  - L3 `PATROL` 审计 note `intent=proposal-auto-create;auto=l3;...` 且 `actor='daemon:auto-l3'`（L3 设计 `:162-164`）；
+  - `proposal.auto.pending.<proposal_id>`（含 `issue_id`）作为正向信号（S1）：覆盖「L3 建单成功但索引写失败」窗口；
+  - **不读取 `events`/PATROL**（性能修复）：生产 events 规模（1.78M）下每拍 `SELECT DISTINCT issue FROM events ... event='PATROL' ... note LIKE '%intent=proposal-auto-create%'` 会全表/LIKE 扫描并造成 10–19s 事件循环停顿。L3 新单建单恒写 `proposal.<PROP>`/`proposal.seen.*` 双索引与 `## 自动建单（L3）` 描述（100% 可识别）；历史无索引 L3 单不进入每拍路径，由人工/一次性只读脚本核验；
   - 票据描述含 `## 自动建单（L3）`、`- risk_level: low`、`- domain: <domain>`（`l3-auto.ts:358-406`，L3 设计 `:156`）；L2 描述使用 `## 人工确认`（L3 设计 `:156`），二者分支隔离。
-  - 判定规则：**索引/PATROL/pending 正向命中**为 L3 来源；只有描述标记、无索引/PATROL 时按「疑似 L3」fail-closed（hold 等人工核对，不自动）；描述/索引/PATROL/**pending** 相互矛盾或同时含人工块与 L3 块→hold（`provenance-ambiguous`）；**票据含 `proposal_id` 或任一提案标记但无法判定为 L2 人工单**→hold（`provenance-unknown`），不按普通单放行；完全无任何 proposal 标记的普通单不归 S/A（保持既有行为）。
+  - 判定规则：**索引/pending 正向命中**为 L3 来源；只有描述标记、无索引/pending 时按「疑似 L3」fail-closed（hold 等人工核对，不自动）；描述/索引/**pending** 相互矛盾或同时含人工块与 L3 块→hold（`provenance-ambiguous`）；**票据含 `proposal_id` 或任一提案标记但无法判定为 L2 人工单**→hold（`provenance-unknown`），不按普通单放行；完全无任何 proposal 标记的普通单不归 S/A（保持既有行为）。
   - 识别在拍内只读完成，不修改 L2/L3 索引、不重写历史事件。
 
 ### 2.2 派发前资格（S 基础 hold；A 放行需全部满足）
@@ -192,7 +192,7 @@
 ### 5.3 幂等与并发
 
 - **键**：`proposal.l4.dispatch.<ticket>` 记录 `{status:'authorized'|'dispatched'|'dispatch-failed', proposal_id, domain, mode, created_day, actor, at, authorization_ref?, reason?}`；同一 ticket 终态后不再放行；`proposal.l4.violation.<ticket>` 记录越权证据摘要（不含密钥/宿主路径）；`proposal.l4.release.<ticket>` 与 `proposal.l4.releaseConsumed.<nonce_hash>` 仅在合法签名请求消费后由 daemon 写。
-- **单写者/锁**：L4 只写自己的 `proposal.l4.*` 键与既有 `PATROL`/`ESCALATE`；读取 L2/L3 `proposal.*` 索引/PATROL/pending 时与 L2/L3 提案面共享同一互斥面（`serve-wire.ts` 的 `inFlight` 组合锁；跨拍靠 daemon tick 串行与平台/台账事实兜底），不重写 L2/L3 索引、不清 pending。
+- **单写者/锁**：L4 只写自己的 `proposal.l4.*` 键与既有 `PATROL`/`ESCALATE`；读取 L2/L3 `proposal.*` 索引/pending 时与 L2/L3 提案面共享同一互斥面（`serve-wire.ts` 的 `inFlight` 组合锁；跨拍靠 daemon tick 串行与平台/台账事实兜底），不重写 L2/L3 索引、不清 pending。
 - **并发与事务**：候选每拍每单至多一个动作由既有引擎结构性保证（`decide` 单动作）；四闸 hold 不占帽；`decide` 返回 `dispatch` 后在同一拍互斥面内先复核帽→写 `authorized`→再占泳道/入队；写入失败则不派发并 hold。崩溃后下一拍按「票据是否已派发/已关闭 + 平台/台账事实」对账，不重复派发；`authorized` 未派发按 §4.2 人工复核，不自动二次消耗。
 - **与 L3/L2 兼容**：`proposal.l4.*` 键不得被 L3 `countAutoCreatedWithPending`/索引扫描/`proposal-auto-monitor.mjs` 等按 `proposal.` 宽匹配误计；须以回归测试锁定（现有过滤按 `proposal.PROP-*`/`proposal.auto.*`，本设计新增前缀须显式排除）。
 - **审计**：复用既有事件词（不新增 schema/事件词）：允许/授权/release 消费记 `PATROL`，`actor='daemon:auto-l4'`，note 含 `intent=proposal-auto-implement;class=proposal;proposal=<id>;ticket=<id>;dedupe=<64hex>;mode=canary|on;domain=<domain>;created_day=<date>;reason=<code>`（release 追加 `authorization_ref=<hash>`）；hold/越权/异常/release 拒收记 `ESCALATE`（actor 同源，不伪人工）；不写 `approved_at`/`key_id`/`approved_content_hash`/`signature`；不含密钥/宿主路径/原始敏感行；failed/skipped 不落成功审计。
@@ -206,7 +206,7 @@
 | 文件/函数 | 预计行数 | 改动/复用 |
 |---|---|---|
 | `control/proposal-import/types.ts` | 199→约 260 | 追加 `ProposalAutoImplementMode`、`L4_ACTOR='daemon:auto-l4'`、`PROPOSAL_L4_HOLD_KV_KEY='proposal.l4.hold'`、`PROPOSAL_L4_DISPATCH_PREFIX='proposal.l4.dispatch.'`、`PROPOSAL_L4_RELEASE_PREFIX='proposal.l4.release.'`、`PROPOSAL_L4_RELEASE_CONSUMED_PREFIX`、`PROPOSAL_L4_VIOLATION_PREFIX`、`PROPOSAL_SOURCE_HOLD_KEY`、默认 L4 白名单/硬禁止路径/变更类型常量、release 请求 schema 常量；复用 L3 枚举/禁止域常量（不复制 L3 规则） |
-| `control/proposal-import/l4-source-hold.ts`（新，部件 S） | 约 180 | `createProposalL3SourceHold(deps)`：按 `proposalSourceHold` 默认关返回 undefined（零副作用）；开时拍内只读建 `issue_id→provenance` 映射（索引/`proposal.auto.pending.*`/PATROL/描述多信号、含 proposal_id 未知→hold）；只读、无写业务键、仅 hold 时去重 `ESCALATE` |
+| `control/proposal-import/l4-source-hold.ts`（新，部件 S） | 约 180 | `createProposalL3SourceHold(deps)`：按 `proposalSourceHold` 默认关返回 undefined（零副作用）；开时拍内只读建 `issue_id→provenance` 映射（索引/`proposal.auto.pending.*`/描述多信号、含 proposal_id 未知→hold；不扫 events/PATROL）；只读、无写业务键、仅 hold 时去重 `ESCALATE` |
 | `control/proposal-import/l4-policy.ts`（新，纯函数） | 约 260 | 来源判定、L4 白名单/硬禁止/域映射、路径/变更类型判定（含允许前缀/只读脚本静态规则/diff 清单校验）、不判定→hold、原因码、release 请求校验（字段/枚举/TTL/nonce 形状，验签在 gate/validation 复用）；零 IO，不调 LLM；复用 `validation.ts` 验收合并/宿主路径安全函数与 `acceptance/index.ts:69-116` 验收块解析 |
 | `control/proposal-import/l4-gate.ts`（新，部件 A face） | 约 260 | `createProposalL4Gate(deps)`：A 装配门（交叉闸/kill/l4.hold/auto.hold/未知态 fail-closed）、读 L3 来源与索引、release 验签/消费/写 record、帽前置与 `decide` 后事务化占帽（authorized/dispatched/dispatch-failed）、幂等键、审计、hold 原因、diff 越权记录；不创建票据、不改 L2/L3 索引 |
 | `control/proposal-import/l4-wire.ts`（新接线）或并入 `serve-wire.ts` | 约 110（保持 `<600`） | 装配 S/A face、默认关零副作用、共享互斥面、release 请求拍边界消费；`serve-wire.ts` 227 行余量足够但优先新文件避免膨胀 |
@@ -228,7 +228,7 @@
 | AC-L4-01b | 有 L3 来源且 L4 关或任一停闸（`proposalAutoImplement=false`/`proposal.kill`/`proposal.l4.hold`/`proposal.auto.hold`/L3 关停）时 hold 停在 `新单`，**无 lane 占用、无 attempt/intentKey 消耗、不伪造 decision、不写 seen**；仅去重 `ESCALATE` | 集成/故障注入 + 四闸/队列/attempt 计数断言 |
 | AC-L4-01c | L4 开时仅「白名单+资格+具名 assignee/release+帽」通过者进入 dispatch；其余 hold；不自动降格 | 表驱动单测 + dry-run + 集成 |
 | AC-L4-02 | 配置拒启：bool `true`/`'true'`/未知枚举、`autoImplementDailyCap` >1/负值/非整数、非法 `proposalSourceHold`/交叉组合（A 开 S 关）→ `CONFIG_INVALID`，不静默降级 | 配置测试 exit=0 + 拒启用例 |
-| AC-L4-03 | 来源识别 fail-closed：索引/PATROL/`proposal.auto.pending` 正向 L3；矛盾/仅描述疑似/含 `proposal_id` 未知来源/未知 → hold 不自动；L2 人工单不走 L4 | 单测/集成 |
+| AC-L4-03 | 来源识别 fail-closed：索引/`proposal.auto.pending` 正向 L3（不读 events/PATROL；历史无索引 L3 单人工/一次性核验）；矛盾/仅描述疑似/含 `proposal_id` 未知来源/未知 → hold 不自动；L2 人工单不走 L4 | 单测/集成 |
 | AC-L4-04 | 白名单与路径/变更类型表驱动：`docs,tests,readonly-ops,observability` 允许新增通过；`scripts/config-ops`、硬禁止域、P0/P1/非 low/缺验收/缺 domain → hold；修改既有 `scripts/ops/proposal-auto-monitor.mjs` 等 `scripts/**`、修改既有测试/配置/fixture、越出允许前缀、只读脚本静态检查失败/不可判定 → hold；L4 域白名单与 L3 域枚举一致且为其子集 | 表驱动单测 + dry-run |
 | AC-L4-05 | 硬禁止与 diff 判定：契约/AGENTS/规则/闸门/生产 yaml/预算/组织/权限/安全/凭据/部署/迁移/依赖/删除/重命名/弱化测试/改写 `docs/sentinel-logs` 历史 → 派发前或 diff 检查拒绝/`violation`+`ESCALATE`，不自动推进/合并；无 diff 清单/无法枚举/二进制/子模块 → hold | 路径/diff 注入测试（正反例表） |
 | AC-L4-06 | 不自动 approve/assign/关单/验收：无 assignee 或未放行 → hold；不写 APPROVE/`approved_*`/签名；`execute.ts` 对 L4 来源无合法 assignee 时 fail-closed 拒派且 **`resolveDispatchPerson` 不被调用、不写回平台**；验收/CLOSE 仍走独立闸 | 逐字段断言 + 集成 + 调用桩断言 |
@@ -324,15 +324,16 @@
 
 - **状态**：已实现部件 S；A 另按下节实现（默认关，生产 yaml 未改、无 commit/push/部署/重启）。
 - **开关与默认**：`proposalSourceHold` 为裸布尔（缺省/未配=`false`；`true` 生效）；字符串/数字/未知值 `CONFIG_INVALID/proposalSourceHold` 拒启（`assembly/serveconfig/proposal-l4.ts`，独立于 `proposalProgram.*`/`proposal.import.enabled`/`proposalAutoCreate`）。
-- **默认关零副作用**：`wireProposalSourceHoldFromServe` 在 `proposalSourceHold !== true` 时返回 `undefined`；engine 不注入 face → 不读 kv/不查 PATROL/不读描述/不写/不打日志。
+- **默认关零副作用**：`wireProposalSourceHoldFromServe` 在 `proposalSourceHold !== true` 时返回 `undefined`；engine 不注入 face → 不读 kv/不读描述/不写/不打日志。
 - **来源识别**（`control/proposal-import/l4-source-hold.ts`，拍内 `beginTick()` 只读一次）：
-  - L3 正向：`proposal.<PROP>`/`proposal.seen.*` 索引 `created_by='l3-auto'` 或 `actor='daemon:auto-l3'`；`proposal.auto.pending.<PROP>` 的 `issue_id`；公司 `PATROL`（`actor='daemon:auto-l3'` 且 note 含 `intent=proposal-auto-create`）；→ `provenance-l3`。
+  - L3 正向：`proposal.<PROP>`/`proposal.seen.*` 索引 `created_by='l3-auto'` 或 `actor='daemon:auto-l3'`；`proposal.auto.pending.<PROP>` 的 `issue_id`；→ `provenance-l3`。不读取 `events`/PATROL。
   - 描述：`## 自动建单（L3）` 且无正向信号 → `provenance-suspect`；`## 人工确认` + L3 块/索引矛盾或索引自相矛盾 → `provenance-ambiguous`；含 `- proposal_id:` 或索引坏/未知来源且无法判定 L2 → `provenance-unknown`；`## 人工确认` 或无任何提案标记的普通单 → 放行（L2/普通单不误 hold）。
-  - 索引/PATROL 读取失败时仅对已确认 L3/疑似 L3/proposal_id 未知来源 fail-closed；普通单与带人工确认块的 L2 单不放行面不变。
+  - 索引读取失败时仅对已确认 L3/疑似 L3/proposal_id 未知来源 fail-closed；普通单与带人工确认块的 L2 单不放行面不变。
 - **hold 语义**：`engine/tick/state-diff.ts` 在 `decideWorkCandidate` 之后、配额闸/泳道 acquire/`decidedActions.push` 之前拦截（`action.type==='dispatch'` 或派发前并发/断路/任职闸 hold），落本地决策 `code=L3_SOURCE_HOLD`（`tick-report/types.ts` 本地码，不加 core `DecisionCode`）；不占泳道、不占动作槽、不耗 attempt/intentKey、不写 DISPATCH/decision/`proposal.seen.*`、不自动 assign；已派发/在途单不进入该分支（不被回收/改态）。L2/普通单路径零改。
 - **观测与审计**：仅 hold 时首次写一条 `ESCALATE`（`actor='daemon:auto-l4'`，note 含 `code=L3_SOURCE_HOLD;reason=<reason>`；进程内+既有事件查询跨重启去重；写失败仍 hold）；`assembly/render/tick.ts` 的 `sourceHoldLinesOf` 按 `ticket|reason` 签名去重输出 `[serve] tick#N hold：<ticket> code=L3_SOURCE_HOLD reason=...`（同因持续不刷屏）。无 L3 单时零写/零日志。`proposal.kill`/`proposal.auto.hold`/`proposal.l4.hold` 置位不解除 S hold，不自动清。
 - **未实现/后续**：部件 A（`proposalAutoImplement`/白名单/diff/日帽/release）按本设计另单实现；`execute.ts` 自动选人在 S 下不可达（L3 单在 state-diff 已被 hold，无 dispatchQ/DISPATCH 事件），A 落地时仍按 §5.1/AC-L4-06 补显式前置。
-- **测试**：`apps/daemon/test/v2/control/proposal-import-source-hold.test.ts`（配置/零读取/来源识别/ESCALATE 去重/日志去重）、`proposal-source-hold-engine.test.ts`（L3 hold 无派发/无占槽/无 attempt/无 seen；L2 与普通单派发；重复拍稳定；已派发在途不回收；默认关 L3 行为不变）。
+- **性能修复（2026-12-24）**：删除 `beginTick` 的全局 PATROL 来源与 `listPatrolL3Issues` 依赖；`serve-wire` 的索引列表查询收窄到 `proposal.seen.%`/`proposal.PROP-%`/`proposal.auto.pending.%`，不返回 `proposal.l4.*`/`proposal.auto.run.*` 等累积键；每拍 1 次有界索引读、0 次 `events` 查询。测试 `proposal-import-source-hold.test.ts` 断 1 次列表读/0 次 kvGet/计时与 3000 无关键，`proposal-source-hold-engine.test.ts` 真实台账 400 PATROL 事件 + 800 无关键断无 `events`/PATROL SQL、计时 <500ms、PATROL-only 历史单不 hold。
+- **测试**：`apps/daemon/test/v2/control/proposal-import-source-hold.test.ts`（配置/零读取/来源识别/ESCALATE 去重/日志去重/性能回归）、`proposal-source-hold-engine.test.ts`（L3 hold 无派发/无占槽/无 attempt/无 seen；L2 与普通单派发；重复拍稳定；已派发在途不回收；默认关 L3 行为不变；真实台账性能回归）。
 - **启用序（不变）**：部署默认关并回归 L2/普通单 → 开 `proposalSourceHold=true`（无 L3 单零写）→ 满足 L3 前置并获准 → L3 canary/on → 按程序另批 L4。操作口径见 `proposal-import-l4-runbook.md`。
 
 

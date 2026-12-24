@@ -4,8 +4,9 @@
  * 依据：docs/quality/proposal-import-l4.md v2 §1.3/§2.1/§4.1/§5.1、AC-L4-01a/b/c/03/07。
  * 范围：仅识别 L3 自动建单并在派发决策处本地 hold；L2 人工单/普通单一律放行（行为不变）。
  * 默认关：enabled!==true 时 create 返回 undefined（调用方不装配、零读取/零日志/零写）。
- * 开启时：每拍 beginTick 只读构建一次 issue→provenance 映射（daemon_kv proposal.* /
- * proposal.auto.pending.* / PATROL / 描述标记）；check(issue) 纯判定；仅首次 hold 追加
+ * 开启时：每拍 beginTick 只读构建一次 issue→provenance 映射（daemon_kv 的 L3 索引 /
+ * proposal.auto.pending.* / 描述标记；不扫描 events/PATROL——L3 建单恒有索引与描述，
+ * 详见 docs/quality/proposal-import-l4.md §2.1）；check(issue) 纯判定；仅首次 hold 追加
  * 一条 ESCALATE（actor=daemon:auto-l4，按 ticket+reason 去重；不写业务键/不写 seen）。
  */
 import type { EventRecord, IssueRecord } from '@studio-next/contract'
@@ -41,8 +42,6 @@ export interface ProposalSourceHoldDeps {
   makeId: (ts: number) => string
   deptFallback?: string
   log?: (line: string) => void
-  /** PATROL 只读来源（L3 actor/note 已过滤）；null=读取不可用（按无 PATROL 信号处理） */
-  listPatrolL3Issues?: () => readonly string[] | null
   /** 已存在同 ticket+reason 的 S hold ESCALATE（跨重启去重；缺省仅进程内去重） */
   hasEscalate?: (ticket: string, reason: SourceHoldReason) => boolean
   writeMode?: { assertWritable(op: string): unknown; assertEventAllowed(name: string): void }
@@ -229,16 +228,6 @@ export function createProposalSourceHold(deps: ProposalSourceHoldDeps): Proposal
         }
       } catch {
         indexUnavailable = true
-      }
-      if (deps.listPatrolL3Issues !== undefined) {
-        try {
-          const patrol = deps.listPatrolL3Issues()
-          if (Array.isArray(patrol)) {
-            for (const ticket of patrol) {
-              if (typeof ticket === 'string' && ticket !== '') signalsFor(byIssue, ticket).l3 = true
-            }
-          }
-        } catch { /* PATROL 读失败不影响索引/描述面判定；confirmed L3 仍由各自信号 hold */ }
       }
       const inspect = (issue: IssueRecord): SourceHoldVerdict => {
         const desc = parseDescription(issue)
