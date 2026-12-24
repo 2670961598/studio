@@ -35,6 +35,8 @@ export interface MergeGitPort {
   isAncestor(repoDir: string, ancestor: string, descendant: string): Promise<boolean>
   /** 分支 tip 的父提交数（真合并提交=2） */
   tipParentCount(repoDir: string, branch: string): Promise<number>
+  /** 合并提交首父 sha（收口 L4 diff 基线=合并提交^1；缺省/失败=undefined→fail-closed） */
+  firstParent?(repoDir: string, ref: string): Promise<string | undefined>
   /** daemon 代推（R2）：push 目标分支到 origin；结果如实入 note（不阻断迁移） */
   push(repoDir: string, branch: string): Promise<{ ok: boolean; note: string }>
   /** L4 合并前完整 diff 清单（A/M/D/R+二进制/子模块；不可枚举=undefined→fail-closed hold） */

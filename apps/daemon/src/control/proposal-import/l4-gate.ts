@@ -185,9 +185,13 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
   const markDispatchedShared = (ticket: string): void => {
     const existing = recordOf(ticket)
     if (existing === undefined || existing['status'] !== 'authorized') return
-    try { writeDispatchShared(ticket, 'dispatched', existing, 'dispatched') } catch { log('[proposal-l4] dispatched 状态更新失败') }
+    try { writeDispatchShared(ticket, 'dispatched', existing, 'dispatched') } catch {
+      log(`[proposal-l4][ALERT] dispatched 状态更新失败 ticket=${safePart(ticket)}`)
+      engageAutoHold('dispatched-state-write-failed', ticket)
+      return
+    }
     const note = `intent=proposal-auto-implement;class=proposal;ticket=${safePart(ticket)};reason=dispatched;actor=${PROPOSAL_L4_ACTOR}`
-    patrol(ticket, note)
+    if (!patrol(ticket, note)) engageAutoHold('audit-write-failed', ticket)
   }
 
   const markFailedShared = (ticket: string, reason: string): void => {
@@ -230,10 +234,17 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
       let fact: boolean | undefined
       try { fact = deps.lookupDispatchFact?.(ticket) } catch { fact = undefined }
       if (fact === true) {
+        let stateOk = false
         try {
           writeDispatchShared(ticket, 'dispatched', rec, 'reconciled-dispatched')
-          patrol(ticket, `intent=proposal-auto-implement;class=proposal;ticket=${safePart(ticket)};reason=reconciled-dispatched;actor=${PROPOSAL_L4_ACTOR}`)
-        } catch { log(`[proposal-l4][ALERT] authorized 对账写失败（保持 authorized，下拍重试）ticket=${safePart(ticket)}`) }
+          stateOk = true
+        } catch {
+          log(`[proposal-l4][ALERT] authorized 对账状态写失败（保持 authorized，下拍重试）ticket=${safePart(ticket)}`)
+          engageAutoHold('reconcile-write-failed', ticket)
+        }
+        if (stateOk && !patrol(ticket, `intent=proposal-auto-implement;class=proposal;ticket=${safePart(ticket)};reason=reconciled-dispatched;actor=${PROPOSAL_L4_ACTOR}`)) {
+          engageAutoHold('audit-write-failed', ticket)
+        }
       } else {
         const why = fact === false ? 'authorized-unreconciled' : 'reconcile-unavailable'
         try { writeDispatchShared(ticket, 'dispatch-failed', rec, why) } catch { /* keep authorized */ }
@@ -349,7 +360,10 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
     if (!verified.ok) return reject(`release-${verified.reason}`)
     if (em.consumedNonces.has(verified.nonceHash)) return reject('release-replay')
     const gateState = readGateState()
-    if (gateState.readError) return reject('release-state-unavailable')
+    if (gateState.readError) {
+      engageAutoHold('state-unavailable')
+      return reject('release-state-unavailable')
+    }
     if (gateState.kill) return reject('release-kill')
     if (gateState.l4Hold) return reject('release-l4-hold')
     if (gateState.autoHold) return reject('release-l3-hold')
@@ -380,10 +394,12 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
       const ok = patrol(req.ticket, auditNote)
       if (!ok) {
         try { deps.store.kvDelete?.(`${PROPOSAL_L4_RELEASE_PREFIX}${req.ticket}`); deps.store.kvDelete?.(`${PROPOSAL_L4_RELEASE_CONSUMED_PREFIX}${verified.nonceHash}`) } catch { /* audit failure stop */ }
+        engageAutoHold('release-audit-failed', req.ticket)
         return reject('release-audit-failed')
       }
       renameSync(path.join(rootDir, 'control', PROPOSAL_IMPORT_RELEASE_FILE), path.join(rootDir, 'control', `${PROPOSAL_IMPORT_RELEASE_FILE}.consume`))
     } catch (err) {
+      engageAutoHold('release-consume-failed', req.ticket)
       reject('release-consume-failed')
       log(`[proposal-l4] release 消费失败：${err instanceof Error ? err.name : 'Error'}`)
     }
@@ -493,7 +509,8 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
             deps.writeMode?.assertWritable('proposal-l4:dispatch-write')
             deps.store.kvSet(`${PROPOSAL_L4_DISPATCH_PREFIX}${issue.id}`, JSON.stringify({ ...base, status: 'authorized' }))
           } catch (err) {
-            log(`[proposal-l4] 占帽写失败（不派发）：${err instanceof Error ? err.name : 'Error'}`)
+            log(`[proposal-l4][ALERT] 占帽写失败（不派发）ticket=${safePart(issue.id)}：${err instanceof Error ? err.name : 'Error'}`)
+            engageAutoHold('state-unavailable', issue.id)
             return { ok: false, reason: 'state-unavailable' }
           }
           const dedupe = sha256HexText(canonicalJson({ ticket: issue.id, proposal: eligibility.proposalId, day: today2, mode: eligibility.mode, domain: eligibility.domain }))

@@ -461,9 +461,13 @@ export async function closeOutMergeHarvest(
     receiptExists = false
   }
   const repoDir = path.join(entry.workspace, deps.repoRelPath ?? 'repo')
-  const scope = await checkL4MergeScope(host, deps.git, repoDir, ticket, ctx.targetBranch, ctx.reviewTip)
-  if (!scope.ok) return failMergeHarvest(host, entry, `L4 diff 越权/不可判定（${scope.reason}）——不合并/不推送`, tickEvents)
   const gate = await runMergeGate({ git: deps.git, gate: deps.gate, repoDir, reviewTip: ctx.reviewTip, targetBranch: ctx.targetBranch })
+  // 收口 diff 基线=已核验合并提交首父（mergeTip^1..mergeTip）：不能用 targetBranch...reviewTip
+  // （reviewTip 已并入 target，三点 diff 必空→误阻断全部 L4 合并）。合并未核验=基线缺位 fail-closed。
+  const mergeTip = host.proposalL4Gate !== undefined ? gate.mergeSha : undefined
+  const mergeBase = mergeTip !== undefined ? await deps.git.firstParent?.(repoDir, mergeTip) : undefined
+  const scope = await checkL4MergeScope(host, deps.git, repoDir, ticket, mergeBase, mergeTip)
+  if (!scope.ok) return failMergeHarvest(host, entry, `L4 diff 越权/不可判定（${scope.reason}）——不合并/不推送`, tickEvents)
   const verdict = { completed, nonEmptyOutput, receiptExists, exit0: gate.exit0 }
   const fourOk = verdict.completed && verdict.nonEmptyOutput && verdict.receiptExists && verdict.exit0
   const fresh = await host.platform.issues.get(ticket)

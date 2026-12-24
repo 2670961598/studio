@@ -109,6 +109,13 @@ export function createSpawnMergeGitPort(opts?: { gitBin?: string; timeoutMs?: nu
       if (r.exitCode !== 0) return 0
       return Math.max(0, (firstLine(r.output) ?? '').split(/\s+/).length - 1) // 「<tip> <p1> …」→父数=token-1
     },
+    async firstParent(repoDir: string, ref: string): Promise<string | undefined> {
+      if (!/^[0-9a-f]{7,64}$/i.test(ref) && !BRANCH_RE.test(ref)) return undefined
+      const r = await runSpawn([gitBin, 'rev-list', '--parents', '-n', '1', ref], repoDir, timeoutMs, false)
+      if (r.exitCode !== 0) return undefined
+      const tokens = (firstLine(r.output) ?? '').split(/\s+/)
+      return tokens.length >= 2 && /^[0-9a-f]{7,64}$/i.test(tokens[1] as string) ? tokens[1] : undefined
+    },
     async push(repoDir: string, branch: string): Promise<{ ok: boolean; note: string }> {
       if (!BRANCH_RE.test(branch)) return { ok: false, note: `分支名不过白名单：${branch}` }
       const r = await runSpawn([gitBin, 'push', 'origin', branch], repoDir, timeoutMs, false)
