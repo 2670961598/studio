@@ -1,18 +1,18 @@
-# L4 部件 S（L3 来源 hold 闸）运行/启用/回滚说明（默认关）
+# L4 部件 S/A（L3 来源 hold 闸 + 自动放行闸）运行/启用/放行/回滚说明（默认关）
 
-> 依据：`docs/quality/proposal-import-l4.md` v2 §1.3/§2.1/§4.1/§5.1/§11、AC-L4-01a/b/c/03/07。
+> 依据：`docs/quality/proposal-import-l4.md` v2 §1.3/§2/§4/§5/§11、AC-L4-01..16。
 > 本文件只给操作口径；**不修改生产 yaml/台账/平台，不 commit/push/部署/重启**。生产启用变更须另立批准单；
 > 所有命令/示例不含宿主绝对路径、密钥或真实凭证。
 
 ## 1. 配置与默认关验证
 
-- 配置键：`proposalSourceHold`（裸布尔）。缺省或 `false` = 部件 S 不装配，**不读 daemon_kv/PATROL/描述、不写、不打日志**；`true` = S 生效。
+- 配置键：`proposalSourceHold`（裸布尔，缺省 false）；`proposalAutoImplement`（`false|canary|on`，缺省 `false`）；`proposalProgram.autoImplementDailyCap`（0..1 整数，缺省 1）。部件 S 缺省不装配（不读 daemon_kv/PATROL/描述、不写、不打日志）；部件 A 缺省不装配（不读密钥/台账/控制面文件、不写、不打日志）。
 - 独立于 `proposalProgram.enabled` / `proposalProgram.l2` / `proposal.import.enabled` / `proposalAutoCreate`；不新增 `proposalProgram.killSwitch`。
-- 非法值（字符串 `'true'`/`'false'`、数字、未知串）→ `CONFIG_INVALID/proposalSourceHold` 拒启（不静默转换）。
+- 非法值：`proposalSourceHold` 非裸 bool → `CONFIG_INVALID/proposalSourceHold`；`proposalAutoImplement` bool `true`/`'true'`/未知值 → `CONFIG_INVALID/proposalAutoImplement`；`autoImplementDailyCap` >1/负/非整数 → `CONFIG_INVALID`；`proposalAutoImplement!=false` 且 `proposalSourceHold!=true` → `CONFIG_INVALID/proposalAutoImplement` 拒启（不静默降级）。
 - 本地只读验证：
   - `parseDaemonConfig` 对缺省/`false` 返回 `proposalSourceHold=false`，对 `true` 返回 `true`；坏值抛 `CONFIG_INVALID`。
-  - 定向测试：`node_modules/.bin/vitest run apps/daemon/test/v2/control/proposal-import-source-hold.test.ts apps/daemon/test/v2/control/proposal-source-hold-engine.test.ts`
-  - 断言默认关 wire 返回 `undefined` 且零读取；L3 单默认关行为与现状逐字一致。
+  - 定向测试：`node_modules/.bin/vitest run apps/daemon/test/v2/control/proposal-implement-l4.test.ts apps/daemon/test/v2/control/proposal-import-source-hold.test.ts apps/daemon/test/v2/control/proposal-source-hold-engine.test.ts`
+  - 断言 S/A 默认关 wire 返回 `undefined` 且零读取；A 关时 S 仍 hold L3；L2/普通单与现状一致。
 
 ## 2. 来源识别与 hold 语义（只读判定 + 本地 hold）
 
@@ -42,6 +42,19 @@
 - 关闭 S 需改配置 `proposalSourceHold=false`（备份→校验→授权窗口重启）；关闭后恢复默认关零行为（L3 单不再被 S 拦，故生产应在无 L3 自动单或 L3 已关时执行）。
 - 不删除 `proposal.*` 索引/事件；不杀在途；不自动清 kill/hold；不自动改平台单状态。
 
+## 4A. 部件 A 启用/放行/停闸/回滚（L3 on 稳定 ≥4 周并获制作人书面批准后另批）
+
+1. 前置：`proposalSourceHold=true` 已生效且 S 零异常；`proposalAutoCreate∈{canary,on}`；`proposalProgram.enabled/l2`、`proposal.import.enabled` 全开；审批密钥路径已按 L2 配好且权限合规；L3 单索引带显式 `proposal_kind=ops`。
+2. 配置：备份 → 加 `proposalAutoImplement: canary`（或 `on`）与 `proposalProgram.autoImplementDailyCap: 1`（0=禁用）→ 本地 `parseDaemonConfig` 校验 → 授权窗口重启。缺省/关闭不动 yaml 即零装配。
+3. 放行：白名单低风险（域 `docs|tests|readonly-ops|observability`、P2、low、`ops`、验收块有效）且票据已有具名 assignee 的 L3 单经既有 decide 四闸后自动占帽派发（≤1/日）。无 assignee 则 hold 等人工。
+4. release（唯一人工放行通道）：由 Lead/制作人用受控审批 HMAC 密钥对规范化请求签名，原子写 `<rootDir>/control/proposal-import.release.json`（0600、非符号链接、属主=daemon 运行用户）。请求字段：`schema_version='proposal-import-release-v1'`、`ticket`、`proposal_id`、`assignee`、`actor`、`role∈{lead,producer}`、`reason`、`at`、`expires_at`（TTL≤24h）、`nonce`（≥16 字符唯一随机串）、`content_hash`、`key_id`、`signature`。签名串/内容 hash 见 `apps/daemon/src/control/proposal-import/l4-policy.ts`（`l4ReleaseSigningString`/`l4ReleaseContentHash`）；**禁止手写 daemon_kv/SQLite/平台字段**（手写无合法 `record_signature` 不产生放行）。消费后写 `proposal.l4.release.<ticket>` + `releaseConsumed.<nonce_hash>` + PATROL，文件改名 `.consume`；重放/伪造/过期/非授权/非 L3/不匹配/停闸/非白名单全部拒收 ESCALATE。
+5. 热停/回滚：`proposal.l4.hold`（任意非空非 `false`）= 仅停 A 新放行（含 release）；`proposal.auto.hold` = 停 L3 并联动停 A；`proposal.kill` = 全停新入口与 A；未知态 fail-closed；`proposalAutoImplement=false`（需配置备份/校验/授权窗口重启）= A 不装配，**S 仍 hold L3 在 `新单`**；已派发/在途不杀、不删索引/事件、不自动清开关。
+6. 失败/回流：`return`/`need-evidence`/GATE_FAIL 不自动重派；`dispatch-failed`/`authorized` 未派发落 ESCALATE 等人工，仍计帽且不跨日补派；不自动降级到非白名单。
+7. 只读 dry-run / 监控（不写任何事实源、无宿主路径/密钥）：
+   - `node scripts/ops/proposal-implement.mjs --ledger <sqlite> --company <slug> --now <ISO> --mode canary --json`
+   - `node scripts/ops/proposal-l4-monitor.mjs --ledger <sqlite> --company <slug> --now <ISO> --json`
+   - `proposal.l4.*` 不被 L3 索引/日帽扫描误计；真实只读回放当前生产无 L3 单时应输出零自动动作。
+
 ## 5. 演练清单（fake/staging，另批后执行）
 
 - [ ] 默认关：wire 返回 `undefined`，零读取/零写/零日志；L3/L2/普通单与现状一致。
@@ -52,3 +65,9 @@
 - [ ] 在途/已派发 L3：不被 hold 分支拦截、不改态、不回收。
 - [ ] kill/auto.hold/l4.hold 置位：L3 仍 hold；开关不被自动清。
 - [ ] 日志/事件/索引扫描：无密钥、无宿主绝对路径、无原始敏感行。
+- [ ] A 默认关：`wireProposalL4GateFromServe` 返回 `undefined` 且零读取；A 关 + S 开仍 hold L3。
+- [ ] A 开白名单：docs/tests/readonly-ops/observability 新增通过；scripts/config-ops/禁止域/feature/缺 kind/缺验收/P1/medium/无 assignee hold；`scripts/**` 修改/`docs/sentinel-logs` 改/既有测试改/diff 不可判定 hold 或 violation。
+- [ ] 日帽：四闸 hold 不写 `proposal.l4.dispatch.*`；decide 后写 `authorized` → 入队后 `dispatched`；同票/超帽/跨日/失败恢复不重复占帽；写失败/审计失败不派发。
+- [ ] 停闸：kill / l4.hold / auto.hold 置位时合法 release 亦拒收；不杀在途、不删数据、不自动清。
+- [ ] release：合法 Lead/制作人签名放行一张白名单 L3（不写回平台 assignee、不自动选人）；伪造/无签名/非授权/缺字段/重放/过期/非 L3/不匹配全部拒收 ESCALATE；手写 kv 不生效。
+- [ ] L2 人工单/普通单回归：A 开关前后行为不变；审计 actor 恒 `daemon:auto-l4`，不出现人工审批/验收字段。

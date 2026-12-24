@@ -192,7 +192,7 @@ function awaitHmac(secret: string, message: string): string {
 describe('L2 配置与开关默认关', () => {
   it('config-types 缺省全关：proposalProgram.enabled/l2=false、proposal.import.enabled=false、proposalAutoCreate=false 枚举', () => {
     const cfg = parseDaemonConfig('company: demo')
-    expect(cfg.proposalProgram).toEqual({ enabled: false, l2: false, autoCreateDailyCap: 3 })
+    expect(cfg.proposalProgram).toEqual({ enabled: false, l2: false, autoCreateDailyCap: 3, autoImplementDailyCap: 1 })
     expect(cfg.proposalImport.enabled).toBe(false)
     expect(cfg.proposalAutoCreate).toBe('false')
     expect(cfg.proposalImport.p0DailyCap).toBe(1)
@@ -211,7 +211,7 @@ describe('L2 配置与开关默认关', () => {
       'proposalImport.requestFile: proposal-import.request.json',
       'proposalImport.approvalsFile: proposal-import.approvals.json',
     ].join('\n'))
-    expect(cfg.proposalProgram).toEqual({ enabled: true, l2: true, autoCreateDailyCap: 3 })
+    expect(cfg.proposalProgram).toEqual({ enabled: true, l2: true, autoCreateDailyCap: 3, autoImplementDailyCap: 1 })
     expect(cfg.proposalImport.enabled).toBe(true)
     expect(cfg.proposalAutoCreate).toBe('false')
     expect(() => parseDaemonConfig('company: demo\nproposalImport.requestFile: ../escape.json')).toThrow()

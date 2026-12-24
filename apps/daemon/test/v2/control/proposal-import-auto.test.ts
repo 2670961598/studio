@@ -32,7 +32,7 @@ describe('L3 配置解析/拒启（AC-01/02）', () => {
   it('缺省全关：proposalAutoCreate=false 枚举、proposalL3 默认、autoCreateDailyCap=3、无 killSwitch 键', () => {
     const cfg = parseDaemonConfig('company: demo')
     expect(cfg.proposalAutoCreate).toBe('false')
-    expect(cfg.proposalProgram).toEqual({ enabled: false, l2: false, autoCreateDailyCap: 3 })
+    expect(cfg.proposalProgram).toEqual({ enabled: false, l2: false, autoCreateDailyCap: 3, autoImplementDailyCap: 1 })
     expect(cfg.proposalL3).toEqual({
       trigger: 'posts', runAfter: '09:00', settleSeconds: 60, graceMinutes: 60, maxLagDays: 3,
       domainAllowlist: ['docs', 'tests', 'readonly-ops', 'scripts', 'config-ops', 'observability'],

@@ -34,7 +34,8 @@ import { rmSync } from 'node:fs'
 import path from 'node:path'
 import type { EventRecord, ExecutorAdapter, Handle, IssueRecord, TaskBrief, TicketId } from '@studio-next/contract'
 import type { Action } from '@studio-next/core'
-import { resolveDispatchPerson, type AutoAssignCarry } from '../assign/auto-assign.ts'
+import type { AutoAssignCarry } from '../assign/auto-assign.ts'
+import { resolveDispatchPersonWithL4 } from './l4-dispatch-guard.ts'
 import { gateDispatch } from '../budget-gate.ts'
 import { makeDispatchFail } from '../capability/index.ts'
 import { personDayGateInput } from '../cost-guard/fold.ts'
@@ -135,9 +136,8 @@ export async function executeDispatch(
     if (acceptanceGate.note !== undefined) {
       makeEvent('ESCALATE', fresh, index.attemptOf(ticket), tickEvents, { note: acceptanceGate.note })
     }
-    // 派工对象解析（轨2 R1①，studio-dev-345）：面开且无 assignee→分配器选人+写回平台
-    // （在途最小/同级轮转/并发帽；失败 fail-closed 顺延不回退缺省人）；体=assign/auto-assign.ts
-    const resolved = await resolveDispatchPerson(assignRuntime(), { ticket, fresh, ...(autoAssign !== undefined ? { carried: autoAssign } : {}), ...(dispatchPersons !== undefined ? { dispatchPersons } : {}) })
+    // 部件 A 前置（L4 来源无合法具名 assignee 拒派；不触发自动选人/不写回平台）
+    const resolved = await resolveDispatchPersonWithL4(assignRuntime(), { ticket, fresh, ...(autoAssign !== undefined ? { carried: autoAssign } : {}), ...(dispatchPersons !== undefined ? { dispatchPersons } : {}) }, rt.deps.proposalL4Gate)
     if (!resolved.ok) return fail(resolved.detail)
     const person = resolved.person
     // 任职闸门执行位兜底（v2/02 §3.4，防自动分配换人/新调用面绕过）：进入预算/装配/launch

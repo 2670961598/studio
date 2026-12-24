@@ -17,7 +17,7 @@ import type { SignatureServeConfig } from '../serveconfig/signature.ts'
 import type { AuthorityServeConfig } from '../serveconfig/authority.ts'
 import type { AnchorAbsenceDeclaration } from '../../control/hot-reload.ts'
 import type { RootGrantAbsenceDeclaration } from './root-grant-absence.ts'
-import { PROPOSAL_AUTO_DEFAULT_ALLOWLIST, type ProposalAutoCreateMode, type ProposalL3Config } from '../../control/proposal-import/types.ts'
+import { PROPOSAL_AUTO_DEFAULT_ALLOWLIST, type ProposalAutoCreateMode, type ProposalAutoImplementMode, type ProposalL3Config } from '../../control/proposal-import/types.ts'
 
 /** L2 人工确认建单桥配置（task-223；docs/quality/proposal-import-l2.md §5；缺省全关） */
 export interface ProposalImportServeConfig {
@@ -35,6 +35,8 @@ export interface ProposalProgramServeConfig {
   enabled: boolean
   l2: boolean
   autoCreateDailyCap: number
+  /** 部件 A 自动实现日帽（0..1，缺省 1；>1/负值/非整数拒启） */
+  autoImplementDailyCap: number
 }
 
 /** L3 自动建单触发/白名单缺省（docs/quality/proposal-import-l3.md §5；timezone 缺省=daemon 本地） */
@@ -54,6 +56,8 @@ export interface ServeConfig extends HrServeConfig, RestartServeConfig, Signatur
   proposalAutoCreate: ProposalAutoCreateMode
   /** 部件 S：L3 来源 hold 闸（缺省 false=不装配零读取；仅裸 bool，坏值 CONFIG_INVALID 拒启） */
   proposalSourceHold: boolean
+  /** 部件 A：L4 自动放行闸（false|canary|on；缺省 false=不装配零读取；bool true/未知值拒启） */
+  proposalAutoImplement: ProposalAutoImplementMode
   /** L3 触发/白名单配置（缺省关；仅 canary/on 且 L2 交叉闸开时读取） */
   proposalL3: ProposalL3ServeConfig
   /** 台账库路径（不存在则建库+migrate——store openLedger 语义） */
@@ -399,10 +403,11 @@ export interface ServeConfig extends HrServeConfig, RestartServeConfig, Signatur
 }
 
 export const DEFAULT_SERVE_CONFIG: ServeConfig = {
-  proposalProgram: { enabled: false, l2: false, autoCreateDailyCap: 3 },
+  proposalProgram: { enabled: false, l2: false, autoCreateDailyCap: 3, autoImplementDailyCap: 1 },
   proposalImport: { enabled: false, p0DailyCap: 1, p1DailyCap: 2, requestFile: 'proposal-import.request.json', approvalsFile: 'proposal-import.approvals.json' },
   proposalAutoCreate: 'false',
   proposalSourceHold: false,
+  proposalAutoImplement: 'false',
   proposalL3: {
     trigger: 'posts', runAfter: '09:00', settleSeconds: 60, graceMinutes: 60, maxLagDays: 3,
     domainAllowlist: [...PROPOSAL_AUTO_DEFAULT_ALLOWLIST],

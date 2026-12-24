@@ -57,6 +57,20 @@ export const PROPOSAL_SOURCE_HOLD_KEY = 'proposalSourceHold'
 export const PROPOSAL_L4_HOLD_KV_KEY = 'proposal.l4.hold'
 export const PROPOSAL_L4_ACTOR = 'daemon:auto-l4'
 export const L3_SOURCE_HOLD_CODE = 'L3_SOURCE_HOLD'
+/** 部件 A（L4 自动放行闸）配置/键/审计常量（docs/quality/proposal-import-l4.md §2.3/§4.1-4.3/§5.3） */
+export type ProposalAutoImplementMode = 'false' | 'canary' | 'on'
+export const PROPOSAL_AUTO_IMPLEMENT_MODES = new Set<ProposalAutoImplementMode>(['false', 'canary', 'on'])
+export const PROPOSAL_IMPORT_RELEASE_FILE = 'proposal-import.release.json'
+export const PROPOSAL_IMPORT_RELEASE_SCHEMA = 'proposal-import-release-v1'
+export const PROPOSAL_L4_DISPATCH_PREFIX = 'proposal.l4.dispatch.'
+export const PROPOSAL_L4_RELEASE_PREFIX = 'proposal.l4.release.'
+export const PROPOSAL_L4_RELEASE_CONSUMED_PREFIX = 'proposal.l4.releaseConsumed.'
+export const PROPOSAL_L4_VIOLATION_PREFIX = 'proposal.l4.violation.'
+export const PROPOSAL_L4_ALLOWED_DOMAINS = ['docs', 'tests', 'readonly-ops', 'observability'] as const
+export const PROPOSAL_L4_RELEASE_SIGNING_DOMAIN = 'studio-next/proposal-import/release'
+export const PROPOSAL_L4_RELEASE_SIGNING_VERSION = 1
+export const PROPOSAL_L4_RELEASE_MAX_TTL_MS = 24 * 60 * 60 * 1000
+export const DEFAULT_AUTO_IMPLEMENT_DAILY_CAP = 1
 
 /** L3 触发/白名单配置（docs/quality/proposal-import-l3.md §5） */
 export interface ProposalL3Config {

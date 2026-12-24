@@ -55,10 +55,27 @@ export type SourceHoldVerdict =
   | { readonly hold: true; readonly reason: string; readonly escalate: boolean }
 /** 部件 S 拍内面（每拍 beginTick 只读一次；check 仅为 L3 来源 fail-closed hold） */
 export interface ProposalSourceHoldTick {
+  inspect?(issue: import('@studio-next/contract').IssueRecord): SourceHoldVerdict
   check(issue: import('@studio-next/contract').IssueRecord): SourceHoldVerdict
 }
 export interface ProposalSourceHoldFace {
   beginTick(): ProposalSourceHoldTick
+}
+/** 部件 A 判定结果（结构同 control/proposal-import/l4-gate，避免 engine 反向 import control） */
+export type L4GateVerdict =
+  | { allow: true }
+  | { allow: false; reason: string; escalate: boolean }
+export interface ProposalL4GateTick {
+  evaluate(issue: import('@studio-next/contract').IssueRecord, sourceReason: string): L4GateVerdict
+  shouldReserve(ticket: string): boolean
+  reserve(issue: import('@studio-next/contract').IssueRecord): { ok: true } | { ok: false; reason: string }
+  markDispatched(ticket: string): void
+  markFailed(ticket: string, reason: string): void
+}
+export interface ProposalL4GateFace {
+  beginTick(): ProposalL4GateTick
+  assigneeFor(ticket: string): string | undefined
+  isL3Source(ticket: string): boolean
 }
 
 /** 引擎依赖：全注入（platform 泳道的 @studio-next/localplatform 接入点=此处 FlowPlatform
@@ -187,6 +204,8 @@ export interface EngineDeps extends HarvestRecordingDeps {
   writeMode?: WriteModeController
   /** 部件 S：L3 来源 hold 闸（缺省不注入=不装配零读取；proposalSourceHold=true 时由 serve 装配） */
   proposalSourceHold?: ProposalSourceHoldFace
+  /** 部件 A：L4 自动放行闸（缺省不注入=不装配零读取；proposalAutoImplement∈canary/on 且交叉闸全满足时装配） */
+  proposalL4Gate?: ProposalL4GateFace
   /** ARCH-02 I6：宿主恢复后进入 takeover_reconcile 的对账回调（缺省=verifyEventsChain + platform.fields.schema） */
   reconcileWriteMode?: () => Promise<{ ok: boolean; detail: string }>
 }

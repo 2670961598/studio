@@ -283,22 +283,35 @@ export async function stateDiffPhase(
       attemptStartedAtOf: (ticket) => inflight.get(ticket)?.startedAt,
     }
     const sourceHold = rt.deps.proposalSourceHold?.beginTick()
+    const l4Tick = rt.deps.proposalL4Gate?.beginTick()
     for (const cand of orderedCandidates) {
       const decision = await decideWorkCandidate(workCandidateHost, cand)
       if (decision === undefined) continue
       const { ticket, issue, intentKey, action, personId } = decision
-      // 部件 S（L4 source hold）：L3 来源单在派发决策处本地 hold——不占泳道/动作槽/attempt、
+      // 部件 S/A（L4 来源 hold/放行闸）：L3 来源单在派发决策处本地 hold 或放行——不占泳道/动作槽/attempt、
       // 不写 decision 事件/不写 proposal.seen.*；执行体从不到达（不触发自动选人）；L2/普通单不变。
       const dispatchGateHold = action.type === 'hold' && (
         action.code === 'HOLD_LANE_BUSY' || action.code === 'HOLD_PERSON_BUSY' || action.code === 'HOLD_TICK_LIMIT' ||
         action.code === 'HOLD_INFLIGHT_LIMIT' || action.code === 'HOLD_BREAKER_OPEN' || action.code === 'HOLD_NOT_IN_SERVICE'
       )
       if ((action.type === 'dispatch' || dispatchGateHold) && sourceHold !== undefined) {
-        const verdict = sourceHold.check(issue)
-        if (verdict.hold) {
-          decisions.push({ ticket, intentKey, code: 'L3_SOURCE_HOLD', actionType: 'hold', state: issue.state, sourceHoldReason: verdict.reason })
-          if (verdict.escalate) ctx.mutations += 1
-          continue
+        if (l4Tick === undefined) {
+          const verdict = sourceHold.check(issue)
+          if (verdict.hold) {
+            decisions.push({ ticket, intentKey, code: 'L3_SOURCE_HOLD', actionType: 'hold', state: issue.state, sourceHoldReason: verdict.reason })
+            if (verdict.escalate) ctx.mutations += 1
+            continue
+          }
+        } else {
+          const verdict = sourceHold.inspect !== undefined ? sourceHold.inspect(issue) : sourceHold.check(issue)
+          if (verdict.hold) {
+            const l4v = l4Tick.evaluate(issue, verdict.reason)
+            if (!l4v.allow) {
+              decisions.push({ ticket, intentKey, code: 'L3_SOURCE_HOLD', actionType: 'hold', state: issue.state, sourceHoldReason: l4v.reason })
+              if (l4v.escalate) ctx.mutations += 1
+              continue
+            }
+          }
         }
       }
       // 5a 回弹抑制（studio-dev-171，docs/18-§2.5；判定件=directive/wire.ts）：打回/
@@ -318,6 +331,17 @@ export async function stateDiffPhase(
           continue
         }
         if (quotaGate?.claimed === true) ctx.mutations += claimProbeFor(rt, ticket, startedAt, quotaGate.claimPool) ? 1 : 0
+      }
+      // 部件 A 日帽事务化占帽：仅在 decide 返回 dispatch 后、占泳道/入队前（先写后派发）；
+      // 四闸 hold 不占帽；写失败/超帽不派发并本地 hold（不自动降级）。
+      let l4Reserved = false
+      if (action.type === 'dispatch' && l4Tick !== undefined && l4Tick.shouldReserve(ticket)) {
+        const r = l4Tick.reserve(issue)
+        if (!r.ok) {
+          decisions.push({ ticket, intentKey, code: 'L3_SOURCE_HOLD', actionType: 'hold', state: issue.state, sourceHoldReason: r.reason })
+          continue
+        }
+        l4Reserved = true
       }
       // 泳道 hold 观测载荷（studio-dev-713）：HOLD_LANE_BUSY 决策附 lane/holder/expiresAt，
       // 供 render/tick.ts 落「唯一观测面」行（hold 无台账事件；签名去重防刷屏）。
@@ -355,6 +379,7 @@ export async function stateDiffPhase(
           // 决策即占用泳道（先 acquire 再入队：失败面须携 epoch 释放，812）
           const laneEpoch = lanes.acquire(action.lane, ticket, startedAt)
           dispatchQ.push({ action, intentKey, laneEpoch, ...(resumePlan !== undefined ? { resumePlan } : {}), ...(lastAutoAssign !== undefined ? { autoAssign: lastAutoAssign } : {}) })
+          if (l4Reserved) l4Tick?.markDispatched(ticket)
           provisionalActions += 1
           // 人位占用记账（同拍后续候选的人闸快照须看到——泳道占用同款决策即生效；
           // 执行失败时 executeDispatch fail() 不清 dispatchPersons——dispatchQ 派发循环

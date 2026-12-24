@@ -318,9 +318,11 @@
 - 现场证据：`docs/sentinel-logs/自由化-日批次-2026-12-23.md:1-14`、`自由化-日批次-2026-12-24.md:12-17`、`自由化-L2首单运行-2026-12-21.md:6-21`、`自由化-observe-日志.md:107-133`。
 - 复验依据：`docs/quality/proposal-import-l4.review.md` B1-B6/S1-S6。
 
-## 11. S 实现注记（部件 S · L3 来源 hold 闸）
+## 11. S/A 实现注记（部件 S · L3 来源 hold 闸；部件 A · L4 自动放行闸）
 
-- **状态**：已实现部件 S（仅 S）；A 放行/白名单/日帽/release 不在本次范围。默认关部署，生产 yaml 未改、无 commit/push/部署/重启。
+### 11.1 部件 S
+
+- **状态**：已实现部件 S；A 另按下节实现（默认关，生产 yaml 未改、无 commit/push/部署/重启）。
 - **开关与默认**：`proposalSourceHold` 为裸布尔（缺省/未配=`false`；`true` 生效）；字符串/数字/未知值 `CONFIG_INVALID/proposalSourceHold` 拒启（`assembly/serveconfig/proposal-l4.ts`，独立于 `proposalProgram.*`/`proposal.import.enabled`/`proposalAutoCreate`）。
 - **默认关零副作用**：`wireProposalSourceHoldFromServe` 在 `proposalSourceHold !== true` 时返回 `undefined`；engine 不注入 face → 不读 kv/不查 PATROL/不读描述/不写/不打日志。
 - **来源识别**（`control/proposal-import/l4-source-hold.ts`，拍内 `beginTick()` 只读一次）：
@@ -332,6 +334,21 @@
 - **未实现/后续**：部件 A（`proposalAutoImplement`/白名单/diff/日帽/release）按本设计另单实现；`execute.ts` 自动选人在 S 下不可达（L3 单在 state-diff 已被 hold，无 dispatchQ/DISPATCH 事件），A 落地时仍按 §5.1/AC-L4-06 补显式前置。
 - **测试**：`apps/daemon/test/v2/control/proposal-import-source-hold.test.ts`（配置/零读取/来源识别/ESCALATE 去重/日志去重）、`proposal-source-hold-engine.test.ts`（L3 hold 无派发/无占槽/无 attempt/无 seen；L2 与普通单派发；重复拍稳定；已派发在途不回收；默认关 L3 行为不变）。
 - **启用序（不变）**：部署默认关并回归 L2/普通单 → 开 `proposalSourceHold=true`（无 L3 单零写）→ 满足 L3 前置并获准 → L3 canary/on → 按程序另批 L4。操作口径见 `proposal-import-l4-runbook.md`。
+
+
+### 11.2 部件 A（本次增量，全部默认关）
+
+- **配置**（`assembly/serveconfig/proposal-l4.ts`）：`proposalSourceHold`（裸 bool，缺省 false）；`proposalAutoImplement`（`false|canary|on`，缺省 `false`；裸 `false` 归一 false，bool `true`/`'true'`/未知值 `CONFIG_INVALID`）；`proposalProgram.autoImplementDailyCap`（0..1 整数，缺省 1；>1/负值/非整数 `CONFIG_INVALID`）；交叉校验：`proposalAutoImplement!=false` 且 `proposalSourceHold!=true` → `CONFIG_INVALID` 拒启。缺省配置 A 不装配、零读取/零写/零日志（`wireProposalL4GateFromServe` 在交叉闸不满足时返回 `undefined`，不读密钥/台账/文件）。
+- **放行闸与 S 协调**（`control/proposal-import/l4-gate.ts` + `l4-source-hold.ts`）：S 新增非副作用 `inspect`；A 激活时 S 只判定来源不单独写 ESCALATE，由 A 对 `provenance-l3` 单统一判定/审计；A 关时走原 S `check`（继续 hold）。仅 `provenance-l3` 可进入 A 判定；`provenance-suspect/ambiguous/unknown` 一律 hold。A 通过才允许进入既有 `decide`，否则本地 `L3_SOURCE_HOLD`（reason=`l4` 原因码），不占泳道/动作槽/attempt、不写 decision/seen、不自动 assign。覆盖 `新单` 及 `return/need-evidence` 回到派发就绪的所有 dispatch 动作（已有 `proposal.l4.dispatch.*` 终态即 hold/noop）。
+- **白名单/硬禁止/不可判定**（`control/proposal-import/l4-policy.ts`，纯函数）：L4 域 `docs,tests,readonly-ops,observability`（复用 L3 域枚举/硬禁止集，排除 `scripts,config-ops`）；要求显式 `proposal_kind='ops'`（缺省/未知 `proposal-kind-unrecognized`，`feature` → `proposal-kind-feature` 永不自动）；`priority=P2`、`risk_level=low`、验收块可解析且 criteria 非空；票据已有具名 assignee 或合法 release；冲突/缺字段/索引不可用 fail-closed hold。`evaluateL4Diff` 表驱动检查实际 diff 路径/状态（`docs` 仅新增允许前缀、`tests` 仅新增测试文件、`readonly-ops/observability` 仅新增只读脚本+结果报告；既有 `scripts/**` 修改、`docs/sentinel-logs/**`、契约/AGENTS/规则/闸门/生产 yaml/依赖/删除重命名/弱化测试违反；只读脚本静态规则禁止 fs 写/child_process/net/vm/eval/动态 import/写 API；无 diff/二进制/子模块/不可枚举 hold）。**注**：diff 策略为纯函数并已表驱动测试，合并/收割面的 diff 清单接线留待后续增量（本次未改合并闸门）。
+- **release 唯一通道**（`<rootDir>/control/proposal-import.release.json`）：请求字段 `schema_version='proposal-import-release-v1'`、`ticket`、`proposal_id`、`assignee`、`actor`、`role∈{lead,producer}`、`reason`、`at`、`expires_at`、`nonce`（≥16 字符）、`content_hash`、`key_id`、`signature`；`content_hash`/`signature` 规范化覆盖全部字段（不含 `signature`，见 `l4-policy.ts` 的 `l4ReleaseContentHash`/`l4ReleaseSigningString`）；复用 `approval-keys.ts` 的 Lead/制作人 HMAC 密钥（缺失/坏密钥 fail-closed 拒启，默认关不读）。拍边界 `beginTick` 安全读文件（regular/non-symlink/owner/mode 禁组其他写/大小有界）→ 验签/角色/AT/过期/TTL≤24h/nonce 重放（`proposal.l4.releaseConsumed.<nonce_hash>`）/票据与提案匹配/非 L3/停闸/非白名单拒绝并 `ESCALATE`（actor=`daemon:auto-l4`）→ 写 consumed+`proposal.l4.release.<ticket>`（含 actor/role/reason/at/assignee/authorization_ref/nonce_hash/content_hash/key_id/`record_signature`，再次 HMAC 绑定防人手直写 kv）→ `PATROL`（`intent=proposal-l4-release;...`）→ 文件原子改名 `.consume`。停闸置位时合法 release 亦拒收。
+- **日帽/事务化占帽**（`l4-gate.ts` + `engine/tick/state-diff.ts`）：canary/on 有效帽 `min(1, autoImplementDailyCap)`；计数按 `proposalL3.timezone` 本地日 `created_day` 对 `proposal.l4.dispatch.<ticket>` 唯一 ticket（`authorized/dispatched/dispatch-failed` 均计，pending 计入）。前置检查 `evaluate` 只观测不占帽；四闸 hold（泳道/人/断路/每拍/在途）不写授权不占帽；仅在 `decide` 返回 `dispatch` 后、`lanes.acquire`/入队前 `reserve`：复核停闸/帽/无终态 → 写 `authorized` → `PATROL`（`intent=proposal-auto-implement;...;reason=authorized`，actor=`daemon:auto-l4`）；写失败/审计失败 fail-closed 不派发不占帽；入队后 `dispatched`；`dispatch-failed` 落 `ESCALATE` 仍计帽且不自动重派；`authorized` 跨拍/崩溃后不自动二次占帽（hold + ESCALATE 人工复核）。
+- **执行位显式前置**（`engine/dispatch/l4-dispatch-guard.ts` + `execute.ts` 净零接线）：L4 来源单无合法具名 assignee（票据已有或合法 release 提供）→ fail-closed 拒派，不调用 `resolveDispatchPerson`、不写回平台 assignee；release assignee 仅在内存中用于本次派发。
+- **审计/回流/兼容**：`PATROL`/`ESCALATE` actor 固定 `daemon:auto-l4`；不写 `APPROVE`/`approved_*`/`key_id`/签名、不自动 assign/合并/部署/关单/验收；`return`/`need-evidence`/GATE_FAIL 不自动重派（终态记录锁定）；`proposal.l4.*` 前缀在 L3 `countAutoCreatedWithPending`/L2 日帽/索引扫描中不误计；L2 人工单/普通单路径零改。
+- **dry-run/监控**：`scripts/ops/proposal-implement.mjs`（只读 dry-run：按索引/模式/时刻/停闸/日帽/release 记录重算 would-dispatch/skip，不验证 HMAC 标 present-unverified）；`scripts/ops/proposal-l4-monitor.mjs`（只读指标：authorized/dispatched/dispatch-failed/stuck-pending、release 来源/授权人/release 后未派发、hold 原因分布、自动实现率双分母、停闸状态）。均不写任何事实源、不调 LLM、输出不含密钥/宿主绝对路径。
+- **测试**：`apps/daemon/test/v2/control/proposal-implement-l4.test.ts`（配置/默认关/白名单硬禁止/diff 策略/release 验签与重放停闸/手写 kv 无效/日帽占帽与失败恢复/引擎集成：A 关 S 联动、A 开放行+日帽、L2/普通单不受影响、无 assignee 不自动选人、feature 不自动、合法 release 放行不写回 assignee、伪造/停闸 release 拒收）。
+- **AC 映射**：AC-L4-01a/b/c（默认关零副作用/S hold/放行闸）、02（配置拒启）、03（来源 fail-closed 复用 S）、04/05（白名单/硬禁止/不可判定/diff 纯策略；合并闸接线待后续）、06（不自动 assign/approve；execute 前置）、07（kill/l4.hold/auto.hold/S 联动/回滚 false）、08/09（日帽四闸不耗/decide 后占帽/终态幂等/失败恢复）、10（失败回流不重派）、11（actor 不伪人工/审计字段）、12（回滚）、13（dry-run/监控只读）、15（release 安全）、16（`proposal.l4.*` 零误计）。
+- **未做/后续**：①实际 diff 清单与合并/收割闸门的接线（`evaluateL4Diff` 已可用，需在合并前枚举 `base..branch` 并写 `proposal.l4.violation.<ticket>`）；②L3 建立单链路写入 `proposal_kind` 字段/描述（当前 L3 索引未带该字段，A 对缺失一律 `proposal-kind-unrecognized` fail-closed）；③`dispatch-failed` 在派发启动失败路径的全量接线（当前 gate 提供 `markFailed` 与失败测试，执行位异常路径尚未逐点回填）；④自动降级写 `proposal.l4.hold`（含原因/时刻）与监控告警联动。
 
 ## 修订记录（B1-B6 去留）
 

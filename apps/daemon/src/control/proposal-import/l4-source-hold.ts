@@ -24,6 +24,8 @@ export type SourceHoldVerdict =
   | { readonly hold: true; readonly reason: SourceHoldReason; readonly escalate: boolean }
 
 export interface ProposalSourceHoldTick {
+  /** 非副作用判定（不写 ESCALATE；供部件 A 协调后统一审计） */
+  inspect(issue: IssueRecord): SourceHoldVerdict
   check(issue: IssueRecord): SourceHoldVerdict
 }
 
@@ -238,16 +240,22 @@ export function createProposalSourceHold(deps: ProposalSourceHoldDeps): Proposal
           }
         } catch { /* PATROL 读失败不影响索引/描述面判定；confirmed L3 仍由各自信号 hold */ }
       }
+      const inspect = (issue: IssueRecord): SourceHoldVerdict => {
+        const desc = parseDescription(issue)
+        const sig = byIssue.get(issue.id)
+        const verdict = classifySourceHold({
+          ...(sig !== undefined ? { signals: sig } : {}),
+          ...(desc.proposalId !== undefined && corruptPids.has(desc.proposalId) ? { corruptPid: true } : {}),
+          ...(indexUnavailable ? { indexUnavailable: true } : {}),
+          issue,
+        })
+        if (!verdict.hold) return { hold: false }
+        return { hold: true, reason: verdict.reason, escalate: false }
+      }
       return {
+        inspect,
         check(issue: IssueRecord): SourceHoldVerdict {
-          const desc = parseDescription(issue)
-          const sig = byIssue.get(issue.id)
-          const verdict = classifySourceHold({
-            ...(sig !== undefined ? { signals: sig } : {}),
-            ...(desc.proposalId !== undefined && corruptPids.has(desc.proposalId) ? { corruptPid: true } : {}),
-            ...(indexUnavailable ? { indexUnavailable: true } : {}),
-            issue,
-          })
+          const verdict = inspect(issue)
           if (!verdict.hold) return { hold: false }
           return { hold: true, reason: verdict.reason, escalate: appendEscalateOnce(issue, verdict.reason) }
         },

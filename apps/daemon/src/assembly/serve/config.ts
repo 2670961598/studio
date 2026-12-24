@@ -48,7 +48,7 @@ import { coerceSignatureServeKey } from '../serveconfig/signature.ts'
 import { coerceAuthorityServeKey } from '../serveconfig/authority.ts'
 import { validateCompanySeatbeltWriteRoots } from '../serveconfig/seatbelt-roots.ts'
 import { coerceProposalL3Key, parseProposalAutoCreateMode } from '../serveconfig/proposal-l3.ts'
-import { coerceProposalL4Key } from '../serveconfig/proposal-l4.ts'
+import { coerceProposalL4Key, validateProposalL4Cross } from '../serveconfig/proposal-l4.ts'
 import { DEFAULT_SERVE_CONFIG, type ServeConfig } from './config-types.ts'
 
 // 配置形状/缺省面拆至 config-types.ts（docs/20-§十五.三 600 行阈；拆后原文件余量 ≥50）；
@@ -441,6 +441,7 @@ function coerceServeConfig(raw: Record<string, string | number | boolean>): Serv
   }
   // —— 人事同步器交叉校验（DEV-48，docs/52；细节在 assembly/hrsync/config.ts）——
   validateHrServeCross(cfg)
+  validateProposalL4Cross(cfg)
   // —— 受权重启交叉校验（studio-dev-504 S4）：关就是关/开面须有有效授权——
   validateRestartCross(cfg, new Set(Object.keys(raw)))
   // —— matrix 必配键交叉校验（105-刀A A-3；fail-fast 同 taiga 先例）：开关开=非敏感装配

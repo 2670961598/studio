@@ -401,3 +401,5 @@
 4. **测试**：`apps/daemon/test/v2/control/proposal-import-auto.test.ts`（11 例）、
    `proposal-import-auto-wiring.test.ts`（18 例），覆盖 AC-01..AC-23 的主要单测/集成面；
    施工记录与回滚演练见 `docs/quality/proposal-import-l3-runbook.md`。
+
+- **L4 交叉引用**：部件 A（自动放行/白名单/日帽/release）见 `docs/quality/proposal-import-l4.md` §11.2 与 `proposal-import-l4-runbook.md` §4A；A 要求 L3 索引/描述显式 `proposal_kind='ops'`（缺失/未知一律 hold，不自动回填）。
