@@ -147,3 +147,9 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - dry-run（12-24 triage + L0；mode=canary）：wouldCreate=[]；skipped：12-24-01/02 `white-list-domain-missing`、12-24-03 `not-adopt`（历史/本窗 triage 尚无 domain → L3 安全全跳过）。
 - 结论：L3 默认关上线后零自动动作、零建单；L2 人工路径正常（12-23/24 批已建单）；待 12-25 起新 triage 评审按 L1 新字段填 domain 后，L3 才有白名单候选（需批 canary）。
 - 生产：pid 33112、health ok、tick 前进、chain ok；队列 已交付 3441 / 新单 26 / 在途 0；未用 agy。
+
+## 2026-12-24 12:55 路线图与 L4 设计
+- L4 设计 v2 经 delta 复验**通过**（B1-B6 关闭）：L4=来源闸+白名单+治理，不新建派发器；部件 S（`proposalSourceHold`）须先默认关部署并回归 L2/普通单，才允许 L3 canary；L4 canary 在 L3 on 稳定 ≥4 周后；最终 feature 试点需 `proposal_kind`（L1 显式 ops|feature）。
+- 路线图：`docs/sentinel-logs/自由化-路线图-2026-12-24.md`（关口/日期/待拍板/硬边界）。
+- 12-25 批已备：P1 12-24-01 验收挂起家族核收、P2 12-24-02 成本桶校准、P2 12-21-02 重启纪律实例留痕（审批/请求暂存 /tmp；triage/L0 12-24 已复制到公司 reports/proposals；12-25 08:00 后放请求）。
+- L3 默认关上线后监控：autoCreated=0、pending/blocked/failed=0、kill/hold=unset；dry-run canary wouldCreate=[]；无自动动作；未用 agy。
