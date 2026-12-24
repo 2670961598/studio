@@ -217,3 +217,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 ## 2026-12-24 20:46 canary 重开后 10 分钟稳定
 - pid 25876；health ok；tick 1773939（~3.45s/拍）；loopLag 83–158ms；lastStall None；loop-lag 最大 5.1s；无 17s 级；chain ok；autoCreated=0；blocked=1（12-24 旧 L0，不重试）；l4 键=0。
 - 结论：性能修复+canary 开启稳定；等 12-25 09:00 报告→triage→首候选；12-25 09:30 值守已建定时；P1 12-24-01 已备；未用 agy。
+
+## 2026-12-24 20:48 12-25 预检基线
+- 生产：pid 25876、health ok、tick 前进、lastStall=None；无在途；S/L3/A canary 开启；`proposal.auto.run.2026-12-24=blocked`（唯一 auto 键）；autoCreated=0；L4 monitor 全零（authorized/dispatched/dispatch-failed=0、release=0、kill/l4Hold/autoHold unset、无降级建议）。
+- 12-25 定时值守 active（scheduledAt 2026-12-25T09:30+08；第 3/7 日）；P1 12-24-01 审批 dry-run 通过（候选 1）；release helper/12-25 triage 模板/人工批审批文件均在；12-25 09:00 报告为下一事件。
+- 下一步：12-25 09:30 值守跑 L0→L1（domain+kind）→L3 候选→Lead release→A→实现→验收；无候选则人工日批继续。
