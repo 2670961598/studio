@@ -8,7 +8,7 @@
 
 - 配置键：`proposalSourceHold`（裸布尔，缺省 false）；`proposalAutoImplement`（`false|canary|on`，缺省 `false`）；`proposalProgram.autoImplementDailyCap`（0..1 整数，缺省 1）。部件 S 缺省不装配（不读 daemon_kv/PATROL/描述、不写、不打日志）；部件 A 缺省不装配（不读密钥/台账/控制面文件、不写、不打日志）。
 - 独立于 `proposalProgram.enabled` / `proposalProgram.l2` / `proposal.import.enabled` / `proposalAutoCreate`；不新增 `proposalProgram.killSwitch`。
-- 非法值：`proposalSourceHold` 非裸 bool → `CONFIG_INVALID/proposalSourceHold`；`proposalAutoImplement` bool `true`/`'true'`/未知值 → `CONFIG_INVALID/proposalAutoImplement`；`autoImplementDailyCap` >1/负/非整数 → `CONFIG_INVALID`；`proposalAutoImplement!=false` 且 `proposalSourceHold!=true` → `CONFIG_INVALID/proposalAutoImplement` 拒启（不静默降级）。
+- 非法值：`proposalSourceHold` 非裸 bool → `CONFIG_INVALID/proposalSourceHold`；`proposalAutoImplement` bool `true`/`'true'`/未知值 → `CONFIG_INVALID/proposalAutoImplement`；`autoImplementDailyCap` >1/负/非整数 → `CONFIG_INVALID/proposalProgram.autoImplementDailyCap`；`proposalAutoImplement!=false` 且 `proposalSourceHold!=true` → `CONFIG_INVALID/proposalAutoImplement` 拒启（不静默降级）。
 - 本地只读验证：
   - `parseDaemonConfig` 对缺省/`false` 返回 `proposalSourceHold=false`，对 `true` 返回 `true`；坏值抛 `CONFIG_INVALID`。
   - 定向测试：`node_modules/.bin/vitest run apps/daemon/test/v2/control/proposal-implement-l4.test.ts apps/daemon/test/v2/control/proposal-import-source-hold.test.ts apps/daemon/test/v2/control/proposal-source-hold-engine.test.ts`
@@ -49,7 +49,7 @@
 3. 放行：白名单低风险（域 `docs|tests|readonly-ops|observability`、P2、low、`ops`、验收块有效）且票据已有具名 assignee 的 L3 单经既有 decide 四闸后自动占帽派发（≤1/日）。无 assignee 则 hold 等人工。
 4. release（唯一人工放行通道）：由 Lead/制作人用受控审批 HMAC 密钥对规范化请求签名，原子写 `<rootDir>/control/proposal-import.release.json`（0600、非符号链接、属主=daemon 运行用户）。请求字段：`schema_version='proposal-import-release-v1'`、`ticket`、`proposal_id`、`assignee`、`actor`、`role∈{lead,producer}`、`reason`、`at`、`expires_at`（TTL≤24h）、`nonce`（≥16 字符唯一随机串）、`content_hash`、`key_id`、`signature`。签名串/内容 hash 见 `apps/daemon/src/control/proposal-import/l4-policy.ts`（`l4ReleaseSigningString`/`l4ReleaseContentHash`）；**禁止手写 daemon_kv/SQLite/平台字段**（手写无合法 `record_signature` 不产生放行）。消费后写 `proposal.l4.release.<ticket>` + `releaseConsumed.<nonce_hash>` + PATROL，文件改名 `.consume`；重放/伪造/过期/非授权/非 L3/不匹配/停闸/非白名单全部拒收 ESCALATE。
 5. 热停/回滚：`proposal.l4.hold`（任意非空非 `false`）= 仅停 A 新放行（含 release）；`proposal.auto.hold` = 停 L3 并联动停 A；`proposal.kill` = 全停新入口与 A；未知态 fail-closed；`proposalAutoImplement=false`（需配置备份/校验/授权窗口重启）= A 不装配，**S 仍 hold L3 在 `新单`**；已派发/在途不杀、不删索引/事件、不自动清开关。
-6. 失败/回流：`return`/`need-evidence`/GATE_FAIL 不自动重派；`dispatch-failed`/`authorized` 未派发落 ESCALATE 等人工，仍计帽且不跨日补派；不自动降级到非白名单。
+6. 失败/回流：`return`/`need-evidence`/GATE_FAIL 不自动重派；相位 3 派发成功回填 `dispatched`、失败回填 `dispatch-failed`+`ESCALATE`+自动 `proposal.l4.hold`；`authorized` 后崩溃/未派发由下一拍拍首按台账/平台事实对账为 `dispatched` 或 `dispatch-failed`（不可判定 fail-closed），仍计帽、不自动二次占帽/不跨日补派；自动降级写 `proposal.l4.hold`（reason/at/actor，不自动清）覆盖越权/审计写失败/重复/状态读异常/`dispatch-failed`/对账不可判定，监控只读输出 `alerts`/`degradationAdvice`/`hold` 状态。
 7. 只读 dry-run / 监控（不写任何事实源、无宿主路径/密钥）：
    - `node scripts/ops/proposal-implement.mjs --ledger <sqlite> --company <slug> --now <ISO> --mode canary --json`
    - `node scripts/ops/proposal-l4-monitor.mjs --ledger <sqlite> --company <slug> --now <ISO> --json`
@@ -66,7 +66,10 @@
 - [ ] kill/auto.hold/l4.hold 置位：L3 仍 hold；开关不被自动清。
 - [ ] 日志/事件/索引扫描：无密钥、无宿主绝对路径、无原始敏感行。
 - [ ] A 默认关：`wireProposalL4GateFromServe` 返回 `undefined` 且零读取；A 关 + S 开仍 hold L3。
-- [ ] A 开白名单：docs/tests/readonly-ops/observability 新增通过；scripts/config-ops/禁止域/feature/缺 kind/缺验收/P1/medium/无 assignee hold；`scripts/**` 修改/`docs/sentinel-logs` 改/既有测试改/diff 不可判定 hold 或 violation。
+- [ ] A 开白名单：docs/tests/readonly-ops/observability 新增通过；scripts/config-ops/禁止域/feature/缺 kind/缺验收/P1/medium/无 assignee hold；`scripts/**` 修改/`docs/sentinel-logs` 改/既有测试改/diff 不可判定 hold 或 violation；索引/描述任一 `priority/risk_level/proposal_kind/domain` 冲突→`provenance-ambiguous` hold。
+- [ ] L3 写 `proposal_kind`：仅显式 `ops` 建单并写索引/pending/描述；缺失/未知/`feature` 走 skip 记原因；旧 triage 无 kind 全 skip 不回填。
+- [ ] 合并前 diff 接线：L4 授权单 `base...branch` 完整 diff 交 `evaluateL4Diff`（A/M/D/R、二进制/子模块、枚举失败 fail-closed）；违规写 `proposal.l4.violation.<ticket>`+`ESCALATE`(auto-l4)+hold，不合并/不推送；非 L4 单零行为。
+- [ ] 崩溃/失败对账：`execute` 启动失败→`dispatch-failed`；`authorized` 崩溃后拍首对账为 `dispatched`/`dispatch-failed`（不重复占帽/不超帽）；审计失败/重复/越权触发自动 hold 且不自动清。
 - [ ] 日帽：四闸 hold 不写 `proposal.l4.dispatch.*`；decide 后写 `authorized` → 入队后 `dispatched`；同票/超帽/跨日/失败恢复不重复占帽；写失败/审计失败不派发。
 - [ ] 停闸：kill / l4.hold / auto.hold 置位时合法 release 亦拒收；不杀在途、不删数据、不自动清。
 - [ ] release：合法 Lead/制作人签名放行一张白名单 L3（不写回平台 assignee、不自动选人）；伪造/无签名/非授权/缺字段/重放/过期/非 L3/不匹配全部拒收 ESCALATE；手写 kv 不生效。

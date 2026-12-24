@@ -119,6 +119,47 @@ describe('L3 资格/白名单/验收/历史 triage（AC-09/10/11）', () => {
     expect(evaluateAutoEligibility({ item: mismatch, l0: { ...l0, priority: 'P1' } as StrictL0Record, config: base })).toEqual({ eligible: false, reason: 'l0-not-p2' })
   })
 
+  it('proposal_kind：仅显式 ops 可建；feature 拒（proposal-kind-feature）；缺失/未知/非法=unrecognized skip', async () => {
+    const l0 = { ...makeL0(), raw: makeL0() } as StrictL0Record
+    const parseOne = (item: Record<string, unknown>) => {
+      const r = parseStrictTriageForAuto(JSON.stringify({ schema_version: 'proposal-review-v1', date: '2026-12-22', mode: 'observe', killSwitch: false, items: [item] }), '2026-12-22')
+      expect(r.ok).toBe(true)
+      return r.ok ? (r.triage.items[0] as StrictTriageItem) : undefined
+    }
+    const okItem = parseOne(makeItem())
+    expect(okItem).toBeDefined()
+    expect(evaluateAutoEligibility({ item: okItem!, l0, config: base })).toMatchObject({ eligible: true, domain: 'docs' })
+    const noKind = { ...makeItem() }
+    delete noKind['proposal_kind']
+    expect(evaluateAutoEligibility({ item: parseOne(noKind)!, l0, config: base })).toEqual({ eligible: false, reason: 'proposal-kind-unrecognized' })
+    expect(evaluateAutoEligibility({ item: parseOne(makeItem({ proposal_kind: 'feature' }))!, l0, config: base })).toEqual({ eligible: false, reason: 'proposal-kind-feature' })
+    for (const bad of ['unknown', 123, null, 'bad/token']) {
+      const item = parseOne(makeItem({ proposal_kind: bad }))
+      expect(evaluateAutoEligibility({ item: item!, l0, config: base })).toEqual({ eligible: false, reason: 'proposal-kind-unrecognized' })
+    }
+    // 旧 triage 有 domain 但无 proposal_kind：显式 skip 并记 unrecognized，不建单、不回填
+    const noKindFixture = makeAutoFixture({ items: [noKind] })
+    const out = await noKindFixture.face.check()
+    expect(out).toMatchObject({ kind: 'done', created: 0, skipped: 1 })
+    expect(noKindFixture.created.length).toBe(0)
+    expect(JSON.parse(readFileSync(path.join(noKindFixture.rootDir, 'control', 'proposal-auto-2026-12-22.result.json'), 'utf8'))).toMatchObject({
+      skipped: [{ proposal_id: DEFAULT_PID, reason: 'proposal-kind-unrecognized' }],
+    })
+    // feature 走既有 skip
+    const featFixture = makeAutoFixture({ items: [makeItem({ proposal_kind: 'feature' })] })
+    const outFeat = await featFixture.face.check()
+    expect(outFeat).toMatchObject({ kind: 'done', created: 0, skipped: 1 })
+    expect(featFixture.created.length).toBe(0)
+    expect(JSON.parse(readFileSync(path.join(featFixture.rootDir, 'control', 'proposal-auto-2026-12-22.result.json'), 'utf8'))).toMatchObject({
+      skipped: [{ proposal_id: DEFAULT_PID, reason: 'proposal-kind-feature' }],
+    })
+    // ops 通过并写索引/pending/描述
+    const okFixture = makeAutoFixture({ mode: 'canary' })
+    expect(await okFixture.face.check()).toMatchObject({ kind: 'done', created: 1 })
+    expect(JSON.parse(okFixture.kv.get(`proposal.${DEFAULT_PID}`) ?? 'null')).toMatchObject({ proposal_kind: 'ops', created_by: 'l3-auto' })
+    expect(String((okFixture.created[0] as unknown as Record<string, unknown>)['description'])).toContain('- proposal_kind: ops')
+  })
+
   it('历史真实 triage（无 domain）全 skip 并记 white-list-domain-missing（不改历史文件）', () => {
     const raw = readFileSync(path.join(process.cwd(), 'docs/sentinel-logs/triage-2026-12-20.json'), 'utf8')
     const parsed = parseStrictTriageForAuto(raw, '2026-12-20')
@@ -176,6 +217,7 @@ describe('L3 自动描述/索引/审计/帽（AC-15/19）', () => {
     expect(desc).not.toContain('## 人工确认')
     for (const bad of ['approved_at', 'key_id', 'approved_content_hash', 'signature']) expect(desc).not.toContain(bad)
     expect(desc).toContain('- domain: docs')
+    expect(desc).toContain('- proposal_kind: ops')
     expect(desc).toContain('- actor: daemon:auto-l3')
     expect(desc).toContain(`- proposal_id: ${DEFAULT_PID}`)
     const parsedAcc = parseAcceptanceCriteria(desc)
@@ -195,7 +237,7 @@ describe('L3 自动描述/索引/审计/帽（AC-15/19）', () => {
     const byId = JSON.parse(f.kv.get(`proposal.${DEFAULT_PID}`) ?? 'null') as Record<string, unknown>
     expect(seen).toMatchObject({
       state: 'ticket-created', issue_id: 'T-1', proposal_id: DEFAULT_PID, dedupe_key: DEFAULT_DEDUPE,
-      priority: 'P2', risk_level: 'low', domain: 'docs', created_by: 'l3-auto', actor: AUTO_ACTOR,
+      priority: 'P2', risk_level: 'low', domain: 'docs', proposal_kind: 'ops', created_by: 'l3-auto', actor: AUTO_ACTOR,
       auto_mode: 'canary', auto_day: '2026-12-22', created_day: '2026-12-22',
     })
     expect(byId).toEqual(seen)

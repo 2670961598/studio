@@ -70,7 +70,9 @@ export async function runPhases(
       if (result.ok) {
         dispatched += 1
         ctx.mutations += 1
+        rt.deps.proposalL4Gate?.markDispatched(action.ticket)
       } else {
+        rt.deps.proposalL4Gate?.markFailed(action.ticket, 'dispatch-failed')
         errors.push(`派发失败 ${action.ticket}：${result.detail ?? ''}`)
       }
     }

@@ -37,6 +37,7 @@ export function makeItem(over: Record<string, unknown> = {}): Record<string, unk
     total_score: 9,
     rationale: '只读改动且验收可测',
     domain: 'docs',
+    proposal_kind: 'ops',
     mechanical: {
       schema_ok: true, acceptance_complete: true, forced_verdict: null, risk_keyword_flags: [],
     },

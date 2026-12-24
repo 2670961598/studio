@@ -23,6 +23,7 @@ export interface AutoIndexFields {
   priority: 'P2'
   risk_level: 'low'
   domain: string
+  proposal_kind: 'ops'
   issue_id: string
   decided_at: string
   mode: 'canary' | 'on'
@@ -41,6 +42,7 @@ export interface AutoPending {
   dedupe_key?: string
   triage_ref?: string
   domain?: string
+  proposal_kind?: 'ops'
   mode?: 'canary' | 'on'
   decided_at?: string
 }
@@ -97,6 +99,7 @@ export function buildAutoIndexValue(input: AutoIndexFields): string {
     priority: input.priority,
     risk_level: input.risk_level,
     domain: input.domain,
+    proposal_kind: input.proposal_kind,
     created_by: 'l3-auto',
     auto_mode: input.mode,
     auto_day: input.auto_day,
@@ -113,6 +116,7 @@ export function autoIndexFieldsFromCandidate(candidate: AutoCandidate, issueId: 
     priority: 'P2',
     risk_level: 'low',
     domain: candidate.domain,
+    proposal_kind: candidate.proposal_kind,
     issue_id: issueId,
     decided_at: candidate.decided_at,
     mode: candidate.mode,

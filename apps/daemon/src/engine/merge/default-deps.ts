@@ -16,7 +16,7 @@
 import { spawn } from 'node:child_process'
 import { ACCEPTANCE_GATE_TIMEOUT_MS } from '../gate.ts'
 import type { MergeRunDeps } from './merge-run.ts'
-import type { MergeGitPort } from './merge-gate.ts'
+import type { MergeDiffEntry, MergeGitPort } from './merge-gate.ts'
 import type { MergePushAcceptanceConfig } from './push-gate.ts'
 
 /** 输出采集上限（字符/命令——摘要留证即可，gate.ts 同口径） */
@@ -34,6 +34,7 @@ async function runSpawn(
   cwd: string,
   timeoutMs: number,
   shell: boolean,
+  outputCap: number = OUTPUT_CAP,
 ): Promise<{ exitCode: number; timedOut: boolean; output: string }> {
   const child = spawn(cmdline[0] as string, cmdline.slice(1), { shell, cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
   let out = ''
@@ -63,10 +64,10 @@ async function runSpawn(
       graceTimer = setTimeout(() => finish(124), POST_KILL_GRACE_MS)
     }, timeoutMs)
     child.stdout?.on('data', (chunk: Buffer) => {
-      if (out.length < OUTPUT_CAP) out += chunk.toString('utf8')
+      if (out.length < outputCap) out += chunk.toString('utf8')
     })
     child.stderr?.on('data', (chunk: Buffer) => {
-      if (out.length < OUTPUT_CAP) out += chunk.toString('utf8')
+      if (out.length < outputCap) out += chunk.toString('utf8')
     })
     child.once('close', (code: number | null) => finish(code ?? (timedOut ? 124 : 1)))
     child.once('error', (err: Error) => {
@@ -75,7 +76,7 @@ async function runSpawn(
     })
   })
   if (spawnError !== undefined) out += `${out === '' ? '' : ' | '}${spawnError.message}`
-  return { exitCode, timedOut, output: out.trim().slice(0, OUTPUT_CAP) }
+  return { exitCode, timedOut, output: out.trim().slice(0, outputCap) }
 }
 
 /** 首行 stdout（sha 摄取面；空输出=undefined） */
@@ -112,6 +113,59 @@ export function createSpawnMergeGitPort(opts?: { gitBin?: string; timeoutMs?: nu
       if (!BRANCH_RE.test(branch)) return { ok: false, note: `分支名不过白名单：${branch}` }
       const r = await runSpawn([gitBin, 'push', 'origin', branch], repoDir, timeoutMs, false)
       return { ok: r.exitCode === 0, note: `git push origin ${branch} exit=${r.exitCode}${r.timedOut ? '(timeout)' : ''}${r.output !== '' ? ` out=${r.output}` : ''}` }
+    },
+    async diffEntries(repoDir: string, base: string, branch: string): Promise<readonly MergeDiffEntry[] | undefined> {
+      if (!BRANCH_RE.test(base) || !/^[0-9a-f]{7,64}$/i.test(branch)) return undefined
+      const range = `${base}...${branch}`
+      const raw = await runSpawn([gitBin, 'diff', '--raw', '-z', '--no-abbrev', '--find-renames', '--no-ext-diff', '--no-textconv', range], repoDir, timeoutMs, false, 262_144)
+      const num = await runSpawn([gitBin, 'diff', '--numstat', '-z', '--find-renames', '--no-ext-diff', '--no-textconv', range], repoDir, timeoutMs, false, 262_144)
+      if (raw.exitCode !== 0 || num.exitCode !== 0 || raw.timedOut || num.timedOut) return undefined
+      if (raw.output.length >= 262_144 || num.output.length >= 262_144) return undefined
+      const binaryPaths = new Set<string>()
+      const numTokens = num.output.split('\0')
+      for (let i = 0; i < numTokens.length; i += 1) {
+        const t = numTokens[i] ?? ''
+        if (t === '') continue
+        const parts = t.split('\t')
+        if (parts.length < 3) return undefined
+        const isBinary = parts[0] === '-' && parts[1] === '-'
+        let path = parts.slice(2).join('\t')
+        if (path === '') {
+          path = numTokens[i + 2] ?? ''
+          i += 2
+        }
+        if (isBinary && path !== '') binaryPaths.add(path)
+      }
+      const rawTokens = raw.output.split('\0')
+      const entries: MergeDiffEntry[] = []
+      for (let i = 0; i < rawTokens.length; i += 1) {
+        const header = rawTokens[i] ?? ''
+        if (header === '') continue
+        if (!header.startsWith(':')) return undefined
+        const fields = header.slice(1).split(' ')
+        const last = fields[fields.length - 1] ?? ''
+        const status = last.slice(0, 1)
+        const oldMode = fields[0] ?? ''
+        const newMode = fields[1] ?? ''
+        if (status === 'R' || status === 'C') {
+          const oldPath = rawTokens[i + 1] ?? ''
+          const newPath = rawTokens[i + 2] ?? ''
+          i += 2
+          if (oldPath === '' || newPath === '') return undefined
+          entries.push({ path: newPath, status, ...(oldMode === '160000' || newMode === '160000' ? { submodule: true } : {}), ...(binaryPaths.has(newPath) ? { binary: true } : {}) })
+          continue
+        }
+        const path = rawTokens[i + 1] ?? ''
+        i += 1
+        if (path === '') return undefined
+        const entry: MergeDiffEntry = { path, status, ...(oldMode === '160000' || newMode === '160000' ? { submodule: true } : {}), ...(binaryPaths.has(path) ? { binary: true } : {}) }
+        if (status === 'A' && /\.(?:mjs|cjs|js|ts|tsx)$/i.test(path) && entry.binary !== true) {
+          const content = await runSpawn([gitBin, 'show', `${branch}:${path}`], repoDir, timeoutMs, false, 131_072)
+          if (content.exitCode === 0 && content.output.length < 131_072) entry.content = content.output
+        }
+        entries.push(entry)
+      }
+      return entries
     },
   }
 }

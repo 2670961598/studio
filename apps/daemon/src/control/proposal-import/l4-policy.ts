@@ -148,15 +148,19 @@ export function evaluateL4Eligibility(input: L4EligibilityInput): L4Eligibility 
   }
   const proposalId = idx?.proposalId ?? desc.proposalId
   if (proposalId === undefined || !PROP_ID_RE.test(proposalId)) return { allow: false, reason: 'metadata-unavailable' }
+  // 双源不一致 fail-closed（§2.1「相互矛盾→hold」/§11.2「冲突 fail-closed」）：任一双源都存在且不等
+  // → provenance-ambiguous；取交集（priority P2、risk low、kind ops 仅两者皆同值或单源无冲突才放行）。
+  const conflict = (a: string | undefined, b: string | undefined): boolean => a !== undefined && b !== undefined && a !== b
+  if (conflict(desc.priority, idx?.priority) || conflict(desc.riskLevel, idx?.riskLevel) || conflict(desc.proposalKind, idx?.proposalKind)) {
+    return { allow: false, reason: 'provenance-ambiguous' }
+  }
   const priority = desc.priority ?? idx?.priority
   if (priority !== 'P2') return { allow: false, reason: 'not-p2' }
   const risk = desc.riskLevel ?? idx?.riskLevel
   if (risk !== 'low') return { allow: false, reason: 'risk-not-low' }
   const domain = desc.domain ?? idx?.domain
   if (domain === undefined) return { allow: false, reason: 'domain-not-allowed' }
-  if (idx?.domain !== undefined && desc.domain !== undefined && idx.domain !== desc.domain) {
-    return { allow: false, reason: 'provenance-ambiguous' }
-  }
+  if (conflict(desc.domain, idx?.domain)) return { allow: false, reason: 'provenance-ambiguous' }
   const allowed = input.allowedDomains ?? PROPOSAL_L4_ALLOWED_DOMAINS
   if (!isL4DomainAllowed(domain) || !allowed.includes(domain)) return { allow: false, reason: 'domain-not-allowed' }
   const kind = idx?.proposalKind ?? desc.proposalKind

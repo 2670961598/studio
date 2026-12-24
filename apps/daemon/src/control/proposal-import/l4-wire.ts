@@ -87,6 +87,14 @@ export function wireProposalL4GateFromServe(p: {
     approvalKeys: approvalKeys ?? [],
     log: p.log,
     ...(p.writeMode !== undefined ? { writeMode: p.writeMode } : {}),
+    lookupDispatchFact: (ticket): boolean | undefined => {
+      try {
+        if (p.ledger.listWorkRecords({ issue: ticket }).length > 0) return true
+        return p.ledger
+          .queryEvents({ company: c.company, issue: ticket })
+          .some((e) => e.event === 'DISPATCH')
+      } catch { return undefined }
+    },
     hasEscalate: (ticket, reason): boolean => {
       try {
         return p.ledger

@@ -212,6 +212,7 @@ export function createRuntime(deps: EngineDeps, seams: EngineSeams): EngineRunti
     syncMirror: (issue) => rt.syncMirror(issue),
     resolvePerson: (issue) => rt.resolvePerson(issue),
     flowOf: (issue) => rt.flowOf(issue),
+    ...(deps.proposalL4Gate !== undefined ? { proposalL4Gate: deps.proposalL4Gate } : {}),
   }
 
   let rt: EngineRuntime

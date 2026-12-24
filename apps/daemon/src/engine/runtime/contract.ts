@@ -72,10 +72,20 @@ export interface ProposalL4GateTick {
   markDispatched(ticket: string): void
   markFailed(ticket: string, reason: string): void
 }
+export interface L4DiffEntryLike {
+  path: string
+  status: string
+  binary?: boolean
+  submodule?: boolean
+  content?: string
+}
 export interface ProposalL4GateFace {
   beginTick(): ProposalL4GateTick
   assigneeFor(ticket: string): string | undefined
   isL3Source(ticket: string): boolean
+  checkMergeDiff(ticket: string, entries: readonly L4DiffEntryLike[] | undefined): { checked: boolean; allow: boolean; reason?: string }
+  markDispatched(ticket: string): void
+  markFailed(ticket: string, reason: string): void
 }
 
 /** 引擎依赖：全注入（platform 泳道的 @studio-next/localplatform 接入点=此处 FlowPlatform

@@ -55,6 +55,7 @@ export function parsePending(raw: string): AutoPending | undefined {
       ...(typeof r['dedupe_key'] === 'string' ? { dedupe_key: r['dedupe_key'] } : {}),
       ...(typeof r['triage_ref'] === 'string' ? { triage_ref: r['triage_ref'] } : {}),
       ...(typeof r['domain'] === 'string' ? { domain: r['domain'] } : {}),
+      ...(r['proposal_kind'] === 'ops' ? { proposal_kind: 'ops' } : {}),
       ...(r['mode'] === 'canary' || r['mode'] === 'on' ? { mode: r['mode'] } : {}),
       ...(typeof r['decided_at'] === 'string' ? { decided_at: r['decided_at'] } : {}),
     }
@@ -128,13 +129,13 @@ export async function recoverAutoPending(
     } else if (!idMissing && existingId !== null) {
       value = existingId
     } else {
-      if (pending.dedupe_key === undefined || pending.triage_ref === undefined || pending.domain === undefined || pending.mode === undefined) {
+      if (pending.dedupe_key === undefined || pending.triage_ref === undefined || pending.domain === undefined || pending.proposal_kind !== 'ops' || pending.mode === undefined) {
         alert('pending-metadata-missing', `proposal=${pid}`)
         return { ok: false, reason: 'pending-metadata-missing' }
       }
       value = buildAutoIndexValue({
         proposal_id: pid, dedupe_key: pending.dedupe_key, triage_ref: pending.triage_ref,
-        priority: 'P2', risk_level: 'low', domain: pending.domain, issue_id: pending.issue_id,
+        priority: 'P2', risk_level: 'low', domain: pending.domain, proposal_kind: pending.proposal_kind, issue_id: pending.issue_id,
         decided_at: pending.decided_at ?? nowIso, mode: pending.mode, auto_day: pending.auto_day,
         created_day: pending.created_day, content_hash: pending.content_hash,
       })

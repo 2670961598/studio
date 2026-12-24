@@ -457,7 +457,7 @@ export function createProposalAutoFace(deps: ProposalAutoDeps): ProposalAutoFace
             const pending: AutoPending = {
               issue_id: dup.id, index_written: false, patrol_written: true, auto_day: date, created_day: today,
               content_hash: candidate.content_hash, dedupe_key: candidate.dedupe_key, triage_ref: triageRef,
-              domain: candidate.domain, mode: autoMode, decided_at: candidate.decided_at,
+              domain: candidate.domain, proposal_kind: candidate.proposal_kind, mode: autoMode, decided_at: candidate.decided_at,
             }
             try { deps.store.kvSet(autoPendingKey(pid), JSON.stringify(pending)) } catch { /* 平台兜底 */ }
             return failStop(created, skipped, 'index-write-failed')
@@ -510,7 +510,7 @@ export function createProposalAutoFace(deps: ProposalAutoDeps): ProposalAutoFace
         let pending: AutoPending = {
           issue_id: createdIssue.id, index_written: false, patrol_written: false, auto_day: date, created_day: createdDay,
           content_hash: candidate.content_hash, dedupe_key: candidate.dedupe_key, triage_ref: triageRef,
-          domain: candidate.domain, mode: autoMode, decided_at: candidate.decided_at,
+          domain: candidate.domain, proposal_kind: candidate.proposal_kind, mode: autoMode, decided_at: candidate.decided_at,
         }
         try {
           deps.store.kvSet(pendingKey, JSON.stringify(pending))

@@ -14,6 +14,7 @@ import { isProposalKillEngaged } from './consumer.ts'
 import { readControlSecure, localDate, sha256HexText } from './proposal-auto-io.ts'
 import { canonicalJson } from './validation.ts'
 import {
+  evaluateL4Diff,
   evaluateL4Eligibility,
   isL4DomainAllowed,
   parseL4Description,
@@ -22,6 +23,7 @@ import {
   signL4ReleaseRecord,
   verifyL4ReleaseRecord,
   verifyL4ReleaseRequest,
+  type L4DiffEntry,
   type L4Eligibility,
   type L4IndexMeta,
   type L4ReleaseRecord,
@@ -70,6 +72,12 @@ export interface ProposalL4GateFace {
   /** 执行位显式前置用：本拍放行单的合法 assignee（release/ticket）；不触发自动选人 */
   assigneeFor(ticket: string): string | undefined
   isL3Source(ticket: string): boolean
+  /** 合并前 diff 越权判定：非 L4 单 checked=false；违规/不可判定写 violation+ESCALATE 并拒 */
+  checkMergeDiff(ticket: string, entries: readonly L4DiffEntry[] | undefined): { checked: boolean; allow: boolean; reason?: string }
+  /** 派发成功收口（幂等；仅既有 L4 dispatch 记录的 authorized→dispatched） */
+  markDispatched(ticket: string): void
+  /** 派发失败收口（dispatch-failed 终态+ESCALATE；仍计帽不自动重派） */
+  markFailed(ticket: string, reason: string): void
 }
 
 export interface ProposalL4GateDeps {
@@ -88,6 +96,8 @@ export interface ProposalL4GateDeps {
   log?: (line: string) => void
   writeMode?: { assertWritable(op: string): unknown; assertEventAllowed(name: string): void }
   hasEscalate?: (ticket: string, reason: string) => boolean
+  /** authorized 崩溃对账事实（台帐/平台事实：true=已派发/false=未派发/undefined=不可判定；缺省=不可判定） */
+  lookupDispatchFact?: (ticket: string) => boolean | undefined
 }
 
 interface EntryMap {
@@ -139,6 +149,99 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
   }
 
   const patrol = (issueId: string, note: string, issue?: IssueRecord): boolean => appendEvent(issueId, 'PATROL', note, issue)
+
+  const recordOf = (ticket: string): Record<string, unknown> | undefined => {
+    const raw = deps.store.kvGet(`${PROPOSAL_L4_DISPATCH_PREFIX}${ticket}`)
+    if (raw === null || raw === '') return undefined
+    try { const o: unknown = JSON.parse(raw); return isObj(o) ? o : undefined } catch { return undefined }
+  }
+
+  const writeDispatchShared = (ticket: string, status: 'authorized' | 'dispatched' | 'dispatch-failed', base: Record<string, unknown>, reason?: string): void => {
+    const next = { ...base, status, ...(reason !== undefined ? { reason } : {}), updated_at: new Date(deps.clock()).toISOString() }
+    deps.store.kvSet(`${PROPOSAL_L4_DISPATCH_PREFIX}${ticket}`, JSON.stringify(next))
+  }
+
+  const autoHoldReasons = new Set<string>()
+  const engageAutoHold = (reason: string, ticket?: string): void => {
+    const key = `${ticket ?? '-'}|${reason}`
+    if (autoHoldReasons.has(key)) return
+    autoHoldReasons.add(key)
+    try {
+      const existing = deps.store.kvGet(PROPOSAL_L4_HOLD_KV_KEY)
+      if (existing === null || existing === '' || existing === 'false') {
+        deps.writeMode?.assertWritable('proposal-l4:auto-hold')
+        deps.store.kvSet(PROPOSAL_L4_HOLD_KV_KEY, JSON.stringify({
+          reason, at: new Date(deps.clock()).toISOString(), actor: PROPOSAL_L4_ACTOR,
+          ...(ticket !== undefined ? { ticket } : {}),
+        }))
+      }
+    } catch (err) {
+      log(`[proposal-l4][ALERT] auto-hold 写入失败：${err instanceof Error ? err.name : 'Error'} reason=${safePart(reason)}`)
+    }
+    try { deps.log?.(`[proposal-l4][ALERT] 自动降级 hold 已置位（不自动清）reason=${safePart(reason)}${ticket !== undefined ? ` ticket=${safePart(ticket)}` : ''}`) } catch { /* 日志失败不改变 hold */ }
+    escalateOnce(ticket ?? 'proposal-l4-hold', `auto-hold:${reason}`)
+  }
+
+  const markDispatchedShared = (ticket: string): void => {
+    const existing = recordOf(ticket)
+    if (existing === undefined || existing['status'] !== 'authorized') return
+    try { writeDispatchShared(ticket, 'dispatched', existing, 'dispatched') } catch { log('[proposal-l4] dispatched 状态更新失败') }
+    const note = `intent=proposal-auto-implement;class=proposal;ticket=${safePart(ticket)};reason=dispatched;actor=${PROPOSAL_L4_ACTOR}`
+    patrol(ticket, note)
+  }
+
+  const markFailedShared = (ticket: string, reason: string): void => {
+    const existing = recordOf(ticket)
+    if (existing === undefined) return
+    try { writeDispatchShared(ticket, 'dispatch-failed', existing, 'dispatch-failed') } catch { /* keep hold */ }
+    escalateOnce(ticket, `dispatch-failed:${reason}`)
+    engageAutoHold('dispatch-failed', ticket)
+  }
+
+  const recordViolation = (ticket: string, kind: 'violation' | 'hold', reason: string, issue?: IssueRecord): void => {
+    try {
+      deps.writeMode?.assertWritable('proposal-l4:violation')
+      deps.store.kvSet(`${PROPOSAL_L4_VIOLATION_PREFIX}${ticket}`, JSON.stringify({
+        ticket, kind, reason, at: new Date(deps.clock()).toISOString(), actor: PROPOSAL_L4_ACTOR,
+      }))
+    } catch (err) {
+      log(`[proposal-l4][ALERT] violation 写入失败：${err instanceof Error ? err.name : 'Error'} ticket=${safePart(ticket)}`)
+    }
+    escalateOnce(ticket, `${kind}:${reason}`, issue)
+    engageAutoHold(`diff-${kind}:${reason}`, ticket)
+  }
+
+  const checkMergeDiffShared = (ticket: string, entries: readonly L4DiffEntry[] | undefined): { checked: boolean; allow: boolean; reason?: string } => {
+    const existing = recordOf(ticket)
+    if (existing === undefined) return { checked: false, allow: true }
+    try {
+      if (deps.store.kvGet(`${PROPOSAL_L4_VIOLATION_PREFIX}${ticket}`) !== null) return { checked: true, allow: false, reason: 'violation-recorded' }
+    } catch { recordViolation(ticket, 'hold', 'state-unavailable'); return { checked: true, allow: false, reason: 'state-unavailable' } }
+    const domain = typeof existing['domain'] === 'string' ? existing['domain'] : ''
+    const verdict = evaluateL4Diff(domain, entries === undefined ? [] : entries)
+    if (verdict.ok) return { checked: true, allow: true }
+    recordViolation(ticket, verdict.kind, verdict.reason)
+    return { checked: true, allow: false, reason: verdict.reason }
+  }
+
+  const reconcileAuthorized = (em: EntryMap): void => {
+    for (const [ticket, rec] of em.dispatchByTicket) {
+      if (rec['status'] !== 'authorized') continue
+      let fact: boolean | undefined
+      try { fact = deps.lookupDispatchFact?.(ticket) } catch { fact = undefined }
+      if (fact === true) {
+        try {
+          writeDispatchShared(ticket, 'dispatched', rec, 'reconciled-dispatched')
+          patrol(ticket, `intent=proposal-auto-implement;class=proposal;ticket=${safePart(ticket)};reason=reconciled-dispatched;actor=${PROPOSAL_L4_ACTOR}`)
+        } catch { log(`[proposal-l4][ALERT] authorized 对账写失败（保持 authorized，下拍重试）ticket=${safePart(ticket)}`) }
+      } else {
+        const why = fact === false ? 'authorized-unreconciled' : 'reconcile-unavailable'
+        try { writeDispatchShared(ticket, 'dispatch-failed', rec, why) } catch { /* keep authorized */ }
+        escalateOnce(ticket, `authorized:${why}`)
+        engageAutoHold(why, ticket)
+      }
+    }
+  }
 
   const entryMap = (today: string): EntryMap => {
     const out: EntryMap = {
@@ -297,7 +400,10 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
       const now = deps.clock()
       const today = localDate(now, deps.timezone)
       const em0 = entryMap(today)
-      if (!em0.unavailable) consumeReleaseFile(em0, now)
+      if (!em0.unavailable) {
+        consumeReleaseFile(em0, now)
+        reconcileAuthorized(em0)
+      }
       const em = em0.unavailable ? em0 : entryMap(today)
       const allowed = new Map<string, L4Eligibility & { allow: true }>()
       currentAllowed = allowed
@@ -305,16 +411,10 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
       let reserved = false
       const auditFailure = { count: 0 }
 
-      const recordOf = (ticket: string): Record<string, unknown> | undefined => {
-        const raw = deps.store.kvGet(`${PROPOSAL_L4_DISPATCH_PREFIX}${ticket}`)
-        if (raw === null || raw === '') return undefined
-        try { const o: unknown = JSON.parse(raw); return isObj(o) ? o : undefined } catch { return undefined }
-      }
-
       const dispatchAllowed = (issue: IssueRecord): L4Eligibility => {
-        if (em.unavailable) return { allow: false, reason: 'state-unavailable' }
+        if (em.unavailable) { engageAutoHold('state-unavailable'); return { allow: false, reason: 'state-unavailable' } }
         const gateState = readGateState()
-        if (gateState.readError) return { allow: false, reason: 'state-unavailable' }
+        if (gateState.readError) { engageAutoHold('state-unavailable'); return { allow: false, reason: 'state-unavailable' } }
         if (gateState.kill) return { allow: false, reason: 'kill' }
         if (gateState.l4Hold) return { allow: false, reason: 'l4-hold' }
         if (gateState.autoHold) return { allow: false, reason: 'l3-hold' }
@@ -353,11 +453,6 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
         return eligibility
       }
 
-      const writeDispatch = (ticket: string, status: 'authorized' | 'dispatched' | 'dispatch-failed', base: Record<string, unknown>, reason?: string): void => {
-        const next = { ...base, status, ...(reason !== undefined ? { reason } : {}), updated_at: new Date(deps.clock()).toISOString() }
-        deps.store.kvSet(`${PROPOSAL_L4_DISPATCH_PREFIX}${ticket}`, JSON.stringify(next))
-      }
-
       return {
         evaluate(issue: IssueRecord, sourceReason: string): L4Verdict {
           if (sourceReason !== 'provenance-l3') {
@@ -376,15 +471,16 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
           if (eligibility === undefined) return { ok: false, reason: 'not-allowed' }
           if (reserved) return { ok: false, reason: 'daily-cap' }
           const gateState = readGateState()
-          if (gateState.readError) return { ok: false, reason: 'state-unavailable' }
+          if (gateState.readError) { engageAutoHold('state-unavailable', issue.id); return { ok: false, reason: 'state-unavailable' } }
           if (gateState.kill) return { ok: false, reason: 'kill' }
           if (gateState.l4Hold) return { ok: false, reason: 'l4-hold' }
           if (gateState.autoHold) return { ok: false, reason: 'l3-hold' }
           const now2 = deps.clock()
           const today2 = localDate(now2, deps.timezone)
           const fresh = entryMap(today2)
-          if (fresh.unavailable) return { ok: false, reason: 'state-unavailable' }
-          if (fresh.dispatchByTicket.has(issue.id)) return { ok: false, reason: 'already-dispatched' }
+          if (fresh.unavailable) { engageAutoHold('state-unavailable', issue.id); return { ok: false, reason: 'state-unavailable' } }
+          if (fresh.dispatchByTicket.has(issue.id)) { engageAutoHold('duplicate-dispatch', issue.id); return { ok: false, reason: 'already-dispatched' } }
+          if (fresh.todayCount > effectiveCap) { engageAutoHold('daily-cap-overrun', issue.id); return { ok: false, reason: 'daily-cap' } }
           if (fresh.todayCount >= effectiveCap) return { ok: false, reason: 'daily-cap' }
           const base: Record<string, unknown> = {
             proposal_id: eligibility.proposalId, domain: eligibility.domain, mode: eligibility.mode,
@@ -405,26 +501,20 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
           if (!patrol(issue.id, note, issue)) {
             try { deps.store.kvDelete?.(`${PROPOSAL_L4_DISPATCH_PREFIX}${issue.id}`) } catch { /* 取消失败由终态/审计兜底 */ }
             auditFailure.count += 1
+            engageAutoHold('audit-write-failed', issue.id)
             return { ok: false, reason: 'audit-write-failed' }
           }
           reserved = true
           return { ok: true }
         },
-        markDispatched(ticket: string): void {
-          const existing = recordOf(ticket)
-          if (existing === undefined) return
-          try { writeDispatch(ticket, 'dispatched', existing, 'dispatched') } catch { log('[proposal-l4] dispatched 状态更新失败') }
-          const note = `intent=proposal-auto-implement;class=proposal;ticket=${safePart(ticket)};reason=dispatched;actor=${PROPOSAL_L4_ACTOR}`
-          patrol(ticket, note)
-        },
-        markFailed(ticket: string, reason: string): void {
-          const existing = recordOf(ticket)
-          if (existing !== undefined) {
-            try { writeDispatch(ticket, 'dispatch-failed', existing, 'dispatch-failed') } catch { /* keep hold */ }
-          }
-          escalateOnce(ticket, `dispatch-failed:${reason}`)
-        },
+        markDispatched(ticket: string): void { markDispatchedShared(ticket) },
+        markFailed(ticket: string, reason: string): void { markFailedShared(ticket, reason) },
       }
     },
+    checkMergeDiff(ticket: string, entries: readonly L4DiffEntry[] | undefined): { checked: boolean; allow: boolean; reason?: string } {
+      return checkMergeDiffShared(ticket, entries)
+    },
+    markDispatched(ticket: string): void { markDispatchedShared(ticket) },
+    markFailed(ticket: string, reason: string): void { markFailedShared(ticket, reason) },
   }
 }

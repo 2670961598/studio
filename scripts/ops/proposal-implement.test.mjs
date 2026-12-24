@@ -50,10 +50,28 @@ test('monitor 指标分列 + CLI 只读输出无宿主路径', () => {
   assert.deepEqual(m.releaseNotDispatched, ['T-9'])
   assert.equal(m.holdReasons['daily-cap'], 1)
   assert.equal(m.autoImplementRate.allL3, 2)
+  assert.ok(m.alerts.includes('stuck-pending:1'))
+  assert.ok(m.alerts.includes('dispatch-failed:1'))
+  assert.ok(m.alerts.includes('release-not-dispatched:1'))
+  assert.ok(Array.isArray(m.degradationAdvice))
+  assert.ok(m.degradationAdvice.some((x) => x.includes('dispatch-failed')))
+  assert.equal(m.hold.l4Hold.state, 'unset')
   for (const [script, args] of [[DRY, ['--mode', 'false', '--json']], [MON, ['--json']]]) {
     const r = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' })
     assert.equal(r.status, 0)
     assert.equal(r.stdout.includes('/Volumes/'), false)
     assert.equal(r.stdout.includes('/Users/'), false)
   }
+})
+
+test('monitor alerts：violations>0 与停闸态告警/降级建议（不自动写任何事实源）', () => {
+  const entries = [
+    { key: 'proposal.l4.violation.T-7', value: JSON.stringify({ ticket: 'T-7', kind: 'violation', reason: 'out-of-scope' }) },
+  ]
+  const m = collectL4Metrics({ entries, events: [], now: Date.parse('2026-12-25T12:00:00Z'), l4HoldRaw: JSON.stringify({ reason: 'diff-violation:out-of-scope', at: '2026-12-25T11:00:00Z' }) })
+  assert.equal(m.violations, 1)
+  assert.ok(m.alerts.includes('violations:1'))
+  assert.ok(m.alerts.includes('stop:proposal.l4.hold'))
+  assert.equal(m.hold.l4Hold.engaged, true)
+  assert.ok(m.degradationAdvice.some((x) => x.includes('proposal.l4.hold')))
 })

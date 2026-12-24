@@ -53,6 +53,7 @@ export interface StrictTriageItem extends TriageItem {
   date: string
   mechanical?: StrictMechanical
   domain?: string
+  proposal_kind?: string
   duplicateInBatch?: boolean
 }
 
@@ -108,6 +109,14 @@ function parseTriageItemStrict(raw: unknown, date: string, index: number): { ok:
     }
     domain = d
   }
+  let proposalKind: string | undefined
+  if (raw['proposal_kind'] !== undefined && raw['proposal_kind'] !== null && raw['proposal_kind'] !== '') {
+    const k = raw['proposal_kind']
+    if (typeof k === 'string') {
+      const trimmed = k.trim()
+      if (trimmed !== '' && trimmed.length <= 64 && !hasHostPath(trimmed) && !/[\r\n\t\0]/.test(trimmed)) proposalKind = trimmed
+    }
+  }
   let mechanical: StrictMechanical | undefined
   if (raw['mechanical'] !== undefined) {
     if (!isObj(raw['mechanical'])) return { ok: false, reason: `triage-item-${index}-invalid-mechanical` }
@@ -140,6 +149,7 @@ function parseTriageItemStrict(raw: unknown, date: string, index: number): { ok:
     ...(typeof raw['risk_level'] === 'string' ? { risk_level: raw['risk_level'] } : {}),
     ...(mechanical !== undefined ? { mechanical } : {}),
     ...(domain !== undefined ? { domain } : {}),
+    ...(proposalKind !== undefined ? { proposal_kind: proposalKind } : {}),
   }
   return { ok: true, item }
 }
@@ -284,6 +294,10 @@ export function evaluateAutoEligibility(input: {
     return { eligible: false, reason: 'white-list-domain-denied' }
   }
   if (!config.domainAllowlist.includes(item.domain)) return { eligible: false, reason: 'white-list-domain-denied' }
+  // L1 显式 proposal_kind：仅 ops 可自动；feature 拒；缺失/未知/非法=unrecognized（不猜、不回填）
+  if (item.proposal_kind === undefined || item.proposal_kind === '') return { eligible: false, reason: 'proposal-kind-unrecognized' }
+  if (item.proposal_kind === 'feature') return { eligible: false, reason: 'proposal-kind-feature' }
+  if (item.proposal_kind !== 'ops') return { eligible: false, reason: 'proposal-kind-unrecognized' }
   if (item.status !== 'collected') return { eligible: false, reason: 'not-collected' }
   if (item.priority !== 'P2') return { eligible: false, reason: item.priority === undefined ? 'invalid-priority' : 'not-p2' }
   if (item.risk_level === undefined) return { eligible: false, reason: 'risk-missing' }
@@ -325,6 +339,7 @@ export interface AutoCandidate {
   priority: 'P2'
   risk_level: 'low'
   domain: string
+  proposal_kind: 'ops'
   triage_ref: string
   l0_ref: string
   auto_day: string
@@ -380,6 +395,7 @@ export function buildAutoDescription(input: {
     `- priority: ${triage.priority}`,
     '- risk_level: low',
     `- domain: ${candidate.domain}`,
+    '- proposal_kind: ops',
     `- triage: adopt${reviewer !== null ? `（reviewer: ${reviewerText}）` : ''}${totalScore !== null ? ` total_score=${String(totalScore)}` : ''}`,
     '',
     '## 背景',
@@ -435,6 +451,7 @@ export function analyzeAuto(input: {
     priority: 'P2',
     risk_level: 'low',
     domain: elig.domain,
+    proposal_kind: 'ops',
     triage_ref: input.triageRef,
     l0_ref: input.l0Ref,
     auto_day: input.autoDay,

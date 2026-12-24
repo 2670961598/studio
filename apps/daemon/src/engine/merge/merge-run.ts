@@ -87,6 +87,7 @@ import { MERGE_BRIEF_FILENAME, MERGE_RECEIPT_FILENAME, mergeDirectiveBlock } fro
 import { mergeLeaseKey, type MergeLeaseRegistry } from './merge-lease.ts'
 import { degradeToManualChain, noteSafe, simulatedMergeTransition } from './merge-fallback.ts'
 import { runMergeGate } from './merge-gate.ts'
+import { checkL4MergeScope } from './l4-scope-check.ts'
 import { completeMergeDelivery } from './push-gate.ts'
 
 /** 引擎侧 merge 动作形状（core decide 产物；此声明只为类型收窄，运行时透传） */
@@ -133,6 +134,8 @@ export interface MergeRunHost {
   syncMirror: (issue: IssueRecord) => void
   resolvePerson: (issue: { assignee?: string }) => PersonRef | undefined
   flowOf: (issue: { type?: string; level?: number }) => StateFlow | undefined
+  /** 部件 A face（L4 合并前 diff 越权检查；缺省=面关零行为） */
+  proposalL4Gate?: import('../runtime/contract.ts').ProposalL4GateFace
 }
 
 /** 相位 5 动作出口：deferred=占位性顺延（不计数不上报）；counted=合并完成（merged++）；mutated=有台账事件（mutations++）；leaseBusy=租约忙顺延（202-P4 等待单信号——队列栏收集面） */
@@ -268,6 +271,11 @@ export async function runMergeAction(
     if ('degrade' in resolved) {
       host.mergeLease.release(leaseKey, ticket, leaseEpoch)
       return degradeToManualChain(host, fresh, index, tickEvents, resolved.degrade)
+    }
+    const scope = await checkL4MergeScope(host, deps.git, resolved.plan.repoDir, ticket, deps.targetBranch, resolved.plan.reviewTip)
+    if (!scope.ok) {
+      host.mergeLease.release(leaseKey, ticket, leaseEpoch)
+      return degradeToManualChain(host, fresh, index, tickEvents, `L4 diff 越权/不可判定（${scope.reason}）——不合并/不派发`)
     }
     const launched = await dispatchMergeRun(host, deps, resolved.plan, fresh, index, tickEvents, budget, leaseKey, leaseEpoch)
     if (!launched.ok) {
@@ -452,7 +460,10 @@ export async function closeOutMergeHarvest(
   } catch {
     receiptExists = false
   }
-  const gate = await runMergeGate({ git: deps.git, gate: deps.gate, repoDir: path.join(entry.workspace, deps.repoRelPath ?? 'repo'), reviewTip: ctx.reviewTip, targetBranch: ctx.targetBranch })
+  const repoDir = path.join(entry.workspace, deps.repoRelPath ?? 'repo')
+  const scope = await checkL4MergeScope(host, deps.git, repoDir, ticket, ctx.targetBranch, ctx.reviewTip)
+  if (!scope.ok) return failMergeHarvest(host, entry, `L4 diff 越权/不可判定（${scope.reason}）——不合并/不推送`, tickEvents)
+  const gate = await runMergeGate({ git: deps.git, gate: deps.gate, repoDir, reviewTip: ctx.reviewTip, targetBranch: ctx.targetBranch })
   const verdict = { completed, nonEmptyOutput, receiptExists, exit0: gate.exit0 }
   const fourOk = verdict.completed && verdict.nonEmptyOutput && verdict.receiptExists && verdict.exit0
   const fresh = await host.platform.issues.get(ticket)

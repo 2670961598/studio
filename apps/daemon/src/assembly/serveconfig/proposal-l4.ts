@@ -49,7 +49,13 @@ export function coerceProposalL4Key(cfg: ProposalL4ConfigTarget, key: string, va
     return true
   }
   if (key === 'proposalProgram.autoImplementDailyCap') {
-    cfg.proposalProgram.autoImplementDailyCap = intInRange(value, key, 0, 1)
+    try {
+      cfg.proposalProgram.autoImplementDailyCap = intInRange(value, key, 0, 1)
+    } catch {
+      throw new Error(
+        `CONFIG_INVALID/proposalProgram.autoImplementDailyCap：须为 0..1 的整数（实得 ${String(value)}）`,
+      )
+    }
     return true
   }
   return false

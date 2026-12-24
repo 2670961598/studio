@@ -92,12 +92,34 @@ export function collectL4Metrics({ entries, events = [], now = Date.now(), killR
   const eligibleL3 = l3.filter((r) => ALLOWED.has(r.domain) && r.priority === 'P2' && r.risk_level === 'low' && r.proposal_kind === 'ops')
   const dispatchedUnique = new Set(dispatches.filter((d) => d.status === 'dispatched').map((d) => d.ticket)).size
   const autoState = (raw) => (raw === null || raw === '' ? 'unset' : raw === 'false' ? 'false' : 'engaged-or-unknown')
-  return {
-    schema_version: 'proposal-l4-monitor-v1',
-    readOnly: true,
+  const alerts = []
+  if (stuckPending.length > 0) alerts.push(`stuck-pending:${stuckPending.length}`)
+  if (byStatus['dispatch-failed'] > 0) alerts.push(`dispatch-failed:${byStatus['dispatch-failed']}`)
+  if (violations.length > 0) alerts.push(`violations:${violations.length}`)
+  if (engaged(killRaw)) alerts.push('stop:proposal.kill')
+  if (engaged(l4HoldRaw)) alerts.push('stop:proposal.l4.hold')
+  if (engaged(autoHoldRaw)) alerts.push('stop:proposal.auto.hold')
+  if (releaseNotDispatched.length > 0) alerts.push(`release-not-dispatched:${releaseNotDispatched.length}`)
+  const degradationAdvice = []
+  if (violations.length > 0) degradationAdvice.push('越权/违规记录>0：人工复核并保持 proposal.l4.hold / 降 proposalAutoImplement=false（授权路径）')
+  if (byStatus['dispatch-failed'] > 0) degradationAdvice.push('存在 dispatch-failed 终态：人工复核原因，不自动重派')
+  if (stuckPending.length > 0) degradationAdvice.push('存在 authorized 超时未派发：人工核对平台/台账事实并按授权处置')
+  if (engaged(killRaw) || engaged(l4HoldRaw) || engaged(autoHoldRaw)) degradationAdvice.push('停闸已置位：不自动清除，恢复须授权留痕')
+  if (degradationAdvice.length === 0) degradationAdvice.push('无自动降级建议：继续只读观察')
+  const holdState = {
     kill: { engaged: engaged(killRaw), state: autoState(killRaw) },
     l4Hold: { engaged: engaged(l4HoldRaw), state: autoState(l4HoldRaw) },
     autoHold: { engaged: engaged(autoHoldRaw), state: autoState(autoHoldRaw) },
+  }
+  return {
+    schema_version: 'proposal-l4-monitor-v1',
+    readOnly: true,
+    kill: holdState.kill,
+    l4Hold: holdState.l4Hold,
+    autoHold: holdState.autoHold,
+    hold: holdState,
+    alerts,
+    degradationAdvice,
     dispatchByStatus: byStatus,
     dispatchByCreatedDay: byDay,
     stuckPending,

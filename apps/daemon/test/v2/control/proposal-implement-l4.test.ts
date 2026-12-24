@@ -109,7 +109,7 @@ describe('A 配置：默认关 / bool true 拒启 / 日帽 0..1 / A 开须 S 开
       expect(() => parseDaemonConfig(`company: demo\nproposalSourceHold: true\n${bad}`)).toThrow(/CONFIG_INVALID\/proposalAutoImplement/)
     }
     for (const bad of ['proposalProgram.autoImplementDailyCap: 2', 'proposalProgram.autoImplementDailyCap: -1', "proposalProgram.autoImplementDailyCap: '1'", 'proposalProgram.autoImplementDailyCap: 1.5']) {
-      expect(() => parseDaemonConfig(`company: demo\n${bad}`)).toThrow()
+      expect(() => parseDaemonConfig(`company: demo\n${bad}`)).toThrow(/CONFIG_INVALID\/proposalProgram\.autoImplementDailyCap/)
     }
     expect(() => parseDaemonConfig('company: demo\nproposalSourceHold: false\nproposalAutoImplement: canary')).toThrow(/CONFIG_INVALID\/proposalAutoImplement/)
   })
@@ -149,6 +149,28 @@ describe('A 白名单/硬禁止/不可判定（纯策略表驱动）', () => {
     expect(evaluateL4Eligibility({ ...base, issue: contractIssue({ description: L3_DESC().replace('- risk_level: low', '- risk_level: medium') }) })).toMatchObject({ allow: false, reason: 'risk-not-low' })
     expect(evaluateL4Eligibility({ ...base, sourceReason: 'provenance-suspect' })).toMatchObject({ allow: false })
     expect(l4AcceptanceValid(contractIssue().description)).toBe(true)
+  })
+
+  it('双源冲突 fail-closed：priority/risk_level/proposal_kind/domain 任一索引与描述不等→provenance-ambiguous；交集/单源无冲突才放行', () => {
+    const base = { sourceReason: 'provenance-l3', mode: 'canary' as const }
+    const withIdx = (index: Record<string, unknown>, description = L3_DESC()) =>
+      evaluateL4Eligibility({ ...base, issue: contractIssue({ description }), index: { createdBy: 'l3-auto', ...index } })
+    expect(withIdx({ priority: 'P2', riskLevel: 'low', proposalKind: 'ops', domain: 'docs' })).toMatchObject({ allow: true })
+    // 索引 P1 / 描述 P2；描述 P1 / 索引 P2
+    expect(withIdx({ priority: 'P1', riskLevel: 'low', proposalKind: 'ops', domain: 'docs' })).toMatchObject({ allow: false, reason: 'provenance-ambiguous' })
+    expect(withIdx({ priority: 'P2', riskLevel: 'medium', proposalKind: 'ops', domain: 'docs' })).toMatchObject({ allow: false, reason: 'provenance-ambiguous' })
+    expect(withIdx({ priority: 'P2', riskLevel: 'low', proposalKind: 'feature', domain: 'docs' })).toMatchObject({ allow: false, reason: 'provenance-ambiguous' })
+    expect(withIdx({ priority: 'P2', riskLevel: 'low', proposalKind: 'ops', domain: 'tests' })).toMatchObject({ allow: false, reason: 'provenance-ambiguous' })
+    expect(withIdx({ priority: 'P2', riskLevel: 'low', proposalKind: 'ops', domain: 'docs' }, L3_DESC('feature'))).toMatchObject({ allow: false, reason: 'provenance-ambiguous' })
+    expect(withIdx({ priority: 'P2', riskLevel: 'low', proposalKind: 'ops', domain: 'docs' }, L3_DESC('ops', 'docs').replace('- priority: P2', '- priority: P1'))).toMatchObject({ allow: false, reason: 'provenance-ambiguous' })
+    expect(withIdx({ priority: 'P2', riskLevel: 'low', proposalKind: 'ops', domain: 'docs' }, L3_DESC('ops', 'docs').replace('- risk_level: low', '- risk_level: medium'))).toMatchObject({ allow: false, reason: 'provenance-ambiguous' })
+    // 单源：描述缺 priority/risk/kind（索引单源）+ 仍 P2/low/ops 才放行；索引 P1 则 not-p2
+    const descNoMeta = `## 提案\n- proposal_id: ${PID}\n- domain: docs\n\n## 自动建单（L3）\n- actor: daemon:auto-l3\n\n${ACC}\n`
+    expect(withIdx({ priority: 'P2', riskLevel: 'low', proposalKind: 'ops', domain: 'docs' }, descNoMeta)).toMatchObject({ allow: true })
+    expect(withIdx({ priority: 'P2', riskLevel: 'low', proposalKind: 'ops', domain: 'docs' }, descNoMeta.replace('- domain: docs\n', ''))).toMatchObject({ allow: true })
+    expect(withIdx({ priority: 'P1', riskLevel: 'low', proposalKind: 'ops', domain: 'docs' }, descNoMeta)).toMatchObject({ allow: false, reason: 'not-p2' })
+    // 仅描述源且无冲突
+    expect(evaluateL4Eligibility({ ...base, issue: contractIssue() })).toMatchObject({ allow: true })
   })
 
   it('diff 表驱动：docs/tests 仅新增、既有 scripts 修改/sentinel-logs/契约/AGENTS/测试弱化违反；无 diff/二进制/只读脚本检查失败 hold', () => {
@@ -298,8 +320,10 @@ describe('A 日帽事务化占帽 / 幂等 / 停闸 / 审计', () => {
     const t3 = g3.beginTick(); t3.evaluate(contractIssue(), 'provenance-l3'); t3.reserve(contractIssue()); t3.markFailed('T-1', 'lane-fail')
     expect(JSON.parse(f3.kv.get('proposal.l4.dispatch.T-1') ?? '{}')).toMatchObject({ status: 'dispatch-failed' })
     expect(f3.events.some((e) => e.event === 'ESCALATE' && e.note?.includes('dispatch-failed'))).toBe(true)
+    expect(JSON.parse(f3.kv.get('proposal.l4.hold') ?? '{}')).toMatchObject({ reason: 'dispatch-failed', actor: 'daemon:auto-l4' })
     now = Date.parse('2026-12-26T12:00:00.000Z')
-    expect(g3.beginTick().evaluate(contractIssue(), 'provenance-l3')).toMatchObject({ allow: false, reason: 'dispatch-failed' })
+    expect(g3.beginTick().evaluate(contractIssue(), 'provenance-l3')).toMatchObject({ allow: false, reason: 'l4-hold' })
+    expect(f3.kv.get('proposal.l4.hold')).not.toBeNull()
   })
 })
 
@@ -310,13 +334,17 @@ const SNAPSHOT: CompanySnapshot = {
   jobs: [],
 }
 
-function buildEngine(name: string, opts: { implement: 'false' | 'canary' | 'on'; sourceHold?: boolean; cap?: number }) {
+function buildEngine(name: string, opts: { implement: 'false' | 'canary' | 'on'; sourceHold?: boolean; cap?: number; launchThrows?: boolean }) {
   const dir = tmp()
   const company = SNAPSHOT.slug
   const ledger = openLedger(path.join(dir, 'ledger.sqlite'))
   const platform = createFakePlatform({ now: () => new Date(T0).toISOString() })
   const registry = createRegistry()
-  registry.register(createFakeAdapter({ name: 'fake' }), { default: true })
+  const adapter = createFakeAdapter({ name: 'fake' })
+  if (opts.launchThrows === true) {
+    adapter.launch = async () => { throw new Error('launch-failure-injected') }
+  }
+  registry.register(adapter, { default: true })
   const person = SNAPSHOT.people[0] as PersonRef
   let seq = 0
   const makeId = () => '0'.repeat(10) + String((seq += 1)).padStart(16, '0')
@@ -449,5 +477,24 @@ describe('A 引擎集成：白名单放行/日帽/L2 不受影响/无 assignee �
     await s3.engine.tick()
     expect((await s3.platform.issues.get(l3c.id)).state).toBe('新单')
     expect(s3.ledger.kvGet(`proposal.l4.release.${l3c.id}`)).toBeNull()
+  })
+
+  it('故障注入：execute 启动失败→phases 回填 dispatch-failed+ESCALATE(auto-l4)+自动 hold，不派发/不占工位，下拍仍 hold 不重试', async () => {
+    const s = buildEngine('launch-fail', { implement: 'canary', launchThrows: true })
+    const l3 = await newIssue(s.platform, '[提案] 启动失败', L3_DESC())
+    await s.platform.issues.setField(l3.id, 'assignee', 'AGENT-1')
+    seed(s.ledger, l3.id, PID, 'l3')
+    const r = await s.engine.tick()
+    expect((await s.platform.issues.get(l3.id)).state).toBe('新单')
+    expect(JSON.parse(s.ledger.kvGet(`proposal.l4.dispatch.${l3.id}`) ?? '{}')).toMatchObject({ status: 'dispatch-failed', reason: 'dispatch-failed' })
+    expect(s.ledger.listWorkRecords({ issue: l3.id })).toHaveLength(0)
+    const evs = s.ledger.queryEvents({ company: SNAPSHOT.slug, issue: l3.id })
+    expect(evs.some((e) => e.event === 'ESCALATE' && e.actor === 'daemon:auto-l4' && e.note?.includes('dispatch-failed'))).toBe(true)
+    expect(JSON.parse(s.ledger.kvGet('proposal.l4.hold') ?? '{}')).toMatchObject({ reason: 'dispatch-failed', actor: 'daemon:auto-l4' })
+    expect(decisionsOf(r, l3.id)).toContain('DISPATCH')
+    const r2 = await s.engine.tick()
+    expect((await s.platform.issues.get(l3.id)).state).toBe('新单')
+    expect(decisionsOf(r2, l3.id)).toContain('L3_SOURCE_HOLD')
+    expect(JSON.parse(s.ledger.kvGet(`proposal.l4.dispatch.${l3.id}`) ?? '{}')).toMatchObject({ status: 'dispatch-failed' })
   })
 })

@@ -122,7 +122,7 @@ export function parseDaemonConfig(text: string): ServeConfig {
     if (valueRaw === '' || valueRaw.startsWith('#')) {
       throw new Error(`daemon.yaml 第 ${i + 1} 行 value 为空（v0 不收嵌套/空值）：${line}`)
     }
-    if (/^[\[{]|^\s*-/.test(valueRaw)) {
+    if (/^[\[{]|^\s*-\s/.test(valueRaw)) {
       if (key === 'seatbeltWriteRoots') {
         throw new Error(
           `daemon.yaml 第 ${i + 1} 行 seatbeltWriteRoots 须为引号包裹的 JSON 数组字符串（如 '["/abs/root"]'）——` +

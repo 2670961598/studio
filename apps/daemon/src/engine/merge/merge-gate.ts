@@ -16,6 +16,15 @@
  * 测试出 fake）——本件纯编排。
  */
 
+/** L4 diff 清单条目（与 control/proposal-import/l4-policy L4DiffEntry 结构一致；L4 专用） */
+export interface MergeDiffEntry {
+  path: string
+  status: string
+  binary?: boolean
+  submodule?: boolean
+  content?: string
+}
+
 /** git 端口（合并跑闸门所需四原语；真实现=default-deps.ts，测试=fake） */
 export interface MergeGitPort {
   /** 工位 repo 当前 HEAD（派发时摄下=reviewTip）；失败=undefined */
@@ -28,6 +37,8 @@ export interface MergeGitPort {
   tipParentCount(repoDir: string, branch: string): Promise<number>
   /** daemon 代推（R2）：push 目标分支到 origin；结果如实入 note（不阻断迁移） */
   push(repoDir: string, branch: string): Promise<{ ok: boolean; note: string }>
+  /** L4 合并前完整 diff 清单（A/M/D/R+二进制/子模块；不可枚举=undefined→fail-closed hold） */
+  diffEntries?(repoDir: string, base: string, branch: string): Promise<readonly MergeDiffEntry[] | undefined>
 }
 
 /** 门禁命令端口（R1 引擎亲跑）：repo 内执行冻结门禁命令 */

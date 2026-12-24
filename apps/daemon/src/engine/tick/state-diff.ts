@@ -333,15 +333,14 @@ export async function stateDiffPhase(
         if (quotaGate?.claimed === true) ctx.mutations += claimProbeFor(rt, ticket, startedAt, quotaGate.claimPool) ? 1 : 0
       }
       // 部件 A 日帽事务化占帽：仅在 decide 返回 dispatch 后、占泳道/入队前（先写后派发）；
-      // 四闸 hold 不占帽；写失败/超帽不派发并本地 hold（不自动降级）。
-      let l4Reserved = false
+      // 四闸 hold 不占帽；写失败/超帽不派发并本地 hold。dispatched/dispatch-failed 收口在
+      // 相位 3 执行体结果后回填（本处只占帽，入队不冒充已派发）。
       if (action.type === 'dispatch' && l4Tick !== undefined && l4Tick.shouldReserve(ticket)) {
         const r = l4Tick.reserve(issue)
         if (!r.ok) {
           decisions.push({ ticket, intentKey, code: 'L3_SOURCE_HOLD', actionType: 'hold', state: issue.state, sourceHoldReason: r.reason })
           continue
         }
-        l4Reserved = true
       }
       // 泳道 hold 观测载荷（studio-dev-713）：HOLD_LANE_BUSY 决策附 lane/holder/expiresAt，
       // 供 render/tick.ts 落「唯一观测面」行（hold 无台账事件；签名去重防刷屏）。
@@ -379,7 +378,6 @@ export async function stateDiffPhase(
           // 决策即占用泳道（先 acquire 再入队：失败面须携 epoch 释放，812）
           const laneEpoch = lanes.acquire(action.lane, ticket, startedAt)
           dispatchQ.push({ action, intentKey, laneEpoch, ...(resumePlan !== undefined ? { resumePlan } : {}), ...(lastAutoAssign !== undefined ? { autoAssign: lastAutoAssign } : {}) })
-          if (l4Reserved) l4Tick?.markDispatched(ticket)
           provisionalActions += 1
           // 人位占用记账（同拍后续候选的人闸快照须看到——泳道占用同款决策即生效；
           // 执行失败时 executeDispatch fail() 不清 dispatchPersons——dispatchQ 派发循环
