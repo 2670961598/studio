@@ -161,7 +161,7 @@ export function createProposalImportFace(deps: ProposalImportDeps): ProposalImpo
   let inFlight = false
 
   const switchesOn = (): boolean =>
-    deps.switches.programEnabled && deps.switches.l2 && deps.switches.importEnabled && deps.switches.proposalAutoCreate === false
+    deps.switches.programEnabled && deps.switches.l2 && deps.switches.importEnabled && (deps.switches.proposalAutoCreate === 'false' || deps.switches.proposalAutoCreate === 'canary' || deps.switches.proposalAutoCreate === 'on')
 
   const check = async (): Promise<ProposalImportOutcome> => {
     if (!switchesOn()) return { kind: 'disabled' }

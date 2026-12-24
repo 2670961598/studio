@@ -30,6 +30,56 @@ export const PRIORITY_RE = /^P[0-3]$/
 export const ADOPT_PRIORITIES = new Set(['P0', 'P1', 'P2'])
 export const APPROVER_ROLES = new Set(['lead', 'producer'])
 export const MAX_FILE_BYTES = 4 * 1024 * 1024
+export const MAX_SMALL_FILE_BYTES = 64 * 1024
+
+export type ProposalAutoCreateMode = 'false' | 'canary' | 'on'
+export type ProposalTriggerMode = 'posts' | 'ready' | 'manual'
+export const PROPOSAL_AUTO_MODES = new Set<ProposalAutoCreateMode>(['false', 'canary', 'on'])
+export const PROPOSAL_AUTO_TRIGGERS = new Set<ProposalTriggerMode>(['posts', 'ready', 'manual'])
+export const AUTO_ACTOR = 'daemon:auto-l3'
+export const PROPOSAL_AUTO_HOLD_KV_KEY = 'proposal.auto.hold'
+export const PROPOSAL_AUTO_RUN_PREFIX = 'proposal.auto.run.'
+export const PROPOSAL_AUTO_PENDING_PREFIX = 'proposal.auto.pending.'
+export const PROPOSAL_AUTO_FIRST_SEEN_PREFIX = 'proposal.auto.firstSeen.'
+export const PROPOSAL_AUTO_ATTEMPT_PREFIX = 'proposal.auto.attempt.'
+export const PROPOSAL_AUTO_RESULT_SCHEMA = 'proposal-auto-result-v1'
+export const PROPOSAL_AUTO_DEFAULT_ALLOWLIST = ['docs', 'tests', 'readonly-ops', 'scripts', 'config-ops', 'observability'] as const
+export const PROPOSAL_AUTO_HARD_DENIED_DOMAINS = [
+  'cross-dept', 'contract', 'permission', 'security', 'production-config', 'budget', 'organization', 'deployment', 'credentials',
+] as const
+export const PROPOSAL_AUTO_DOMAIN_OTHER = 'other'
+export const PROPOSAL_AUTO_DOMAIN_TOKEN_RE = /^[a-z][a-z0-9-]{0,31}$/
+export const PROPOSAL_AUTO_DOMAIN_MAX = 32
+export const PROPOSAL_AUTO_MAX_ITEMS = 2000
+export const PROPOSAL_AUTO_MAX_ATTEMPTS = 3
+
+/** L3 触发/白名单配置（docs/quality/proposal-import-l3.md §5） */
+export interface ProposalL3Config {
+  trigger: ProposalTriggerMode
+  runAfter: string
+  timezone?: string
+  settleSeconds: number
+  graceMinutes: number
+  maxLagDays: number
+  domainAllowlist: readonly string[]
+}
+
+/** 自动建单依赖/上下文（默认关；仅合法 canary/on 且 L2 交叉闸开时装配） */
+export interface ProposalAutoDeps {
+  switches: ProposalImportSwitches
+  rootDir: string
+  companyDir: string
+  company: string
+  platform: FlowPlatform
+  store: ProposalImportStore
+  clock: () => number
+  makeId: (ts: number) => string
+  log: (line: string) => void
+  l3: ProposalL3Config
+  autoDailyCap?: number
+  l2RequestFile?: string
+  writeMode?: { assertWritable(op: string): unknown; assertEventAllowed(name: string): void }
+}
 
 /** 控制面建单请求（ops 写；路径均相对 companyDir，禁止越界/宿主路径） */
 export interface ProposalImportRequest {
@@ -60,12 +110,12 @@ export interface ProposalApprovalKey {
   expiresAt?: number
 }
 
-/** L2 四重开关（默认全关；proposalAutoCreate 必须严格 false，不可绕过） */
+/** L2/L3 开关（默认全关；proposalAutoCreate 为合法枚举 false|canary|on） */
 export interface ProposalImportSwitches {
   programEnabled: boolean
   l2: boolean
   importEnabled: boolean
-  proposalAutoCreate: boolean
+  proposalAutoCreate: ProposalAutoCreateMode
 }
 
 /** buildServeRuntime 注入的 L2 消费依赖（仅开关开时装配） */
@@ -94,6 +144,7 @@ export interface ProposalImportDeps {
 export interface ProposalImportStore {
   kvGet(key: string): string | null
   kvSet(key: string, value: string): void
+  kvDelete?(key: string): void
   appendEvent?(rec: EventRecord): unknown
   listProposalEntries?(): ReadonlyArray<{ key: string; value: string }>
 }
@@ -112,6 +163,27 @@ export type ProposalImportOutcome =
 /** 建单桥控制面（runServe 拍边界调用 check()） */
 export interface ProposalImportFace {
   check(): Promise<ProposalImportOutcome>
+}
+
+/** 组合面传给 L3 的同拍 L2 上下文（同提案优先人工路径） */
+export interface ProposalAutoCheckContext {
+  l2PendingIds?: ReadonlySet<string>
+  l2HandledIds?: ReadonlySet<string>
+}
+
+export type ProposalAutoOutcome =
+  | { kind: 'absent' }
+  | { kind: 'busy' }
+  | { kind: 'disabled' }
+  | { kind: 'killed' }
+  | { kind: 'held'; reason?: string }
+  | { kind: 'noop'; reason?: string }
+  | { kind: 'blocked'; date?: string; reason: string }
+  | { kind: 'done'; date: string; created: number; skipped: number }
+  | { kind: 'failed'; date?: string; reason: string }
+
+export interface ProposalAutoFace {
+  check(ctx?: ProposalAutoCheckContext): Promise<ProposalAutoOutcome>
 }
 
 export type ProposalImportPlatform = Pick<FlowPlatform, 'issues'>

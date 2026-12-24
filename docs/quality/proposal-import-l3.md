@@ -367,3 +367,37 @@
 | 澄清 3：平台整行匹配措辞 | **已采纳** | §3.3：改为「保持/抽取整行精确匹配，现 `consumer.ts:37-40` 已整行匹配，迁移不得回退子串」；回归覆盖 `PROP-...-2` vs `PROP-...-20` |
 | 澄清 4：grace 首见时刻持久化 | **已采纳** | §2.2、§7.1：`daemon_kv proposal.auto.firstSeen.<date>` 持久化首见 ISO 时刻，首次发现先写再计时，重启不重置，done/blocked 后清除；AC-08 覆盖 |
 | 澄清 5：默认白名单拍板点 | **已采纳** | §9-Q2：实施单前置确认默认 allowlist（尤其 `scripts`/`config-ops`），未确认前默认收紧为 `docs,tests,readonly-ops,observability`；与 D 冲突时以 D 为准 |
+
+## 11. 实现注记（按实现单落盘；默认关，未改生产 yaml/台账/平台）
+
+1. **代码落点（均在 `apps/daemon/src/control/proposal-import/` 与 `assembly/serve/`，每文件 <600 行）**：
+   - `l3-auto.ts`：严格 `parseStrictTriageForAuto`/`parseStrictL0ForAuto`、`evaluateAutoEligibility`、
+     `analyzeAuto`、`buildAutoDescription`/`autoTicketPayload`（纯函数；不读 approvals/不验签）。
+   - `l3-trigger.ts`：`createProposalAutoFace(deps).check()`（`posts|ready|manual` 候选选择、`runAfter`/
+     时区/日界、`maxLagDays`/stale、settle/grace/firstSeen、`proposal.auto.run.<date>` 幂等、逐项资格/
+     重试/日帽、fail-stop、结果文件/日志/ALERT）；`l3-recovery.ts`：`pending` 补写恢复（不重复建单）。
+   - `materialize.ts`：L3 共享索引/审计/日帽（含 pending）/整行平台二次校验/自动 actor 显式写值；
+     `proposal-auto-io.ts`：固定目录安全读（realpath/逐级 lstat/属主/mode/大小）与结果文件 0600 原子写。
+   - `validation.ts` 仅 +11 行（584）：保留 `domain/date/status/mechanical` 与 `analyzeManual`/
+     `buildManualDescription` 别名；L2 原语与人工路径行为不变。
+   - `assembly/serveconfig/proposal-l3.ts`：`proposalAutoCreate` 枚举归一/拒启与 `proposalL3.*` 校验；
+     `config-types.ts`/`config.ts` 缺省与接线（`config.ts` 500 行）；`serve-wire.ts` 组合面共享互斥锁：
+     先 L2 人工后 L3 自动、同拍同提案 L2 优先；默认关返回 `undefined` 零副作用；密钥装载改为 L2 面条件。
+2. **实现偏差/口径注记**：
+   - 默认 `domainAllowlist` 按 §5 表保留六域（`docs,tests,readonly-ops,scripts,config-ops,observability`）；
+     若制作人按 §9-Q2 未确认 `scripts/config-ops`，生产启用前须在配置中收紧（不在代码静默改默认）。
+   - `materialize.ts` 集中 L3 的共享建单辅助（索引值/日帽/pending/整行二次校验/审计 note/record）；
+     L2 `consumer.ts` 保留既有调用路径与行为不变（同一索引键/payload/整行校验口径；未做行为重写），
+     以避免触动已运行的 L2 人工路径。L3 与 L2 共享同一 `proposal.seen.*`/`proposal.*` 键与平台二次校验。
+   - `trigger=ready` 的就绪文件格式为 `reports/proposals/triage-<date>.ready`：
+     `{"date":"<date>","triage_sha256":"<sha256(triage 文件文本)>"}`（0600/禁组其他写）；
+     `trigger=manual` 控制文件为 `<rootDir>/control/proposal-auto-trigger-<date>.json`：
+     `{"date":"<date>","requested_by":"<actor>","requested_at":"<ISO 或 epochMs>"}`。
+   - 结果文件固定 `<rootDir>/control/proposal-auto-<date>.result.json`（0600 原子写；
+     `schema_version=proposal-auto-result-v1`，仅计数/原因/关联 id/`triage_sha256`，无原文/密钥/宿主路径）。
+   - L3 不读取/不伪造 L2 审批密钥；但 L2 人工面仍按既有规则在 `program.enabled && l2 && import.enabled`
+     且合法枚举下装载审批密钥（因此 L3 canary/on 与 L2 同面启用时仍需合法 L2 密钥配置）。
+3. **脚本**：`scripts/ops/proposal-auto.mjs`（只读 dry-run）、`scripts/ops/proposal-auto-monitor.mjs`（只读指标）。
+4. **测试**：`apps/daemon/test/v2/control/proposal-import-auto.test.ts`（11 例）、
+   `proposal-import-auto-wiring.test.ts`（18 例），覆盖 AC-01..AC-23 的主要单测/集成面；
+   施工记录与回滚演练见 `docs/quality/proposal-import-l3-runbook.md`。

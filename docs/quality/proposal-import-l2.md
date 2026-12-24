@@ -80,8 +80,11 @@
 5. **去重未命中**：`proposal_id` 与 `dedupe_key` 均未出现在 `daemon_kv` 已建索引（dry-run 用只读 `--seen <file>`
    模拟），且批内无重复 `proposal_id`/`dedupe_key`/审批记录。
 6. **开关**：默认 `proposalAutoCreate=false`、`proposal.import.enabled=false`、`proposalProgram.l2=false`；
-   L2 消费仅当 `proposalProgram.enabled=true && proposalProgram.l2=true && proposal.import.enabled=true
-   && proposalAutoCreate=false` 才动作（L3 自动建单走另开开关，不混用本通道）。
+   `proposalAutoCreate` 为枚举 `false|canary|on`（默认 `false`；兼容 YAML bool `false`；bool `true`/`'true'`/
+   未知串在配置解析期 `CONFIG_INVALID` 拒启，不再「置 true 不动作」）。L2 人工消费条件 =
+   `proposalProgram.enabled=true && proposalProgram.l2=true && proposal.import.enabled=true` 且
+   `proposalAutoCreate` 为合法枚举（`false|canary|on`；L2 人工路径不因 L3 开启而放宽，仍必须签名审批；
+   kill 在消费时检查）。L3 自动建单另由 `canary|on` 与 `proposalProgram.autoCreateDailyCap`/`proposalL3.*` 约束。
 7. **kill switch**：`daemon_kv proposal.kill=1` 热生效（消费前检查）。仅明确 `false`/缺省视为未置位；
    `true` 或任意未知/真值态（非布尔/字符串等）一律 fail-closed 停机（不得只判 `===true`/`mode==='killed'`）；
    daemon 侧读取失败/未知 kill 值同样不动作。CLI dry-run 支持 `--kill-switch`/`PROPOSAL_KILL` 同语义
@@ -232,7 +235,9 @@ report/plan.md ─(L0 capture)→ collected
 | `proposalProgram.enabled` | bool | `false` | 提案程序总闸 |
 | `proposalProgram.l2` | bool | `false` | L2 子闸 |
 | `proposal.import.enabled` | bool | `false` | L2 建单通道开关 |
-| `proposalAutoCreate` | bool | `false` | 本通道硬要求严格 `false`；置 `true`=不动作（不可绕过） |
+| `proposalAutoCreate` | `false\|canary\|on`（YAML 裸/引号 `false` 均归一 `false`） | `false` | L3 三档开关；L2 人工面只要求合法枚举（不再绑定 `===false`）；bool `true`/`'true'`/未知串=`CONFIG_INVALID` 拒启（有意变更）；L3 自动由 `canary/on` 开启 |
+| `proposalProgram.autoCreateDailyCap` | int 0..3 | `3` | L3 自动建单全局日帽（canary 仍硬 ≤1、on ≤3；0=禁自动） |
+| `proposalL3.trigger` / `runAfter` / `timezone` / `settleSeconds` / `graceMinutes` / `maxLagDays` / `domainAllowlist` | 见 l3 §5 | `posts`/`09:00`/本地/`60`/`60`/`3`/允许枚举 | L3 触发/时区/稳定等待/迟到窗口/白名单（非法值 `CONFIG_INVALID` 拒启） |
 | `proposalImport.p0DailyCap` / `proposalImport.p1DailyCap` | int 0..100 | `1` / `2` | 人工建单日帽（可调小/0 禁止） |
 | `proposalImport.requestFile` | 安全文件名 | `proposal-import.request.json` | `<rootDir>/control/` 下请求文件名（不得含路径/`..`） |
 | `proposalImport.approvalsFile` | 安全文件名 | `proposal-import.approvals.json` | `<companyDir>/control/` 下审批文件名（固定审批路径默认值） |
@@ -296,7 +301,8 @@ report/plan.md ─(L0 capture)→ collected
 - [ ] 已跑通：新测试 26 例（`proposal-import.test.ts` 19 例 + `proposal-import-wiring.test.ts` 7 例）、
       `vitest.v2.config.ts` 相关测试、`tsc --noEmit`、`node scripts/guards/boundaries.mjs`、
       `node scripts/ops/precommit-gate.mjs` 全部 exit 0。
-- [ ] `daemon_kv proposal.kill` 未置位且语义演练（未知态 fail-closed）；`proposalAutoCreate` 确认为 `false`。
+- [ ] `daemon_kv proposal.kill` 未置位且语义演练（未知态 fail-closed）；`proposalAutoCreate` 确认为合法枚举
+      （仅 L2 人工时保持 `false`；L3 启用按 l3 文档另批）。
 - [ ] 生产 yaml 启用键变更走单独批准单（本单只改代码/测试/文档，不动生产 yaml）。
 
 ### 8.5 canary 步骤（待批准后执行；本单不执行）
@@ -304,12 +310,16 @@ report/plan.md ─(L0 capture)→ collected
 1. 默认关上线（新代码 + 生产配置保持缺省；不启用）。
 2. 注入审批密钥/名单（运行时秘密源），确认日志无密钥/宿主路径。
 3. 制作人批准后仅开：`proposalProgram.enabled=true`、`proposalProgram.l2=true`、`proposal.import.enabled=true`
-   （`proposalAutoCreate=false` 保持），先以 `proposalImport.p0DailyCap`/`p1DailyCap` 收紧帽（如 P0=1/P1=1）。
+   （`proposalAutoCreate=false` 或合法枚举保持不触发 L3 自动；L2 密钥装载条件为 L2 面条件
+   `program.enabled && l2 && import.enabled`，不绑定 `proposalAutoCreate===false`），先以
+   `proposalImport.p0DailyCap`/`p1DailyCap` 收紧帽（如 P0=1/P1=1）。
 4. 写一张人工确认请求（单 proposal_id），拍边界消费后抽检：新建单 `type=task`/初始态=`新单`、无 assignee/无 approve、
    描述含 proposal_id/验收 JSON、有 PATROL note、`proposal.seen.*`/`proposal.<id>` 索引已写、请求已改名 `.consume`。
 5. 同请求重放/同键重复请求应为 `already-created` 跳过，不产生第二张单；失败场景（坏签名/未知 keyId/权限过宽/缺验收/
    超日帽）均应拒绝且零建单。
 6. 观察 ≥2 周（可先 1 张）：核对新单进入正常 `DISPATCH→GATE→QA→CLOSE` 流程、无重复/无越权、指标正常后再评估扩量/L3。
+7. L3 自动建单启用另走 `docs/quality/proposal-import-l3.md`（`proposalAutoCreate=canary|on` + L2 交叉闸 +
+   `proposalL3.*`，默认关；启用前先 dry-run `scripts/ops/proposal-auto.mjs` 并经制作人批准）。
 
 ### 8.6 回滚
 

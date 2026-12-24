@@ -1,13 +1,27 @@
 /**
- * control/proposal-import/serve-wire —— L2 建单桥 serve 装配辅助（把 Ledger 适配成最小 store 面）
+ * control/proposal-import/serve-wire —— L2/L3 建单桥 serve 装配（Ledger→最小 store 面；默认关）
  *
- * 依赖方向：assembly → control 合法；本件只做 ledger/kv/事件适配与开关短路，默认关=undefined。
+ * 依赖方向：assembly → control 合法；默认 false 且交叉闸关=undefined 零副作用。
+ * 组合面 check() 共享互斥锁：先 L2 人工后 L3 自动（同拍同提案 L2 优先）。
+ * 密钥装载按 L2 面条件（program.enabled && l2 && import.enabled + 合法枚举），不再绑定 &&===false。
  */
 import type { FlowPlatform } from '@studio-next/contract'
 import type { Ledger } from '@studio-next/store'
 import { createProposalImportFace } from './consumer.ts'
+import { createProposalAutoFace } from './l3-trigger.ts'
 import { resolveProposalImportApprovalKeys } from './approval-keys.ts'
-import type { ProposalApprovalKey, ProposalImportFace, ProposalImportStore, ProposalImportSwitches } from './types.ts'
+import { readControlSecure } from './proposal-auto-io.ts'
+import {
+  PROPOSAL_AUTO_DEFAULT_ALLOWLIST,
+  PROPOSAL_AUTO_MODES,
+  type ProposalApprovalKey,
+  type ProposalAutoFace,
+  type ProposalImportFace,
+  type ProposalImportOutcome,
+  type ProposalImportStore,
+  type ProposalImportSwitches,
+  type ProposalL3Config,
+} from './types.ts'
 
 export interface WireProposalImportParams {
   switches: ProposalImportSwitches
@@ -28,12 +42,18 @@ export interface WireProposalImportParams {
   approvalsFile?: string
   p0DailyCap?: number
   p1DailyCap?: number
+  l3?: ProposalL3Config
+  autoDailyCap?: number
+  l2RequestFile?: string
 }
 
 function ledgerStore(ledger: Ledger): ProposalImportStore {
   return {
     kvGet: (key) => ledger.kvGet(key),
     kvSet: (key, value) => ledger.kvSet(key, value),
+    kvDelete: (key) => {
+      ledger.db.prepare('DELETE FROM daemon_kv WHERE key = ?').run(key)
+    },
     appendEvent: (rec) => ledger.appendEvent(rec),
     listProposalEntries: () => {
       const rows = ledger.db.prepare("SELECT key, value FROM daemon_kv WHERE key LIKE 'proposal.%'").all() as unknown as Array<Record<string, unknown>>
@@ -48,11 +68,58 @@ function ledgerStore(ledger: Ledger): ProposalImportStore {
   }
 }
 
-/** 四重开关全满足（且 proposalAutoCreate 严格 false）+ companyDir 存在才装配；否则 undefined=面关 */
+const DEFAULT_L3: ProposalL3Config = {
+  trigger: 'posts', runAfter: '09:00', settleSeconds: 60, graceMinutes: 60, maxLagDays: 3,
+  domainAllowlist: [...PROPOSAL_AUTO_DEFAULT_ALLOWLIST],
+}
+
+function combinedFace(l2: ProposalImportFace | undefined, auto: ProposalAutoFace | undefined, rootDir: string, requestFile: string): ProposalImportFace | undefined {
+  if (l2 === undefined && auto === undefined) return undefined
+  if (l2 === undefined) {
+    return { check: async () => (await auto!.check()) as unknown as ProposalImportOutcome }
+  }
+  if (auto === undefined) return l2
+  let inFlight = false
+  return {
+    check: async (): Promise<ProposalImportOutcome> => {
+      if (inFlight) return { kind: 'busy' }
+      inFlight = true
+      try {
+        const pendingIds = new Set<string>()
+        const handledIds = new Set<string>()
+        const pre = readControlSecure(rootDir, requestFile)
+        let prePid: string | undefined
+        if (pre.ok) {
+          try {
+            const o: unknown = JSON.parse(pre.text)
+            if (typeof o === 'object' && o !== null && !Array.isArray(o)) {
+              const pid = (o as Record<string, unknown>)['proposal_id']
+              if (typeof pid === 'string') prePid = pid
+            }
+          } catch { /* 坏请求由 L2 拒绝 */ }
+        }
+        const l2Out = await l2.check()
+        if (l2Out.kind === 'busy') return l2Out
+        if (l2Out.kind !== 'created' && l2Out.kind !== 'skipped') {
+          if (prePid !== undefined) pendingIds.add(prePid)
+          if (l2Out.kind === 'rejected' || l2Out.kind === 'failed' || l2Out.kind === 'duplicate') handledIds.add(l2Out.kind === 'duplicate' ? l2Out.id : (l2Out.proposalId ?? prePid ?? ''))
+          handledIds.delete('')
+        }
+        const autoOut = await auto.check({ l2PendingIds: pendingIds, l2HandledIds: handledIds })
+        return autoOut as unknown as ProposalImportOutcome
+      } finally {
+        inFlight = false
+      }
+    },
+  }
+}
+
+/** 装配 L2 人工面 + L3 自动面（按开关/交叉闸）；默认关=undefined 零读取零日志 */
 export function wireProposalImportFace(p: WireProposalImportParams): ProposalImportFace | undefined {
-  const on = p.switches.programEnabled && p.switches.l2 && p.switches.importEnabled && p.switches.proposalAutoCreate === false
-  if (!on || p.companyDir === undefined || p.companyDir.trim() === '') return undefined
-  return createProposalImportFace({
+  const modeOk = PROPOSAL_AUTO_MODES.has(p.switches.proposalAutoCreate)
+  const l2Gates = p.switches.programEnabled && p.switches.l2 && p.switches.importEnabled && modeOk
+  if (!l2Gates || p.companyDir === undefined || p.companyDir.trim() === '') return undefined
+  const l2 = createProposalImportFace({
     switches: p.switches,
     rootDir: p.rootDir,
     companyDir: p.companyDir,
@@ -72,15 +139,35 @@ export function wireProposalImportFace(p: WireProposalImportParams): ProposalImp
     ...(p.p0DailyCap !== undefined ? { p0DailyCap: p.p0DailyCap } : {}),
     ...(p.p1DailyCap !== undefined ? { p1DailyCap: p.p1DailyCap } : {}),
   })
+  const mode = p.switches.proposalAutoCreate
+  const auto = mode === 'canary' || mode === 'on'
+    ? createProposalAutoFace({
+      switches: p.switches,
+      rootDir: p.rootDir,
+      companyDir: p.companyDir,
+      company: p.company,
+      platform: p.platform,
+      store: ledgerStore(p.ledger),
+      clock: p.clock,
+      makeId: p.makeId,
+      log: p.log,
+      l3: p.l3 ?? DEFAULT_L3,
+      ...(p.autoDailyCap !== undefined ? { autoDailyCap: p.autoDailyCap } : {}),
+      ...(p.l2RequestFile !== undefined ? { l2RequestFile: p.l2RequestFile } : {}),
+      ...(p.writeMode !== undefined ? { writeMode: p.writeMode } : {}),
+    })
+    : undefined
+  return combinedFace(l2, auto, p.rootDir, p.requestFile ?? 'proposal-import.request.json')
 }
 
 export interface ServeProposalImportConfigLike {
   rootDir: string
   companyDir?: string
   company: string
-  proposalProgram: { enabled: boolean; l2: boolean }
+  proposalProgram: { enabled: boolean; l2: boolean; autoCreateDailyCap?: number }
   proposalImport: { enabled: boolean; p0DailyCap: number; p1DailyCap: number; requestFile: string; approvalsFile: string; approvalKeysFile?: string }
-  proposalAutoCreate: boolean
+  proposalAutoCreate: ProposalImportSwitches['proposalAutoCreate']
+  proposalL3: ProposalL3Config
 }
 
 /** runtime.ts 一行接线入口：config 形状结构化匹配（control 不反向 import assembly） */
@@ -99,9 +186,10 @@ export function wireProposalImportFromServe(p: {
   writeMode?: { assertWritable(op: string): unknown; assertEventAllowed(name: string): void }
 }): ProposalImportFace | undefined {
   const c = p.config
-  const enabled = c.proposalProgram.enabled && c.proposalProgram.l2 && c.proposalImport.enabled && c.proposalAutoCreate === false
+  const modeOk = PROPOSAL_AUTO_MODES.has(c.proposalAutoCreate)
+  const l2Gates = c.proposalProgram.enabled && c.proposalProgram.l2 && c.proposalImport.enabled && modeOk
   const approvalKeys = resolveProposalImportApprovalKeys({
-    enabled,
+    enabled: l2Gates,
     rootDir: c.rootDir,
     log: p.log,
     ...(p.approvalKeys !== undefined ? { injected: p.approvalKeys } : {}),
@@ -132,5 +220,8 @@ export function wireProposalImportFromServe(p: {
     approvalsFile: c.proposalImport.approvalsFile,
     p0DailyCap: c.proposalImport.p0DailyCap,
     p1DailyCap: c.proposalImport.p1DailyCap,
+    l3: c.proposalL3,
+    autoDailyCap: c.proposalProgram.autoCreateDailyCap ?? 3,
+    l2RequestFile: c.proposalImport.requestFile,
   })
 }

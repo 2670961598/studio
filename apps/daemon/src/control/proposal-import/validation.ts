@@ -140,6 +140,10 @@ export interface TriageItem {
   total_score?: number
   source_role?: string
   risk_level?: string
+  date?: string
+  status?: string
+  mechanical?: unknown
+  domain?: string
 }
 
 export interface L0Record {
@@ -255,6 +259,10 @@ function parseTriageItem(raw: Record<string, unknown>, proposalId: string): { ok
       ...(typeof raw['total_score'] === 'number' && Number.isFinite(raw['total_score']) ? { total_score: raw['total_score'] } : {}),
       ...(typeof raw['source_role'] === 'string' ? { source_role: raw['source_role'] } : {}),
       ...(typeof raw['risk_level'] === 'string' && RISK_LEVELS.has(raw['risk_level']) ? { risk_level: raw['risk_level'] } : {}),
+      ...(typeof raw['date'] === 'string' ? { date: raw['date'] } : {}),
+      ...(typeof raw['status'] === 'string' ? { status: raw['status'] } : {}),
+      ...(raw['mechanical'] !== undefined ? { mechanical: raw['mechanical'] } : {}),
+      ...(typeof raw['domain'] === 'string' ? { domain: raw['domain'] } : {}),
     },
   }
 }
@@ -571,3 +579,6 @@ export function analyzeProposal(input: {
     },
   }
 }
+
+export const analyzeManual = analyzeProposal
+export const buildManualDescription = buildDescription

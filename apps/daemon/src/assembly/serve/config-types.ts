@@ -17,6 +17,7 @@ import type { SignatureServeConfig } from '../serveconfig/signature.ts'
 import type { AuthorityServeConfig } from '../serveconfig/authority.ts'
 import type { AnchorAbsenceDeclaration } from '../../control/hot-reload.ts'
 import type { RootGrantAbsenceDeclaration } from './root-grant-absence.ts'
+import { PROPOSAL_AUTO_DEFAULT_ALLOWLIST, type ProposalAutoCreateMode, type ProposalL3Config } from '../../control/proposal-import/types.ts'
 
 /** L2 人工确认建单桥配置（task-223；docs/quality/proposal-import-l2.md §5；缺省全关） */
 export interface ProposalImportServeConfig {
@@ -29,11 +30,15 @@ export interface ProposalImportServeConfig {
   approvalKeysFile?: string
 }
 
-/** 提案程序总闸/L2 子闸（缺省关；L2 消费仅在 program.enabled && l2 && import.enabled && proposalAutoCreate=false 时动作） */
+/** 提案程序总闸/L2 子闸/L3 自动日帽（缺省关；L2 面条件=program.enabled && l2 && import.enabled） */
 export interface ProposalProgramServeConfig {
   enabled: boolean
   l2: boolean
+  autoCreateDailyCap: number
 }
+
+/** L3 自动建单触发/白名单缺省（docs/quality/proposal-import-l3.md §5；timezone 缺省=daemon 本地） */
+export interface ProposalL3ServeConfig extends ProposalL3Config {}
 
 
 /**
@@ -45,8 +50,10 @@ export interface ServeConfig extends HrServeConfig, RestartServeConfig, Signatur
   proposalProgram: ProposalProgramServeConfig
   /** L2 人工确认建单桥（task-223；缺省 enabled=false；密钥/名单运行时注入不在 yaml） */
   proposalImport: ProposalImportServeConfig
-  /** L3 自动建单开关（本通道硬要求严格 false，不可绕过；缺省 false） */
-  proposalAutoCreate: boolean
+  /** L3 自动建单开关枚举（false|canary|on；缺省 'false'；bool true/未知值拒启） */
+  proposalAutoCreate: ProposalAutoCreateMode
+  /** L3 触发/白名单配置（缺省关；仅 canary/on 且 L2 交叉闸开时读取） */
+  proposalL3: ProposalL3ServeConfig
   /** 台账库路径（不存在则建库+migrate——store openLedger 语义） */
   db: string
   /** 协作平台：fake（demo）| localfile（docs/23 LocalFile 平台）| taiga（docs/30 推荐 + docs/32 真机试点；接入点见 wirePlatform） */
@@ -390,9 +397,13 @@ export interface ServeConfig extends HrServeConfig, RestartServeConfig, Signatur
 }
 
 export const DEFAULT_SERVE_CONFIG: ServeConfig = {
-  proposalProgram: { enabled: false, l2: false },
+  proposalProgram: { enabled: false, l2: false, autoCreateDailyCap: 3 },
   proposalImport: { enabled: false, p0DailyCap: 1, p1DailyCap: 2, requestFile: 'proposal-import.request.json', approvalsFile: 'proposal-import.approvals.json' },
-  proposalAutoCreate: false,
+  proposalAutoCreate: 'false',
+  proposalL3: {
+    trigger: 'posts', runAfter: '09:00', settleSeconds: 60, graceMinutes: 60, maxLagDays: 3,
+    domainAllowlist: [...PROPOSAL_AUTO_DEFAULT_ALLOWLIST],
+  },
   db: './var/ledger.sqlite',
   platform: 'fake',
   company: 'demo',

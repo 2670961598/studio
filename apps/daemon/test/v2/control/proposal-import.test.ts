@@ -166,7 +166,7 @@ function makeFixture(over: CaseOver = {}) {
   }
   const keys = over.keys ?? [{ keyId: KEY_ID, secret: SECRET, actor: ACTOR, role }]
   const switches: ProposalImportSwitches = {
-    programEnabled: true, l2: true, importEnabled: true, proposalAutoCreate: false,
+    programEnabled: true, l2: true, importEnabled: true, proposalAutoCreate: 'false',
     ...over.switches,
   }
   const deps: ProposalImportDeps = {
@@ -190,11 +190,11 @@ function awaitHmac(secret: string, message: string): string {
 }
 
 describe('L2 配置与开关默认关', () => {
-  it('config-types 缺省全关：proposalProgram.enabled/l2=false、proposal.import.enabled=false、proposalAutoCreate=false', () => {
+  it('config-types 缺省全关：proposalProgram.enabled/l2=false、proposal.import.enabled=false、proposalAutoCreate=false 枚举', () => {
     const cfg = parseDaemonConfig('company: demo')
-    expect(cfg.proposalProgram).toEqual({ enabled: false, l2: false })
+    expect(cfg.proposalProgram).toEqual({ enabled: false, l2: false, autoCreateDailyCap: 3 })
     expect(cfg.proposalImport.enabled).toBe(false)
-    expect(cfg.proposalAutoCreate).toBe(false)
+    expect(cfg.proposalAutoCreate).toBe('false')
     expect(cfg.proposalImport.p0DailyCap).toBe(1)
     expect(cfg.proposalImport.p1DailyCap).toBe(2)
   })
@@ -211,9 +211,9 @@ describe('L2 配置与开关默认关', () => {
       'proposalImport.requestFile: proposal-import.request.json',
       'proposalImport.approvalsFile: proposal-import.approvals.json',
     ].join('\n'))
-    expect(cfg.proposalProgram).toEqual({ enabled: true, l2: true })
+    expect(cfg.proposalProgram).toEqual({ enabled: true, l2: true, autoCreateDailyCap: 3 })
     expect(cfg.proposalImport.enabled).toBe(true)
-    expect(cfg.proposalAutoCreate).toBe(false)
+    expect(cfg.proposalAutoCreate).toBe('false')
     expect(() => parseDaemonConfig('company: demo\nproposalImport.requestFile: ../escape.json')).toThrow()
   })
 
@@ -226,12 +226,11 @@ describe('L2 配置与开关默认关', () => {
     expect(isProposalKillEngaged('weird')).toBe(true)
   })
 
-  it('feature off：开关任一不满足=零平台调用零索引（含 proposalAutoCreate=true 不可绕过）', async () => {
+  it('feature off：开关任一不满足=零平台调用零索引（bool true 改为配置解析期拒启）', async () => {
     for (const sw of [
       { programEnabled: false },
       { l2: false },
       { importEnabled: false },
-      { proposalAutoCreate: true },
     ]) {
       const f = makeFixture({ switches: sw })
       const out = await f.face.check()

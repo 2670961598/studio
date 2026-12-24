@@ -1,7 +1,11 @@
-/** control/proposal-import 公共出口（task-223 L2 人工确认建单桥；默认关） */
+/** control/proposal-import 公共出口（L2 人工确认建单桥 + L3 自动建单，默认关） */
 export * from './types.ts'
 export * from './channel.ts'
 export * from './validation.ts'
 export * from './approval-keys.ts'
 export * from './consumer.ts'
 export * from './serve-wire.ts'
+export * from './l3-auto.ts'
+export * from './l3-trigger.ts'
+export * from './materialize.ts'
+export * from './proposal-auto-io.ts'

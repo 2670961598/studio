@@ -47,6 +47,7 @@ import { coerceRootGrantAbsenceDeclaration, type RootGrantAbsenceRaw } from './r
 import { coerceSignatureServeKey } from '../serveconfig/signature.ts'
 import { coerceAuthorityServeKey } from '../serveconfig/authority.ts'
 import { validateCompanySeatbeltWriteRoots } from '../serveconfig/seatbelt-roots.ts'
+import { coerceProposalL3Key, parseProposalAutoCreateMode } from '../serveconfig/proposal-l3.ts'
 import { DEFAULT_SERVE_CONFIG, type ServeConfig } from './config-types.ts'
 
 // 配置形状/缺省面拆至 config-types.ts（docs/20-§十五.三 600 行阈；拆后原文件余量 ≥50）；
@@ -139,6 +140,7 @@ function coerceServeConfig(raw: Record<string, string | number | boolean>): Serv
   // L2 提案建单桥嵌套配置（浅拷贝缺省避免共享对象被就地改写）
   cfg.proposalProgram = { ...cfg.proposalProgram }
   cfg.proposalImport = { ...cfg.proposalImport }
+  cfg.proposalL3 = { ...cfg.proposalL3, domainAllowlist: [...cfg.proposalL3.domainAllowlist] }
   // seatbelt 三键原文（键间交叉校验在循环后一次性收口——read-only 给 roots/auth 即拒）
   const seatbeltRaw: SeatbeltConfigRaw = {}
   // 无锚声明两键原文（同上：成对/消费面校验在循环后一次收口——SEC-FC-03）
@@ -375,7 +377,7 @@ function coerceServeConfig(raw: Record<string, string | number | boolean>): Serv
       case 'proposalProgram.enabled': cfg.proposalProgram.enabled = bool(value, key); break
       case 'proposalProgram.l2': cfg.proposalProgram.l2 = bool(value, key); break
       case 'proposal.import.enabled': cfg.proposalImport.enabled = bool(value, key); break
-      case 'proposalAutoCreate': cfg.proposalAutoCreate = bool(value, key); break
+      case 'proposalAutoCreate': cfg.proposalAutoCreate = parseProposalAutoCreateMode(value); break
       case 'proposalImport.p0DailyCap': cfg.proposalImport.p0DailyCap = intInRange(value, key, 0, 100); break
       case 'proposalImport.p1DailyCap': cfg.proposalImport.p1DailyCap = intInRange(value, key, 0, 100); break
       case 'proposalImport.requestFile': {
@@ -399,6 +401,8 @@ function coerceServeConfig(raw: Record<string, string | number | boolean>): Serv
         break
       }
       default:
+        // L3 配置（枚举/触发/白名单/时区；非法值 CONFIG_INVALID 拒启）
+        if (coerceProposalL3Key(cfg, key, value)) break
         // 受权重启键组（studio-dev-504 S4；值域/交叉校验在 serveconfig/restart.ts）
         if (isRestartKey(key)) {
           coerceRestartServeKey(cfg, key, value, { str, num, bool })
