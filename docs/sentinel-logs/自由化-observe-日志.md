@@ -126,3 +126,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - LOCAL-2057（bug 池决断 P2，10:42 交付）独立 verifier 判 **return**：A1 决断表仅在工位 `deliverables/` 未落仓面 `docs/sentinel-logs/`；A3 报告未并入中位数/最老口径；A2/A4 满足（23 单未越权改动、无新增 links）；验收记录 return（eng0）。
 - **系统性发现**：1999/2000/2001/2057 四单 return 的共同点之一是验收标准要求「仓面 docs/正本/签批」，但 worker 沙箱写域只在工位 `.AIWS`，无法落仓；交付物需 **Lead 整合升仓** 或把验收口径改为「工位交付件 + Lead 升仓」；12-24-01「验收挂起家族核收件」P1 正对应此问题（12-25 批）。
 - 2056 因验收口径在工位内且只读台账可复核 → 首个 pass→CLOSE；说明口径/升仓设计是当前 CLOSE 率的关键，不是 worker 不干活。
+
+## 2026-12-24 11:58 验收 2058 与 L3 实现复验
+- LOCAL-2058（债面实测改报与并档 P2，11:31 交付）= **need-evidence**：A1-A4 满足；A5 待下槽（12-25）报告债面节+行号后转 pass；验收记录 need-evidence（eng0）。
+- L3 实现（commit 548e99e8）独立复验 = **需修订**（6 必改：验收块注入、pending 无重试上限、索引部分失败突破 canary 帽、typecheck:v2 红、dry-run 未计帽、monitor 指标不实）；修复已派单（35 分钟盒）；修完 delta 复验→默认关部署→L2 满 2 周后按批开 canary。
+- L2 批验收小结：2056 pass→CLOSE；1999/2000/2001/2057 return；2058 need-evidence；共性：worker 写域仅工位，验收要求仓面正本的件需 Lead 升仓（或改验收口径）；2056 口径在工位可复核 → 首张 CLOSE。
