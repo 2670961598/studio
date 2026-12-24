@@ -106,3 +106,12 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 ## 2026-12-24 09:32 日批第 2 日
 - 新建 3 张：LOCAL-2056（12-23-02 cost-close P1，已派发/AGENT-1）、LOCAL-2057（12-22-02 bug池决断 P2，已派发/ENG-1）、LOCAL-2058（12-21-03 债面改报 P2，新单）。
 - 昨日 1999/2000/2001 均已交付；12-24 PLN 生产中；12-24 triage 正在跑；值守第 2/7 日完成。
+
+## 2026-12-24 10:05 12-24 报告 triage 完成
+- LOCAL-2054：L0 found/parsed 3（pending 3，因新段「一句话/验收标准」散文未提取）；triage **adopt 2 / pending-info 1 / reject 0**：
+  - PROP-20261224-01 验收挂起家族核收件 P1（11 分；并入 12-22-01/12-23-01 执行线）
+  - PROP-20261224-02 成本桶边界残余带校准件 P2（11 分；并入 23-02 原义务）
+  - PROP-20261224-03 watchdog 死靶告警摆动观测 P3（pending；缺 infra owner）
+- 累计：9 个报告日 **24 条提案：adopt 18 / pending 6 / reject 0**。
+- 12-24 日批：2056（cost-close P1，已派发/AGENT-1）、2057（bug池 P2，已派发/ENG-1）、2058（债面 P2，新单）；P1 日帽已用。
+- 观察：PLN plan 版式再次漂移（新字段名/散文验收）→ L0 仍能采到 3 条但 background/expected 为空、pending 3；L1 读原文补全后 adopt 2；建议 L0 提取器补「一句话/验收标准」；不阻塞本窗。
