@@ -45,6 +45,7 @@ test('dry-run 带 domain 的临时样本：P2-low docs would-create；seen 命�
   const item = {
     proposal_id: pid, title: '临时只读样本', priority: 'P2', risk_level: 'low', source_report: 'reports/proposals/plan.md',
     dedupe_key: dedupe, source_role: 'PLN', status: 'collected', verdict: 'adopt', rationale: 'x', domain: 'docs',
+    proposal_kind: 'ops',
     mechanical: { schema_ok: true, acceptance_complete: true, forced_verdict: null, risk_keyword_flags: [] },
     acceptance_criteria: [{ id: 'A1', check: '只读检查', evidence: '只读输出' }],
   }
@@ -97,13 +98,47 @@ test('monitor collectMetrics：L3 建单/auto_day/pending/skip 原因/帽触发/
   assert.equal(m.recentResults.length, 1)
 })
 
+test('dry-run proposal_kind：feature 的 P2-low docs 白名单 skip proposal-kind-feature；缺失/未知 unrecognized；仅 ops wouldCreate', () => {
+  const dir = tmp()
+  const date = '2026-12-24'
+  const mk = (n, kind) => {
+    const item = {
+      proposal_id: `PROP-20261224-${String(n).padStart(2, '0')}`, title: `样本${n}`, priority: 'P2', risk_level: 'low',
+      source_report: 'reports/proposals/plan.md', dedupe_key: String(n).repeat(64), source_role: 'PLN',
+      status: 'collected', verdict: 'adopt', rationale: 'x', domain: 'docs',
+      mechanical: { schema_ok: true, acceptance_complete: true, forced_verdict: null, risk_keyword_flags: [] },
+      acceptance_criteria: [{ id: 'A1', check: '只读检查', evidence: '只读输出' }],
+    }
+    if (kind !== undefined) item.proposal_kind = kind
+    return item
+  }
+  const l0 = (n) => ({
+    proposal_id: `PROP-20261224-${String(n).padStart(2, '0')}`, title: `样本${n}`, background: 'b', expected: 'e',
+    acceptance_criteria: [], priority: 'P2', risk_level: 'low', source_report: 'reports/proposals/plan.md',
+    dedupe_key: String(n).repeat(64), source_role: 'PLN', status: 'collected',
+  })
+  const items = [mk(1, 'feature'), mk(2, undefined), mk(3, 'bogus'), mk(4, 'ops')]
+  const triagePath = path.join(dir, `triage-${date}.json`)
+  const l0Path = path.join(dir, `l0-${date}.jsonl`)
+  writeFileSync(triagePath, JSON.stringify({ schema_version: 'proposal-review-v1', date, mode: 'observe', killSwitch: false, items }))
+  writeFileSync(l0Path, items.map((it) => JSON.stringify(l0(Number(it.proposal_id.slice(-2))))).join('\n') + '\n')
+  const run = spawnSync(process.execPath, [DRY, '--triage', triagePath, '--l0', l0Path, '--date', date, '--mode', 'canary', '--now', '2026-12-24T15:30:00Z'], { encoding: 'utf8' })
+  assert.equal(run.status, 0)
+  const out = JSON.parse(run.stdout)
+  assert.deepEqual(out.wouldCreate.map((w) => w.proposal_id), ['PROP-20261224-04'])
+  const reason = (id) => out.skipped.find((s) => s.proposal_id === id)?.reason
+  assert.equal(reason('PROP-20261224-01'), 'proposal-kind-feature')
+  assert.equal(reason('PROP-20261224-02'), 'proposal-kind-unrecognized')
+  assert.equal(reason('PROP-20261224-03'), 'proposal-kind-unrecognized')
+})
+
 test('M5 dry-run 日帽：canary=1 两项仅 1 个 wouldCreate 第 2 项 auto-daily-cap；on=3 放行；pending 占帽', () => {
   const dir = tmp()
   const date = '2026-12-22'
   const mk = (n) => ({
     proposal_id: `PROP-20261222-0${n}`, title: `样本${n}`, priority: 'P2', risk_level: 'low',
     source_report: 'reports/proposals/plan.md', dedupe_key: String(n).repeat(64), source_role: 'PLN',
-    status: 'collected', verdict: 'adopt', rationale: 'x', domain: 'docs',
+    status: 'collected', verdict: 'adopt', rationale: 'x', domain: 'docs', proposal_kind: 'ops',
     mechanical: { schema_ok: true, acceptance_complete: true, forced_verdict: null, risk_keyword_flags: [] },
     acceptance_criteria: [{ id: 'A1', check: '只读检查', evidence: '只读输出' }],
   })

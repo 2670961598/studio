@@ -4,6 +4,7 @@
  *
  * 依据：docs/quality/proposal-import-l3.md §7.1/AC-21。给定 triage/l0（可选 --seen/--now/--mode）
  * 重算资格/白名单/去重/帽，输出 would-create 与 skip 原因；历史无 domain triage 全 skip。
+ * 仅显式 proposal_kind='ops' 可建（feature→proposal-kind-feature，缺失/未知→proposal-kind-unrecognized）。
  * 输出不含宿主绝对路径/密钥/原始坏行；确定性（无 cwd/时间戳，--now 固定）。
  */
 import { readFileSync } from 'node:fs'
@@ -135,6 +136,10 @@ function eligibility(item, l0, seen) {
   if (typeof item.domain !== 'string' || item.domain === '') return { ok: false, reason: 'white-list-domain-missing' }
   if (!DOMAIN_RE.test(item.domain)) return { ok: false, reason: 'white-list-domain-invalid' }
   if (DENIED.has(item.domain) || item.domain === 'other' || !ALLOWED.has(item.domain)) return { ok: false, reason: 'white-list-domain-denied' }
+  // L1 显式 proposal_kind：仅 ops 可自动；feature 拒；缺失/未知/非法=unrecognized（对齐 l3-auto.ts:297-300）
+  if (item.proposal_kind === undefined || item.proposal_kind === '') return { ok: false, reason: 'proposal-kind-unrecognized' }
+  if (item.proposal_kind === 'feature') return { ok: false, reason: 'proposal-kind-feature' }
+  if (item.proposal_kind !== 'ops') return { ok: false, reason: 'proposal-kind-unrecognized' }
   if (item.status !== 'collected') return { ok: false, reason: 'not-collected' }
   if (item.priority !== 'P2') return { ok: false, reason: 'not-p2' }
   if (item.risk_level === undefined) return { ok: false, reason: 'risk-missing' }
