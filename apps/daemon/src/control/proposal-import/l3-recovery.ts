@@ -105,36 +105,69 @@ export async function recoverAutoPending(
     return { ok: false, reason: 'pending-ticket-not-found' }
   }
   let updated: AutoPending = { ...pending }
-  if (!updated.index_written) {
-    const idKey = autoIdKey(pid)
-    let existingSeen: string | null = null
-    let existingId: string | null = null
-    try {
-      if (pending.dedupe_key !== undefined) existingSeen = deps.store.kvGet(autoSeenKey(pending.dedupe_key))
-      existingId = deps.store.kvGet(idKey)
-    } catch (err) {
-      alert('index-read-failed', `proposal=${pid} err=${sanitizeAutoError(err, dirs)}`)
-      return { ok: false, reason: 'index-read-failed' }
+  const idKey = autoIdKey(pid)
+  let existingSeen: string | null = null
+  let existingId: string | null = null
+  try {
+    if (pending.dedupe_key !== undefined) existingSeen = deps.store.kvGet(autoSeenKey(pending.dedupe_key))
+    existingId = deps.store.kvGet(idKey)
+  } catch (err) {
+    alert('index-read-failed', `proposal=${pid} err=${sanitizeAutoError(err, dirs)}`)
+    return { ok: false, reason: 'index-read-failed' }
+  }
+  const seenMissing = existingSeen === null || existingSeen === ''
+  const idMissing = existingId === null || existingId === ''
+  if (seenMissing || idMissing) {
+    if (seenMissing && pending.dedupe_key === undefined) {
+      alert('pending-metadata-missing', `proposal=${pid}`)
+      return { ok: false, reason: 'pending-metadata-missing' }
     }
-    if ((existingSeen === null || existingSeen === '') && (existingId === null || existingId === '')) {
+    let value: string
+    if (!seenMissing && existingSeen !== null) {
+      value = existingSeen
+    } else if (!idMissing && existingId !== null) {
+      value = existingId
+    } else {
       if (pending.dedupe_key === undefined || pending.triage_ref === undefined || pending.domain === undefined || pending.mode === undefined) {
         alert('pending-metadata-missing', `proposal=${pid}`)
         return { ok: false, reason: 'pending-metadata-missing' }
       }
-      const value = buildAutoIndexValue({
+      value = buildAutoIndexValue({
         proposal_id: pid, dedupe_key: pending.dedupe_key, triage_ref: pending.triage_ref,
         priority: 'P2', risk_level: 'low', domain: pending.domain, issue_id: pending.issue_id,
         decided_at: pending.decided_at ?? nowIso, mode: pending.mode, auto_day: pending.auto_day,
         created_day: pending.created_day, content_hash: pending.content_hash,
       })
-      try {
-        deps.store.kvSet(autoSeenKey(pending.dedupe_key), value)
-        deps.store.kvSet(idKey, value)
-      } catch (err) {
+    }
+    let writeFailed = false
+    if (seenMissing && pending.dedupe_key !== undefined) {
+      try { deps.store.kvSet(autoSeenKey(pending.dedupe_key), value) } catch (err) {
         alert('index-write-failed', `proposal=${pid} err=${sanitizeAutoError(err, dirs)}`)
-        return { ok: false, reason: 'index-write-failed' }
+        writeFailed = true
       }
     }
+    if (idMissing) {
+      try { deps.store.kvSet(idKey, value) } catch (err) {
+        alert('index-write-failed', `proposal=${pid} err=${sanitizeAutoError(err, dirs)}`)
+        writeFailed = true
+      }
+    }
+    if (writeFailed) return { ok: false, reason: 'index-write-failed' }
+  }
+  let verifySeen: string | null = null
+  let verifyId: string | null = null
+  try {
+    if (pending.dedupe_key !== undefined) verifySeen = deps.store.kvGet(autoSeenKey(pending.dedupe_key))
+    verifyId = deps.store.kvGet(idKey)
+  } catch (err) {
+    alert('index-read-failed', `proposal=${pid} err=${sanitizeAutoError(err, dirs)}`)
+    return { ok: false, reason: 'index-read-failed' }
+  }
+  if (pending.dedupe_key === undefined || verifySeen === null || verifySeen === '' || verifyId === null || verifyId === '') {
+    alert('index-incomplete', `proposal=${pid}`)
+    return { ok: false, reason: 'index-incomplete' }
+  }
+  if (updated.index_written !== true) {
     updated = { ...updated, index_written: true }
     try { deps.store.kvSet(pendingKey, JSON.stringify(updated)) } catch (err) {
       alert('pending-write-failed', `proposal=${pid} err=${sanitizeAutoError(err, dirs)}`)

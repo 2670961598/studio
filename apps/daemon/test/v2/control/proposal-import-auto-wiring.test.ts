@@ -12,12 +12,13 @@ import {
   PROPOSAL_AUTO_HOLD_KV_KEY,
   PROPOSAL_AUTO_PENDING_PREFIX,
   PROPOSAL_KILL_KV_KEY,
+  createProposalAutoFace,
   dayDiff,
   localDate,
   sha256HexText,
 } from '../../../src/control/proposal-import/index.ts'
 import {
-  DEFAULT_PID, cleanupAutoTmp, makeAutoFixture, makeItem, makeL0,
+  DEFAULT_DEDUPE, DEFAULT_PID, cleanupAutoTmp, makeAutoFixture, makeItem, makeL0,
 } from './proposal-auto-fixture.ts'
 
 afterAll(() => cleanupAutoTmp())
@@ -162,8 +163,7 @@ describe('L3 strict/文件安全/settle/grace（AC-08/11/12）', () => {
     cases.push([linked, 'triage-path-escape'])
     for (const [f, reason] of cases) {
       const out = await f.face.check()
-      expect(out.kind, reason).toBe('blocked')
-      expect(out.reason, reason).toBe(reason)
+      expect(out).toMatchObject({ kind: 'blocked', reason })
       expect(f.created.length).toBe(0)
       expect(f.alerts().length).toBeGreaterThan(0)
       expect(f.kv.get('proposal.auto.run.2026-12-22')).toContain('blocked')
@@ -303,6 +303,93 @@ describe('L3 kill/hold/并发/平台失败/失败恢复（AC-14/17/18/20/23）',
     expect(f.events.length).toBe(1)
     expect(f.events[0]?.actor).toBe('daemon:auto-l3')
     expect(f.kv.has(`${PROPOSAL_AUTO_PENDING_PREFIX}${DEFAULT_PID}`)).toBe(false)
+  })
+
+  it('M2 pending 恢复失败按 attempt 计数，3 次 retry-exhausted+ALERT 计入 done 且不阻塞后续项（重启持久化）', async () => {
+    const ghostPid = 'PROP-20261221-01'
+    const pendingKey = `${PROPOSAL_AUTO_PENDING_PREFIX}${ghostPid}`
+    const pending = {
+      issue_id: 'T-GHOST', index_written: false, patrol_written: false, auto_day: '2026-12-21', created_day: '2026-12-21',
+      content_hash: 'e'.repeat(64), dedupe_key: 'd'.repeat(64), triage_ref: 'reports/proposals/triage-2026-12-21.json',
+      domain: 'docs', mode: 'canary', decided_at: '2026-12-21T00:00:00Z',
+    }
+    const f = makeAutoFixture({ mode: 'canary', kv: { [pendingKey]: JSON.stringify(pending) } })
+    const attemptKey = `proposal.auto.attempt.${ghostPid}`
+    expect((await f.face.check()).kind).toBe('failed')
+    expect(JSON.parse(f.kv.get(attemptKey) ?? 'null')).toMatchObject({ auto_day: '2026-12-21', attempts: 1 })
+    const restarted = createProposalAutoFace(f.deps)
+    expect((await restarted.check()).kind).toBe('failed')
+    expect(JSON.parse(f.kv.get(attemptKey) ?? 'null')).toMatchObject({ attempts: 2 })
+    const third = await restarted.check()
+    expect(third).toMatchObject({ kind: 'done', date: '2026-12-22', created: 1, skipped: 1 })
+    expect(JSON.parse(f.kv.get(attemptKey) ?? 'null')).toMatchObject({ attempts: 3 })
+    expect(f.kv.has(pendingKey)).toBe(false)
+    expect(f.alerts().some((l) => l.includes('retry-exhausted'))).toBe(true)
+    const res = JSON.parse(readFileSync(path.join(f.rootDir, 'control', 'proposal-auto-2026-12-22.result.json'), 'utf8')) as { skipped: Array<{ proposal_id: string; reason: string }>; alerts: string[] }
+    expect(res.skipped).toContainEqual({ proposal_id: ghostPid, reason: 'retry-exhausted' })
+    expect(res.alerts).toContain('retry-exhausted')
+    expect(f.created.length).toBe(1)
+    expect(f.kv.get('proposal.auto.run.2026-12-22')).toContain('done')
+    expect(await restarted.check()).toMatchObject({ kind: 'noop', reason: 'done' })
+    expect(f.created.length).toBe(1)
+  })
+
+  it('M3 索引部分写失败（缺 id 键）：恢复幂等补写不覆盖已存在 seen，canary=1 不超帽', async () => {
+    let fail = true
+    const f = makeAutoFixture({
+      mode: 'canary',
+      items: [makeItem(), makeItem({ proposal_id: 'PROP-20261222-02', dedupe_key: 'b'.repeat(64), title: '第二项' })],
+      l0Records: [makeL0(), makeL0({ proposal_id: 'PROP-20261222-02', dedupe_key: 'b'.repeat(64), title: '第二项' })],
+      kvSetThrows: (key) => fail && key === `proposal.${DEFAULT_PID}`,
+    })
+    expect((await f.face.check()).kind).toBe('failed')
+    expect(f.created.length).toBe(1)
+    const seenKey = `proposal.seen.${'a'.repeat(64)}`
+    const seenBefore = f.kv.get(seenKey)
+    expect(seenBefore).toBeTruthy()
+    expect(f.kv.has(`proposal.${DEFAULT_PID}`)).toBe(false)
+    expect(f.kv.has(`${PROPOSAL_AUTO_PENDING_PREFIX}${DEFAULT_PID}`)).toBe(true)
+    fail = false
+    expect(await f.face.check()).toMatchObject({ kind: 'done', created: 0, skipped: 2 })
+    expect(f.created.length).toBe(1)
+    expect(f.issues.length).toBe(1)
+    expect(f.kv.get(`proposal.${DEFAULT_PID}`)).toBe(seenBefore)
+    expect(f.kv.get(seenKey)).toBe(seenBefore)
+    expect(f.kv.has(`${PROPOSAL_AUTO_PENDING_PREFIX}${DEFAULT_PID}`)).toBe(false)
+    const res = JSON.parse(readFileSync(path.join(f.rootDir, 'control', 'proposal-auto-2026-12-22.result.json'), 'utf8')) as { skipped: Array<{ proposal_id: string; reason: string }> }
+    expect(res.skipped).toContainEqual({ proposal_id: 'PROP-20261222-02', reason: 'auto-daily-cap' })
+  })
+
+  it('M3 索引部分写失败（缺 seen 键）：恢复补写 seen 且不覆盖已有 id 索引', async () => {
+    const existingValue = JSON.stringify({
+      state: 'ticket-created', issue_id: 'T-EX', proposal_id: DEFAULT_PID, dedupe_key: DEFAULT_DEDUPE,
+      created_by: 'l3-auto', actor: 'daemon:auto-l3', auto_day: '2026-12-22', created_day: '2026-12-22',
+    })
+    const pending = {
+      issue_id: 'T-EX', index_written: false, patrol_written: false, auto_day: '2026-12-22', created_day: '2026-12-22',
+      content_hash: 'e'.repeat(64), dedupe_key: DEFAULT_DEDUPE, triage_ref: 'reports/proposals/triage-2026-12-22.json',
+      domain: 'docs', mode: 'canary', decided_at: '2026-12-22T00:00:00Z',
+    }
+    const issue = {
+      id: 'T-EX', title: 'x', state: '新单', type: 'task', updated: new Date(Date.parse('2026-12-22T15:30:00Z')).toISOString(),
+      description: `- proposal_id: ${DEFAULT_PID}\n`,
+    }
+    let fail = true
+    const f = makeAutoFixture({
+      mode: 'canary', listIssues: [issue],
+      kv: {
+        [`proposal.${DEFAULT_PID}`]: existingValue,
+        [`${PROPOSAL_AUTO_PENDING_PREFIX}${DEFAULT_PID}`]: JSON.stringify(pending),
+      },
+      kvSetThrows: (key) => fail && key === `proposal.seen.${DEFAULT_DEDUPE}`,
+    })
+    expect((await f.face.check()).kind).toBe('failed')
+    fail = false
+    expect(await f.face.check()).toMatchObject({ kind: 'done', created: 0, skipped: 1 })
+    expect(f.kv.get(`proposal.${DEFAULT_PID}`)).toBe(existingValue)
+    expect(f.kv.get(`proposal.seen.${DEFAULT_DEDUPE}`)).toBe(existingValue)
+    expect(f.kv.has(`${PROPOSAL_AUTO_PENDING_PREFIX}${DEFAULT_PID}`)).toBe(false)
+    expect(f.created.length).toBe(0)
   })
 
   it('网关建单失败：不写索引不落 PATROL；重试 3 次后 retry-exhausted 计入 done+告警', async () => {

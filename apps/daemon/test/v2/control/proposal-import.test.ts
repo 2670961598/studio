@@ -148,7 +148,7 @@ function makeFixture(over: CaseOver = {}) {
     return {
       id: `T-${created.length}`, title: input.title, state: input.initialState ?? '新单',
       ...(input.description !== undefined ? { description: input.description } : {}),
-      type: input.type, updated: new Date(NOW).toISOString(),
+      type: input.type ?? 'task', updated: new Date(NOW).toISOString(),
     }
   }
   const platform = {
@@ -164,7 +164,7 @@ function makeFixture(over: CaseOver = {}) {
     appendEvent: (rec) => { events.push(rec) },
     listProposalEntries: () => [...kv.entries()].map(([key, value]) => ({ key, value })),
   }
-  const keys = over.keys ?? [{ keyId: KEY_ID, secret: SECRET, actor: ACTOR, role }]
+  const keys: readonly ProposalApprovalKey[] = over.keys ?? [{ keyId: KEY_ID, secret: SECRET, actor: ACTOR, role: role === 'lead' ? 'lead' : 'producer' }]
   const switches: ProposalImportSwitches = {
     programEnabled: true, l2: true, importEnabled: true, proposalAutoCreate: 'false',
     ...over.switches,

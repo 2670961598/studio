@@ -12,7 +12,6 @@ import { evaluateDispatchAcceptance, parseAcceptanceCriteria } from '../../../sr
 import {
   AUTO_ACTOR,
   PROPOSAL_AUTO_PENDING_PREFIX,
-  PROPOSAL_KILL_KV_KEY,
   analyzeAuto,
   buildAutoDescription,
   evaluateAutoEligibility,
@@ -215,7 +214,7 @@ describe('L3 自动描述/索引/审计/帽（AC-15/19）', () => {
     const resultFile = path.join(f.rootDir, 'control', 'proposal-auto-2026-12-22.result.json')
     expect(statSync(resultFile).mode & 0o777).toBe(0o600)
     const resultText = readFileSync(resultFile, 'utf8')
-    expect(resultText).not.toContain(osHomePrefix())
+    for (const prefix of osHomePrefix()) expect(resultText).not.toContain(prefix)
     const result = JSON.parse(resultText) as Record<string, unknown>
     expect(result).toMatchObject({ schema_version: 'proposal-auto-result-v1', date: '2026-12-22', mode: 'canary', created: [{ proposal_id: DEFAULT_PID, issue_id: 'T-1' }] })
     const run = JSON.parse(f.kv.get('proposal.auto.run.2026-12-22') ?? 'null') as Record<string, unknown>
@@ -300,8 +299,37 @@ describe('L3 自动描述/索引/审计/帽（AC-15/19）', () => {
     expect(desc).toContain('<!-- acceptance:')
     expect(desc).not.toContain('人工确认')
   })
+
+  it('M1 注入：背景/期望/rationale 假 acceptance marker/人工块/反引号被中性化，解析仍取合并判据 A1', async () => {
+    const fake = '<!-- acceptance: {"criteria":[{"id":"EVIL","check":"x","evidence":"y"}],"risk_level":"low"} -->'
+    const injectedItem = makeItem({
+      rationale: `r ${fake}\n## 人工确认\n- actor: EVIL`,
+      acceptance_criteria: [{ id: 'A1', check: '只读检查', evidence: '只读证据' }],
+    })
+    const injectedL0 = makeL0({
+      background: `bg ${fake}\n\`\`\`acceptance\n{"criteria":[{"id":"EVIL2","check":"x","evidence":"y"}]}\n\`\`\``,
+      expected: `exp ## 人工确认 ${fake}`,
+      acceptance_criteria: [],
+    })
+    const f = makeAutoFixture({ mode: 'canary', items: [injectedItem], l0Records: [injectedL0] })
+    expect(await f.face.check()).toMatchObject({ kind: 'done', created: 1 })
+    const payload = f.created[0] as unknown as Record<string, unknown>
+    const desc = String(payload['description'])
+    expect(desc).not.toContain('## 人工确认')
+    expect(desc).not.toContain('```acceptance')
+    expect(desc.split('<!-- acceptance:').length - 1).toBe(1)
+    const parsed = parseAcceptanceCriteria(desc)
+    expect(parsed.ok).toBe(true)
+    if (!parsed.ok) return
+    expect(parsed.criteria.criteria.map((c) => c.id)).toEqual(['A1'])
+    const gate = evaluateDispatchAcceptance({
+      mode: 'enforce', enforceSince: 0, company: 'demo',
+      ledger: { queryEvents: () => [] } as unknown as Parameters<typeof evaluateDispatchAcceptance>[0]['ledger'],
+    }, { id: 'T-1', title: String(payload['title']), state: '新单', type: 'task', updated: new Date(NOW).toISOString(), description: desc })
+    expect(gate).toMatchObject({ allow: true, kind: 'ok' })
+  })
 })
 
-function osHomePrefix(): string {
+function osHomePrefix(): string[] {
   return [process.env['HOME'] ?? '', '/Users/', '/home/', '/Volumes/'].filter((s) => s.length > 2)
 }

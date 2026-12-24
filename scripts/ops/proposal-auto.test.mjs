@@ -97,6 +97,71 @@ test('monitor collectMetrics：L3 建单/auto_day/pending/skip 原因/帽触发/
   assert.equal(m.recentResults.length, 1)
 })
 
+test('M5 dry-run 日帽：canary=1 两项仅 1 个 wouldCreate 第 2 项 auto-daily-cap；on=3 放行；pending 占帽', () => {
+  const dir = tmp()
+  const date = '2026-12-22'
+  const mk = (n) => ({
+    proposal_id: `PROP-20261222-0${n}`, title: `样本${n}`, priority: 'P2', risk_level: 'low',
+    source_report: 'reports/proposals/plan.md', dedupe_key: String(n).repeat(64), source_role: 'PLN',
+    status: 'collected', verdict: 'adopt', rationale: 'x', domain: 'docs',
+    mechanical: { schema_ok: true, acceptance_complete: true, forced_verdict: null, risk_keyword_flags: [] },
+    acceptance_criteria: [{ id: 'A1', check: '只读检查', evidence: '只读输出' }],
+  })
+  const l0 = (n) => ({
+    proposal_id: `PROP-20261222-0${n}`, title: `样本${n}`, background: 'b', expected: 'e', acceptance_criteria: [],
+    priority: 'P2', risk_level: 'low', source_report: 'reports/proposals/plan.md', dedupe_key: String(n).repeat(64),
+    source_role: 'PLN', status: 'collected',
+  })
+  const triagePath = path.join(dir, `triage-${date}.json`)
+  const l0Path = path.join(dir, `l0-${date}.jsonl`)
+  writeFileSync(triagePath, JSON.stringify({ schema_version: 'proposal-review-v1', date, mode: 'observe', killSwitch: false, items: [mk(1), mk(2)] }))
+  writeFileSync(l0Path, `${JSON.stringify(l0(1))}\n${JSON.stringify(l0(2))}\n`)
+  const canary = spawnSync(process.execPath, [DRY, '--triage', triagePath, '--l0', l0Path, '--mode', 'canary', '--now', '2026-12-22T15:30:00Z'], { encoding: 'utf8' })
+  assert.equal(canary.status, 0)
+  const co = JSON.parse(canary.stdout)
+  assert.equal(co.wouldCreate.length, 1)
+  assert.ok(co.skipped.some((s) => s.proposal_id === 'PROP-20261222-02' && s.reason === 'auto-daily-cap'))
+  const on = spawnSync(process.execPath, [DRY, '--triage', triagePath, '--l0', l0Path, '--mode', 'on', '--now', '2026-12-22T15:30:00Z'], { encoding: 'utf8' })
+  assert.equal(on.status, 0)
+  assert.equal(JSON.parse(on.stdout).wouldCreate.length, 2)
+  const seenPath = path.join(dir, 'seen.json')
+  writeFileSync(seenPath, JSON.stringify({
+    'proposal.auto.pending.PROP-20261222-09': JSON.stringify({ issue_id: 'T-9', auto_day: date, created_day: date }),
+  }))
+  const capped = spawnSync(process.execPath, [DRY, '--triage', triagePath, '--l0', l0Path, '--mode', 'canary', '--seen', seenPath, '--now', '2026-12-22T15:30:00Z'], { encoding: 'utf8' })
+  assert.equal(capped.status, 0)
+  const capOut = JSON.parse(capped.stdout)
+  assert.equal(capOut.wouldCreate.length, 0)
+  assert.ok(capOut.skipped.every((s) => s.reason === 'auto-daily-cap'))
+})
+
+test('M6 monitor：重复非零（结果 skip + 索引对账），blocked 与 failed 互斥，retry/写失败单列', () => {
+  const entries = [
+    { key: 'proposal.PROP-20261222-01', value: JSON.stringify({ proposal_id: 'PROP-20261222-01', created_by: 'l3-auto', created_day: '2026-12-22', auto_day: '2026-12-22', issue_id: 'T-DUP' }) },
+    { key: 'proposal.PROP-20261222-02', value: JSON.stringify({ proposal_id: 'PROP-20261222-02', created_by: 'l3-auto', created_day: '2026-12-22', auto_day: '2026-12-22', issue_id: 'T-DUP' }) },
+  ]
+  const results = [
+    { date: '2026-12-22', mode: 'canary', blocked: true, reason: 'triage-invalid-json', created: [], skipped: [], alerts: ['triage-invalid-json'] },
+    {
+      date: '2026-12-23', mode: 'canary', blocked: false, reason: 'index-write-failed', created: [],
+      skipped: [{ reason: 'already-created' }, { reason: 'already-indexed' }, { reason: 'retry-exhausted' }],
+      alerts: ['index-write-failed', 'retry-exhausted'],
+    },
+  ]
+  const m = collectMetrics({ entries, results, killRaw: null, holdRaw: null })
+  assert.equal(m.duplicates, 3)
+  assert.equal(m.blocked, 1)
+  assert.equal(m.failed, 1)
+  assert.equal(m.retryExhausted, 1)
+  assert.equal(m.indexWriteFailures, 1)
+  const onlyBlocked = collectMetrics({
+    entries: [], results: [{ date: '2026-12-24', blocked: true, reason: 'triage-bad', skipped: [], alerts: [] }], killRaw: null, holdRaw: null,
+  })
+  assert.equal(onlyBlocked.blocked, 1)
+  assert.equal(onlyBlocked.failed, 0)
+  assert.equal(onlyBlocked.duplicates, 0)
+})
+
 test('monitor CLI 只读运行 exit=0 且输出无宿主路径', () => {
   const dir = tmp()
   const resultsDir = path.join(dir, 'control')

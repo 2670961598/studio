@@ -40,37 +40,57 @@ function parseArgs(argv) {
   return o
 }
 
+function parseInner(v) {
+  if (typeof v !== 'string') return v && typeof v === 'object' ? v : null
+  try { return JSON.parse(v) } catch { return null }
+}
+
 function loadSeen(file) {
-  if (file === null) return new Set()
+  const state = { indexed: new Set(), created: [] }
+  if (file === null) return state
   const raw = readFileSync(file, 'utf8')
-  const out = new Set()
+  const addCreated = (pid, o, fromPending) => {
+    if (typeof pid !== 'string' || !PROP_RE.test(pid)) return
+    if (!fromPending && o !== null && typeof o === 'object' && o.created_by !== undefined && o.created_by !== 'l3-auto') return
+    state.created.push({
+      proposal_id: pid,
+      dedupe_key: o && typeof o === 'object' && typeof o.dedupe_key === 'string' ? o.dedupe_key : null,
+      auto_day: o && typeof o === 'object' && typeof o.auto_day === 'string' ? o.auto_day : null,
+      created_day: o && typeof o === 'object' && typeof o.created_day === 'string' ? o.created_day : null,
+    })
+  }
+  const addIndexed = (o) => {
+    if (o === null || typeof o !== 'object') return
+    if (typeof o.dedupe_key === 'string') state.indexed.add(`proposal.seen.${o.dedupe_key}`)
+    if (typeof o.proposal_id === 'string' && PROP_RE.test(o.proposal_id)) state.indexed.add(`proposal.${o.proposal_id}`)
+  }
   const addObj = (obj) => {
     for (const [k, v] of Object.entries(obj)) {
-      if (k.startsWith('proposal.seen.') || k.startsWith('proposal.PROP-') || k.startsWith('proposal.auto.pending.')) out.add(k)
-      if (typeof v === 'string') {
-        if (PROP_RE.test(k)) out.add(`proposal.${k}`)
-        try {
-          const inner = JSON.parse(v)
-          if (inner && typeof inner === 'object') {
-            if (typeof inner.dedupe_key === 'string') out.add(`proposal.seen.${inner.dedupe_key}`)
-            if (typeof inner.proposal_id === 'string') out.add(`proposal.${inner.proposal_id}`)
-          }
-        } catch { /* ignore non-json */ }
+      if (typeof k !== 'string') continue
+      if (PROP_RE.test(k)) state.indexed.add(`proposal.${k}`)
+      if (k.startsWith('proposal.seen.') || k.startsWith('proposal.PROP-') || k.startsWith('proposal.auto.pending.')) state.indexed.add(k)
+      const inner = parseInner(v)
+      if (k.startsWith('proposal.auto.pending.')) {
+        if (inner !== null) addCreated(k.slice('proposal.auto.pending.'.length), inner, true)
+        continue
       }
+      if (k.startsWith('proposal.PROP-') && inner !== null && typeof inner === 'object' && inner.created_by === 'l3-auto') {
+        addCreated(typeof inner.proposal_id === 'string' ? inner.proposal_id : k.slice('proposal.'.length), inner, false)
+      }
+      addIndexed(inner)
     }
   }
   const parsed = JSON.parse(raw)
   if (Array.isArray(parsed)) {
     for (const item of parsed) {
-      if (typeof item === 'string') out.add(item)
+      if (typeof item === 'string') state.indexed.add(item)
       else if (item && typeof item === 'object') {
-        const obj = item
-        if (typeof obj.proposal_id === 'string') out.add(`proposal.${obj.proposal_id}`)
-        if (typeof obj.dedupe_key === 'string') out.add(`proposal.seen.${obj.dedupe_key}`)
+        addIndexed(item)
+        if (item.created_by === 'l3-auto' && typeof item.proposal_id === 'string') addCreated(item.proposal_id, item, false)
       }
     }
   } else if (parsed && typeof parsed === 'object') addObj(parsed)
-  return out
+  return state
 }
 
 function parseL0(text) {
@@ -156,9 +176,18 @@ function main() {
     console.log(JSON.stringify({ schema_version: 'proposal-auto-dry-run-v1', dryRun: true, mode: opts.mode, date, wouldCreate: [], skipped: [], blocked: true, reason: l0.reason, alerts: [l0.reason] }, null, 2))
     process.exit(0)
   }
-  let seen = new Set()
-  try { seen = opts.seen === null ? new Set() : loadSeen(opts.seen) } catch { console.error('seen 读取失败'); process.exit(1) }
+  let seenState
+  try { seenState = loadSeen(opts.seen) } catch { console.error('seen 读取失败'); process.exit(1) }
+  const seen = seenState.indexed
   const killed = process.env.PROPOSAL_KILL !== undefined && process.env.PROPOSAL_KILL !== '' && process.env.PROPOSAL_KILL !== '0' && process.env.PROPOSAL_KILL !== 'false'
+  const cap = opts.mode === 'canary' ? 1 : 3
+  const today = now === null ? null : new Date(now).toISOString().slice(0, 10)
+  const todayIds = new Set()
+  const autoDayIds = new Set()
+  for (const c of seenState.created) {
+    if (c.auto_day === date) autoDayIds.add(c.proposal_id)
+    if (today !== null && c.created_day === today) todayIds.add(c.proposal_id)
+  }
   const wouldCreate = []
   const skipped = []
   const items = Array.isArray(triage.items) ? triage.items : []
@@ -172,7 +201,12 @@ function main() {
     if (killed) { skipped.push({ proposal_id: pid, reason: 'killed' }); continue }
     const r = eligibility(item, l0.byId.get(pid), seen)
     if (!r.ok) skipped.push({ proposal_id: pid, reason: r.reason })
-    else wouldCreate.push({ proposal_id: pid, dedupe_key: item.dedupe_key, domain: item.domain, priority: 'P2', risk_level: 'low' })
+    else if (todayIds.size >= cap || autoDayIds.size >= cap) skipped.push({ proposal_id: pid, reason: 'auto-daily-cap' })
+    else {
+      wouldCreate.push({ proposal_id: pid, dedupe_key: item.dedupe_key, domain: item.domain, priority: 'P2', risk_level: 'low' })
+      autoDayIds.add(pid)
+      todayIds.add(pid)
+    }
   }
   const out = {
     schema_version: 'proposal-auto-dry-run-v1',

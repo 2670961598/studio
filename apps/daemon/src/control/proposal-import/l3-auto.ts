@@ -339,6 +339,15 @@ export interface AutoCandidate {
   reviewer: string | null
 }
 
+/** 嵌入的不可信文本不得伪造验收/人工块：转义 HTML/反引号并切断人工块标题 */
+function neutralizeEmbedded(value: string): string {
+  return value
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/`/g, '&#96;')
+    .replace(/人工确认/g, '人工\u200b确认')
+}
+
 function acceptanceMarker(merged: AcceptanceCriterion[]): string {
   const json = JSON.stringify({ criteria: merged, risk_level: 'low', verification_mode: 'code' })
     .replace(/</g, '\\u003c').replace(/>/g, '\\u003e')
@@ -359,9 +368,10 @@ export function buildAutoDescription(input: {
   const scores = isObj(triage.scores)
     ? Object.keys(triage.scores).sort().map((k) => {
       const s = (triage.scores as Record<string, unknown>)[k]
-      return isObj(s) ? `- ${k}: ${String(s['score'])}（${typeof s['reason'] === 'string' ? s['reason'].trim() : ''}）` : null
+      return isObj(s) ? `- ${k}: ${String(s['score'])}（${typeof s['reason'] === 'string' ? neutralizeEmbedded(s['reason'].trim()) : ''}）` : null
     }).filter((x): x is string => x !== null)
     : []
+  const reviewerText = reviewer === null ? '' : neutralizeEmbedded(reviewer)
   return [
     '## 提案',
     `- proposal_id: ${l0.proposal_id}`,
@@ -370,23 +380,23 @@ export function buildAutoDescription(input: {
     `- priority: ${triage.priority}`,
     '- risk_level: low',
     `- domain: ${candidate.domain}`,
-    `- triage: adopt${reviewer !== null ? `（reviewer: ${reviewer}）` : ''}${totalScore !== null ? ` total_score=${String(totalScore)}` : ''}`,
+    `- triage: adopt${reviewer !== null ? `（reviewer: ${reviewerText}）` : ''}${totalScore !== null ? ` total_score=${String(totalScore)}` : ''}`,
     '',
     '## 背景',
-    l0.background.trim(),
+    neutralizeEmbedded(l0.background.trim()),
     '',
     '## 期望',
-    l0.expected.trim(),
+    neutralizeEmbedded(l0.expected.trim()),
     '',
     '## 验收标准',
     '```json',
-    JSON.stringify(merged, null, 2),
+    JSON.stringify(merged, null, 2).replace(/</g, '\\u003c').replace(/>/g, '\\u003e'),
     '```',
     acceptanceMarker(merged),
     '',
     '## 评审摘要',
     '- verdict: adopt',
-    `- rationale: ${triage.rationale.trim()}`,
+    `- rationale: ${neutralizeEmbedded(triage.rationale.trim())}`,
     ...(scores.length > 0 ? ['### 评分', ...scores] : []),
     '',
     '## 自动建单（L3）',

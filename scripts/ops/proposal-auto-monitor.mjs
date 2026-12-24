@@ -25,6 +25,7 @@ export function collectMetrics({ entries, results, killRaw, holdRaw }) {
   const pending = []
   const byCreatedDay = {}
   const byAutoDay = {}
+  const indexRecords = []
   for (const e of entries) {
     const pm = PENDING_RE.exec(e.key)
     if (pm !== null && e.value !== '') {
@@ -42,18 +43,49 @@ export function collectMetrics({ entries, results, killRaw, holdRaw }) {
     try { o = JSON.parse(e.value) } catch { continue }
     if (!o || typeof o !== 'object' || o.created_by !== 'l3-auto') continue
     const pid = typeof o.proposal_id === 'string' ? o.proposal_id : m[1]
+    indexRecords.push({
+      pid,
+      issue_id: typeof o.issue_id === 'string' ? o.issue_id : null,
+      dedupe_key: typeof o.dedupe_key === 'string' ? o.dedupe_key : null,
+    })
     if (createdIds.has(pid) && createdIds.get(pid).source === 'index') continue
     createdIds.set(pid, { issue_id: o.issue_id ?? null, source: 'index' })
     if (typeof o.created_day === 'string') byCreatedDay[o.created_day] = (byCreatedDay[o.created_day] ?? 0) + 1
     if (typeof o.auto_day === 'string') byAutoDay[o.auto_day] = (byAutoDay[o.auto_day] ?? 0) + 1
   }
+  const duplicatePairs = new Set()
+  const addGroups = (keyOf) => {
+    const groups = new Map()
+    for (const rec of indexRecords) {
+      const k = keyOf(rec)
+      if (k === null || k === '') continue
+      const list = groups.get(k) ?? []
+      list.push(rec.pid)
+      groups.set(k, list)
+    }
+    for (const pids of groups.values()) {
+      const uniq = [...new Set(pids)]
+      for (let i = 0; i < uniq.length; i += 1) {
+        for (let j = i + 1; j < uniq.length; j += 1) {
+          const a = String(uniq[i])
+          const b = String(uniq[j])
+          duplicatePairs.add(a < b ? `${a}|${b}` : `${b}|${a}`)
+        }
+      }
+    }
+  }
+  addGroups((r) => r.issue_id)
+  addGroups((r) => r.dedupe_key)
   const skipReasons = {}
   const alerts = []
   const recentResults = []
   let blocked = 0
   let failed = 0
   let capHits = 0
-  let duplicates = 0
+  let retryExhausted = 0
+  let indexWriteFailures = 0
+  let patrolWriteFailures = 0
+  let duplicates = duplicatePairs.size
   for (const r of results) {
     const date = typeof r.date === 'string' ? r.date : null
     if (date !== null) {
@@ -66,14 +98,20 @@ export function collectMetrics({ entries, results, killRaw, holdRaw }) {
       })
     }
     if (r.blocked === true) blocked += 1
-    if (typeof r.reason === 'string' && r.reason !== 'stale-exceeds-maxlag') failed += 1
-    for (const a of Array.isArray(r.alerts) ? r.alerts : []) if (typeof a === 'string') alerts.push(a)
+    else if (typeof r.reason === 'string' && r.reason !== 'stale-exceeds-maxlag') failed += 1
+    for (const a of Array.isArray(r.alerts) ? r.alerts : []) {
+      if (typeof a !== 'string') continue
+      alerts.push(a)
+      if (a === 'index-write-failed') indexWriteFailures += 1
+      if (a === 'patrol-write-failed') patrolWriteFailures += 1
+    }
     for (const s of Array.isArray(r.skipped) ? r.skipped : []) {
       if (!s || typeof s.reason !== 'string') continue
       const key = s.reason
       skipReasons[key] = (skipReasons[key] ?? 0) + 1
       if (key === 'auto-daily-cap') capHits += 1
-      if (key === 'already-created' || key === 'already-indexed') duplicates += 0
+      if (key === 'retry-exhausted') retryExhausted += 1
+      if (key === 'already-created' || key === 'already-indexed' || key === 'duplicate-in-batch') duplicates += 1
     }
   }
   recentResults.sort((a, b) => String(b.date).localeCompare(String(a.date)))
@@ -91,6 +129,9 @@ export function collectMetrics({ entries, results, killRaw, holdRaw }) {
     blocked,
     failed,
     capHits,
+    retryExhausted,
+    indexWriteFailures,
+    patrolWriteFailures,
     duplicates,
     recentResults: recentResults.slice(0, 10),
   }

@@ -320,10 +320,13 @@ export function createProposalAutoFace(deps: ProposalAutoDeps): ProposalAutoFace
         return { kind: 'failed', date, reason }
       }
       // pending 先恢复：上一拍建单成功但索引/PATROL 未落账（先补写、不重复建单）
+      const created: ResultCreated[] = []
+      const skipped: ResultSkipped[] = []
+      const exhaustedPending = new Set<string>()
       let entries = listEntries()
       if (entries === null) {
         alert(alerts, 'index-list-unavailable', `day=${date}`)
-        return failStop([], [], 'index-list-unavailable')
+        return failStop(created, skipped, 'index-list-unavailable')
       }
       const pendingOnes = entries.filter((e) => e.key.startsWith('proposal.auto.pending.') && e.value !== '')
       for (const entry of pendingOnes) {
@@ -331,16 +334,28 @@ export function createProposalAutoFace(deps: ProposalAutoDeps): ProposalAutoFace
         const pending = parsePending(entry.value)
         if (pending === undefined) {
           alert(alerts, 'pending-corrupt', `proposal=${pid}`)
-          return failStop([], [], 'pending-corrupt')
+          return failStop(created, skipped, 'pending-corrupt')
         }
         const recovered = await recoverAutoPending(deps, entry.key, pending, pid, alerts, nowIso)
-        if (!recovered.ok) return failStop([], [], recovered.reason)
+        if (!recovered.ok) {
+          const attempts = updateAttempt(pid, pending.auto_day, recovered.reason)
+          if (attempts >= PROPOSAL_AUTO_MAX_ATTEMPTS) {
+            alert(alerts, 'retry-exhausted', `proposal=${pid}`)
+            skipped.push({ proposal_id: pid, reason: 'retry-exhausted' })
+            exhaustedPending.add(pid)
+            try { clearKv(deps.store, entry.key) } catch (err) {
+              alert(alerts, 'pending-clear-failed', `proposal=${pid} err=${errText(err)}`)
+            }
+            continue
+          }
+          return failStop(created, skipped, recovered.reason)
+        }
       }
       if (pendingOnes.length > 0) {
         entries = listEntries()
         if (entries === null) {
           alert(alerts, 'index-list-unavailable', `day=${date}`)
-          return failStop([], [], 'index-list-unavailable')
+          return failStop(created, skipped, 'index-list-unavailable')
         }
       }
 
@@ -356,8 +371,6 @@ export function createProposalAutoFace(deps: ProposalAutoDeps): ProposalAutoFace
         }
       } catch { /* L2 自身会拒绝坏请求；L3 不据此推断 */ }
 
-      const created: ResultCreated[] = []
-      const skipped: ResultSkipped[] = []
       const cap = effectiveAutoCap(autoMode, deps.autoDailyCap ?? 3)
       const skippedByCap = new Set<string>()
       const l2Handled = ctx.l2HandledIds ?? new Set<string>()
@@ -368,6 +381,7 @@ export function createProposalAutoFace(deps: ProposalAutoDeps): ProposalAutoFace
         const pid = item.proposal_id
         const skip = (reason: string): void => { skipped.push({ proposal_id: pid, reason }) }
         if (item.duplicateInBatch === true) { skip('duplicate-in-batch'); continue }
+        if (exhaustedPending.has(pid)) continue
         if (l2Handled.has(pid)) { skip('l2-handled'); continue }
         if (l2PendingIds.has(pid)) { skip('l2-pending'); continue }
         if (skippedByCap.has(pid)) { skip('auto-daily-cap'); continue }
@@ -376,7 +390,7 @@ export function createProposalAutoFace(deps: ProposalAutoDeps): ProposalAutoFace
         })()
         const prevAttempt = parseAttempt(attemptRaw)
         if (prevAttempt !== undefined && prevAttempt.auto_day === date && prevAttempt.attempts >= PROPOSAL_AUTO_MAX_ATTEMPTS) {
-          skip('retry-exhausted')
+          if (!exhaustedPending.has(pid)) skip('retry-exhausted')
           continue
         }
         const elig = evaluateAutoEligibility({ item, l0: parsedL0.l0.byId.get(pid), config: { domainAllowlist: deps.l3.domainAllowlist } })

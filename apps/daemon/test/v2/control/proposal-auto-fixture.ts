@@ -139,7 +139,7 @@ export function makeAutoFixture(over: AutoFixtureOver = {}) {
     const rec: IssueRecord = {
       id: `T-${created.length}`, title: input.title, state: input.initialState ?? '新单',
       ...(input.description !== undefined ? { description: input.description } : {}),
-      type: input.type, updated: new Date(now).toISOString(),
+      type: input.type ?? 'task', updated: new Date(now).toISOString(),
     }
     issues.push(rec)
     return rec
