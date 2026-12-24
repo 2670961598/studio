@@ -170,3 +170,9 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 生产：autoCreate=false、autoImplement=false、sourceHold 缺省 false；无 `proposal.auto.*`/`proposal.l4.*` 键；L2 正常；无自动动作。
 - L4 A 能力：仅 L3 来源 + ops + P2/low + 白名单 domain + 具名 assignee/合法 HMAC release 才放行；日帽 min(1,cap) 事务化；diff 越权闸接 merge 前后；自动降级 hold/ALERT；不自动合并/部署/审批/验收/关单；feature 永不自动。
 - 下一步：12-25 值守第 3/7 日 + 日批（P1 12-24-01、P2 12-24-02、P2 12-21-02）；12-25 triage 带 domain+proposal_kind；2058 A5 待下槽报告；12-30 A2→1899；2027-01-04/06 待批 S+L3 canary；L4 canary 在 L3 on 稳定 ≥4 周后；feature 试点再后。未用 agy。
+
+## 2026-12-24 14:55 收尾
+- L4 A 默认关部署 `c25aeaa4`（pid 80026；tag stable-2026-12-24c）；S/L3/A 全默认关；无自动键；L2 正常。
+- L3 canary 就绪清单落盘；修正 dry-run proposal_kind 不一致（7 tests）；12-25 triage prompt 已备（domain+kind）。
+- feature 试点方案 v2 delta 通过（B1-B4 关闭；feature 走 L2 立项+六步+独立 spike；不进 L3/L4；待拍板/backlog）。
+- 今日收尾：生产健康；12-25 值守/日批已备；目标转 blocked（等 12-25 事件 + 制作人关口：S+L3 canary、A/L4、feature 试点、坏单通道）；未用 agy。
