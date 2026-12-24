@@ -176,3 +176,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - L3 canary 就绪清单落盘；修正 dry-run proposal_kind 不一致（7 tests）；12-25 triage prompt 已备（domain+kind）。
 - feature 试点方案 v2 delta 通过（B1-B4 关闭；feature 走 L2 立项+六步+独立 spike；不进 L3/L4；待拍板/backlog）。
 - 今日收尾：生产健康；12-25 值守/日批已备；目标转 blocked（等 12-25 事件 + 制作人关口：S+L3 canary、A/L4、feature 试点、坏单通道）；未用 agy。
+
+## 2026-12-24 18:25 策划闭环提前开启（制作人全权委托）
+- 18:15 制作人「全部东西都由你决定，代签即可，尽快把策划这部分完全跑起来」→ 决定提前关口：18:24 in-flight=0 备份并重启；18:25:22 pid 54924 健康；`proposalSourceHold=true`、`proposalAutoCreate=canary`、`proposalAutoImplement=canary`；无 auto/l4 键；L2 正常。
+- 今日无合规 L3 候选（12-24 triage 无 domain/kind、P2 medium/pending）；12-25 09:00 报告 + triage（带字段）为首次候选窗口；Lead 代签 release；≤1/日。
+- 文档：`自由化-策划闭环提前开启-2026-12-24.md`、路线图 §九；回滚备份；未用 agy。
