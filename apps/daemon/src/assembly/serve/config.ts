@@ -48,6 +48,7 @@ import { coerceSignatureServeKey } from '../serveconfig/signature.ts'
 import { coerceAuthorityServeKey } from '../serveconfig/authority.ts'
 import { validateCompanySeatbeltWriteRoots } from '../serveconfig/seatbelt-roots.ts'
 import { coerceProposalL3Key, parseProposalAutoCreateMode } from '../serveconfig/proposal-l3.ts'
+import { coerceProposalL4Key } from '../serveconfig/proposal-l4.ts'
 import { DEFAULT_SERVE_CONFIG, type ServeConfig } from './config-types.ts'
 
 // 配置形状/缺省面拆至 config-types.ts（docs/20-§十五.三 600 行阈；拆后原文件余量 ≥50）；
@@ -403,6 +404,7 @@ function coerceServeConfig(raw: Record<string, string | number | boolean>): Serv
       default:
         // L3 配置（枚举/触发/白名单/时区；非法值 CONFIG_INVALID 拒启）
         if (coerceProposalL3Key(cfg, key, value)) break
+        if (coerceProposalL4Key(cfg, key, value)) break // 部件 S：仅 proposalSourceHold 裸 bool（缺省 false；坏值拒启）
         // 受权重启键组（studio-dev-504 S4；值域/交叉校验在 serveconfig/restart.ts）
         if (isRestartKey(key)) {
           coerceRestartServeKey(cfg, key, value, { str, num, bool })

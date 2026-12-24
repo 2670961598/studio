@@ -318,6 +318,21 @@
 - 现场证据：`docs/sentinel-logs/自由化-日批次-2026-12-23.md:1-14`、`自由化-日批次-2026-12-24.md:12-17`、`自由化-L2首单运行-2026-12-21.md:6-21`、`自由化-observe-日志.md:107-133`。
 - 复验依据：`docs/quality/proposal-import-l4.review.md` B1-B6/S1-S6。
 
+## 11. S 实现注记（部件 S · L3 来源 hold 闸）
+
+- **状态**：已实现部件 S（仅 S）；A 放行/白名单/日帽/release 不在本次范围。默认关部署，生产 yaml 未改、无 commit/push/部署/重启。
+- **开关与默认**：`proposalSourceHold` 为裸布尔（缺省/未配=`false`；`true` 生效）；字符串/数字/未知值 `CONFIG_INVALID/proposalSourceHold` 拒启（`assembly/serveconfig/proposal-l4.ts`，独立于 `proposalProgram.*`/`proposal.import.enabled`/`proposalAutoCreate`）。
+- **默认关零副作用**：`wireProposalSourceHoldFromServe` 在 `proposalSourceHold !== true` 时返回 `undefined`；engine 不注入 face → 不读 kv/不查 PATROL/不读描述/不写/不打日志。
+- **来源识别**（`control/proposal-import/l4-source-hold.ts`，拍内 `beginTick()` 只读一次）：
+  - L3 正向：`proposal.<PROP>`/`proposal.seen.*` 索引 `created_by='l3-auto'` 或 `actor='daemon:auto-l3'`；`proposal.auto.pending.<PROP>` 的 `issue_id`；公司 `PATROL`（`actor='daemon:auto-l3'` 且 note 含 `intent=proposal-auto-create`）；→ `provenance-l3`。
+  - 描述：`## 自动建单（L3）` 且无正向信号 → `provenance-suspect`；`## 人工确认` + L3 块/索引矛盾或索引自相矛盾 → `provenance-ambiguous`；含 `- proposal_id:` 或索引坏/未知来源且无法判定 L2 → `provenance-unknown`；`## 人工确认` 或无任何提案标记的普通单 → 放行（L2/普通单不误 hold）。
+  - 索引/PATROL 读取失败时仅对已确认 L3/疑似 L3/proposal_id 未知来源 fail-closed；普通单与带人工确认块的 L2 单不放行面不变。
+- **hold 语义**：`engine/tick/state-diff.ts` 在 `decideWorkCandidate` 之后、配额闸/泳道 acquire/`decidedActions.push` 之前拦截（`action.type==='dispatch'` 或派发前并发/断路/任职闸 hold），落本地决策 `code=L3_SOURCE_HOLD`（`tick-report/types.ts` 本地码，不加 core `DecisionCode`）；不占泳道、不占动作槽、不耗 attempt/intentKey、不写 DISPATCH/decision/`proposal.seen.*`、不自动 assign；已派发/在途单不进入该分支（不被回收/改态）。L2/普通单路径零改。
+- **观测与审计**：仅 hold 时首次写一条 `ESCALATE`（`actor='daemon:auto-l4'`，note 含 `code=L3_SOURCE_HOLD;reason=<reason>`；进程内+既有事件查询跨重启去重；写失败仍 hold）；`assembly/render/tick.ts` 的 `sourceHoldLinesOf` 按 `ticket|reason` 签名去重输出 `[serve] tick#N hold：<ticket> code=L3_SOURCE_HOLD reason=...`（同因持续不刷屏）。无 L3 单时零写/零日志。`proposal.kill`/`proposal.auto.hold`/`proposal.l4.hold` 置位不解除 S hold，不自动清。
+- **未实现/后续**：部件 A（`proposalAutoImplement`/白名单/diff/日帽/release）按本设计另单实现；`execute.ts` 自动选人在 S 下不可达（L3 单在 state-diff 已被 hold，无 dispatchQ/DISPATCH 事件），A 落地时仍按 §5.1/AC-L4-06 补显式前置。
+- **测试**：`apps/daemon/test/v2/control/proposal-import-source-hold.test.ts`（配置/零读取/来源识别/ESCALATE 去重/日志去重）、`proposal-source-hold-engine.test.ts`（L3 hold 无派发/无占槽/无 attempt/无 seen；L2 与普通单派发；重复拍稳定；已派发在途不回收；默认关 L3 行为不变）。
+- **启用序（不变）**：部署默认关并回归 L2/普通单 → 开 `proposalSourceHold=true`（无 L3 单零写）→ 满足 L3 前置并获准 → L3 canary/on → 按程序另批 L4。操作口径见 `proposal-import-l4-runbook.md`。
+
 ## 修订记录（B1-B6 去留）
 
 | 编号 | 去留 | 处理与落点 |

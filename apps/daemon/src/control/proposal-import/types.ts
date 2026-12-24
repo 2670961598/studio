@@ -52,6 +52,11 @@ export const PROPOSAL_AUTO_DOMAIN_TOKEN_RE = /^[a-z][a-z0-9-]{0,31}$/
 export const PROPOSAL_AUTO_DOMAIN_MAX = 32
 export const PROPOSAL_AUTO_MAX_ITEMS = 2000
 export const PROPOSAL_AUTO_MAX_ATTEMPTS = 3
+/** 部件 S（L3 来源 hold 闸）配置/审计常量（docs/quality/proposal-import-l4.md §4.1/§5.1） */
+export const PROPOSAL_SOURCE_HOLD_KEY = 'proposalSourceHold'
+export const PROPOSAL_L4_HOLD_KV_KEY = 'proposal.l4.hold'
+export const PROPOSAL_L4_ACTOR = 'daemon:auto-l4'
+export const L3_SOURCE_HOLD_CODE = 'L3_SOURCE_HOLD'
 
 /** L3 触发/白名单配置（docs/quality/proposal-import-l3.md §5） */
 export interface ProposalL3Config {

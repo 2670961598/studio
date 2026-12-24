@@ -186,3 +186,26 @@ export function holdQuotaLinesOf(report: TickReport, seen: Map<string, string>):
   for (const [ticket, signature] of current) seen.set(ticket, signature)
   return lines
 }
+
+/** 部件 S（L3 来源 hold）观测行；hold 无台账事件，此行=唯一逐拍观测面（签名去重） */
+export function renderSourceHold(seq: number, entry: TickDecisionEntry): string {
+  const reason = entry.sourceHoldReason ?? 'provenance-l3'
+  return `[serve] tick#${String(seq)} hold：${entry.ticket} code=L3_SOURCE_HOLD reason=${reason}（hold 无台账事件；此行=唯一逐拍观测面，签名去重）`
+}
+
+/** 一拍 S 来源 hold 观测行（签名=ticket|reason；同因持续不刷屏，消失即清 seen） */
+export function sourceHoldLinesOf(report: TickReport, seen: Map<string, string>): string[] {
+  const current = new Map<string, string>()
+  const lines: string[] = []
+  for (const entry of report.phases.stateDiff.decisions) {
+    if (entry.actionType !== 'hold' || entry.code !== 'L3_SOURCE_HOLD') continue
+    const signature = entry.sourceHoldReason ?? 'provenance-l3'
+    current.set(entry.ticket, signature)
+    if (seen.get(entry.ticket) !== signature) lines.push(renderSourceHold(report.seq, entry))
+  }
+  for (const ticket of [...seen.keys()]) {
+    if (!current.has(ticket)) seen.delete(ticket)
+  }
+  for (const [ticket, signature] of current) seen.set(ticket, signature)
+  return lines
+}

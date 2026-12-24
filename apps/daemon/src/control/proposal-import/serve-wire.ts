@@ -10,10 +10,14 @@ import type { Ledger } from '@studio-next/store'
 import { createProposalImportFace } from './consumer.ts'
 import { createProposalAutoFace } from './l3-trigger.ts'
 import { resolveProposalImportApprovalKeys } from './approval-keys.ts'
+import { createProposalSourceHold, type ProposalSourceHoldFace } from './l4-source-hold.ts'
 import { readControlSecure } from './proposal-auto-io.ts'
 import {
+  AUTO_ACTOR,
   PROPOSAL_AUTO_DEFAULT_ALLOWLIST,
   PROPOSAL_AUTO_MODES,
+  PROPOSAL_L4_ACTOR,
+  PROPOSAL_SOURCE_HOLD_KEY,
   type ProposalApprovalKey,
   type ProposalAutoFace,
   type ProposalImportFace,
@@ -223,5 +227,42 @@ export function wireProposalImportFromServe(p: {
     l3: c.proposalL3,
     autoDailyCap: c.proposalProgram.autoCreateDailyCap ?? 3,
     l2RequestFile: c.proposalImport.requestFile,
+  })
+}
+
+/** 部件 S：L3 来源 hold 闸装配（默认关零副作用；独立于 L2/L3/L4 业务开关） */
+export function wireProposalSourceHoldFromServe(p: {
+  config: { company: string; [PROPOSAL_SOURCE_HOLD_KEY]?: boolean }
+  ledger: Ledger
+  clock: () => number
+  makeId: (ts: number) => string
+  log?: (line: string) => void
+  writeMode?: { assertWritable(op: string): unknown; assertEventAllowed(name: string): void }
+}): ProposalSourceHoldFace | undefined {
+  if (p.config.proposalSourceHold !== true) return undefined
+  const store = ledgerStore(p.ledger)
+  return createProposalSourceHold({
+    enabled: true,
+    store,
+    company: p.config.company,
+    clock: p.clock,
+    makeId: p.makeId,
+    ...(p.log !== undefined ? { log: p.log } : {}),
+    ...(p.writeMode !== undefined ? { writeMode: p.writeMode } : {}),
+    listPatrolL3Issues: (): readonly string[] | null => {
+      try {
+        const rows = p.ledger.db
+          .prepare("SELECT DISTINCT issue FROM events WHERE company = ? AND event = 'PATROL' AND actor = ? AND note LIKE '%intent=proposal-auto-create%'")
+          .all(p.config.company, AUTO_ACTOR) as unknown as Array<Record<string, unknown>>
+        return rows.map((r) => r['issue']).filter((v): v is string => typeof v === 'string' && v !== '')
+      } catch { return null }
+    },
+    hasEscalate: (ticket, reason): boolean => {
+      try {
+        return p.ledger
+          .queryEvents({ company: p.config.company, issue: ticket })
+          .some((e) => e.event === 'ESCALATE' && e.actor === PROPOSAL_L4_ACTOR && typeof e.note === 'string' && e.note.includes('code=L3_SOURCE_HOLD') && e.note.includes(`reason=${reason}`))
+      } catch { return true }
+    },
   })
 }

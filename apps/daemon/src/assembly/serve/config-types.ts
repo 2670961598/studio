@@ -52,6 +52,8 @@ export interface ServeConfig extends HrServeConfig, RestartServeConfig, Signatur
   proposalImport: ProposalImportServeConfig
   /** L3 自动建单开关枚举（false|canary|on；缺省 'false'；bool true/未知值拒启） */
   proposalAutoCreate: ProposalAutoCreateMode
+  /** 部件 S：L3 来源 hold 闸（缺省 false=不装配零读取；仅裸 bool，坏值 CONFIG_INVALID 拒启） */
+  proposalSourceHold: boolean
   /** L3 触发/白名单配置（缺省关；仅 canary/on 且 L2 交叉闸开时读取） */
   proposalL3: ProposalL3ServeConfig
   /** 台账库路径（不存在则建库+migrate——store openLedger 语义） */
@@ -400,6 +402,7 @@ export const DEFAULT_SERVE_CONFIG: ServeConfig = {
   proposalProgram: { enabled: false, l2: false, autoCreateDailyCap: 3 },
   proposalImport: { enabled: false, p0DailyCap: 1, p1DailyCap: 2, requestFile: 'proposal-import.request.json', approvalsFile: 'proposal-import.approvals.json' },
   proposalAutoCreate: 'false',
+  proposalSourceHold: false,
   proposalL3: {
     trigger: 'posts', runAfter: '09:00', settleSeconds: 60, graceMinutes: 60, maxLagDays: 3,
     domainAllowlist: [...PROPOSAL_AUTO_DEFAULT_ALLOWLIST],

@@ -84,7 +84,7 @@ import { createCompanyApplySegment } from './company-apply.ts'
 import { createServeWriteMode, createServeWriteModeReconciler } from './write-mode/face.ts'
 import type { ServeRecordsOptions, ServeRuntime } from './runtime-types.ts'
 import type { ObjectRecordPositions } from '../../engine/records/object-wire.ts'
-import { wireProposalImportFromServe } from '../../control/proposal-import/index.ts'
+import { wireProposalImportFromServe, wireProposalSourceHoldFromServe } from '../../control/proposal-import/index.ts'
 export type { ServeRuntime }
 
 /** matrix 源 manifest（工厂注入面——daemon 不强依赖 @studio-next/matrix，22-§二） */
@@ -313,6 +313,7 @@ export function buildServeRuntime(
     }),
   )
   const proposalImport = wireProposalImportFromServe({ config, ledger, platform: enginePlatform, clock, makeId: makeUlid, log, ...(opts?.proposalImportApprovalKeys !== undefined ? { approvalKeys: opts.proposalImportApprovalKeys } : {}), people: () => companyState.snapshot.people, auditActor: identity.author, auditDeptFallback: identity.ctx.dept, writeMode })
+  const proposalSourceHold = wireProposalSourceHoldFromServe({ config, ledger, clock, makeId: makeUlid, log, writeMode })
   // 公司目录写面端口（studio-dev-541）：相位 7 尾只依赖端口；真装配在应用段/hotReload 就绪后赋值
   let companyWriteFace: CompanyWriteFace | undefined
   const companyWritePort: CompanyWriteFace = {
@@ -322,6 +323,7 @@ export function buildServeRuntime(
     ...(modelSources !== undefined ? { modelRouting: { sources: modelSources, rootDir: path.resolve(config.rootDir) } } : {}),
     platform: enginePlatform,
     writeMode,
+    ...(proposalSourceHold !== undefined ? { proposalSourceHold } : {}),
     reconcileWriteMode: createServeWriteModeReconciler({ ledger, platform: rawPlatform, ...(typeFlows !== undefined ? { flows: typeFlows } : {}) }),
     signature: identity.signature, // 署名三值注入（SEC-FC-06/SEC-SIG-01；studio-dev-529）
     ...(workerKeys !== undefined ? { workerKeys } : {}),

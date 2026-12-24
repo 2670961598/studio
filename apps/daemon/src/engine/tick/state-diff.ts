@@ -282,10 +282,25 @@ export async function stateDiffPhase(
         effectiveStallAfterMs(config.stallAfterMs, config.stallAfterMsByExecutor, inflight.get(ticket)?.executor ?? latestRecordOf(ticket)?.executor),
       attemptStartedAtOf: (ticket) => inflight.get(ticket)?.startedAt,
     }
+    const sourceHold = rt.deps.proposalSourceHold?.beginTick()
     for (const cand of orderedCandidates) {
       const decision = await decideWorkCandidate(workCandidateHost, cand)
       if (decision === undefined) continue
       const { ticket, issue, intentKey, action, personId } = decision
+      // 部件 S（L4 source hold）：L3 来源单在派发决策处本地 hold——不占泳道/动作槽/attempt、
+      // 不写 decision 事件/不写 proposal.seen.*；执行体从不到达（不触发自动选人）；L2/普通单不变。
+      const dispatchGateHold = action.type === 'hold' && (
+        action.code === 'HOLD_LANE_BUSY' || action.code === 'HOLD_PERSON_BUSY' || action.code === 'HOLD_TICK_LIMIT' ||
+        action.code === 'HOLD_INFLIGHT_LIMIT' || action.code === 'HOLD_BREAKER_OPEN' || action.code === 'HOLD_NOT_IN_SERVICE'
+      )
+      if ((action.type === 'dispatch' || dispatchGateHold) && sourceHold !== undefined) {
+        const verdict = sourceHold.check(issue)
+        if (verdict.hold) {
+          decisions.push({ ticket, intentKey, code: 'L3_SOURCE_HOLD', actionType: 'hold', state: issue.state, sourceHoldReason: verdict.reason })
+          if (verdict.escalate) ctx.mutations += 1
+          continue
+        }
+      }
       // 5a 回弹抑制（studio-dev-171，docs/18-§2.5；判定件=directive/wire.ts）：打回/
       // 拆单/搁置站立期不自动呈批，观测面落 WAIT_APPROVAL（决策码零增删）
       if (decision.reboundSuppressed) {

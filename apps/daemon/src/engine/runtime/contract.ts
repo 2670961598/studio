@@ -49,6 +49,18 @@ import type { WriteModeController } from '../fencing/write-mode.ts'
 
 // ————————————————————————— 依赖注入 —————————————————————————
 
+/** 部件 S 判定结果（结构同 control/proposal-import/l4-source-hold，避免 engine 反向 import control） */
+export type SourceHoldVerdict =
+  | { readonly hold: false }
+  | { readonly hold: true; readonly reason: string; readonly escalate: boolean }
+/** 部件 S 拍内面（每拍 beginTick 只读一次；check 仅为 L3 来源 fail-closed hold） */
+export interface ProposalSourceHoldTick {
+  check(issue: import('@studio-next/contract').IssueRecord): SourceHoldVerdict
+}
+export interface ProposalSourceHoldFace {
+  beginTick(): ProposalSourceHoldTick
+}
+
 /** 引擎依赖：全注入（platform 泳道的 @studio-next/localplatform 接入点=此处 FlowPlatform
  *  参数——v0 传 fake（src/engine/fakes.ts）；真 localfile/YouTrack 接线归 platform 泳道合龙） */
 export interface EngineDeps extends HarvestRecordingDeps {
@@ -173,6 +185,8 @@ export interface EngineDeps extends HarvestRecordingDeps {
   dispatchSelection?: DispatchSelectionDeps // studio-dev-620 执行器选择链（serve 恒注入；缺省=面关——仅测试直连引擎的兼容缝；NEG-RUN-05／GAP-V2-04 代偿）
   /** ARCH-02 I6：运行时写态控制器（宿主不可达切 read-only，阻断平台写/git push/已发生事件；缺省=面关兼容旧单测） */
   writeMode?: WriteModeController
+  /** 部件 S：L3 来源 hold 闸（缺省不注入=不装配零读取；proposalSourceHold=true 时由 serve 装配） */
+  proposalSourceHold?: ProposalSourceHoldFace
   /** ARCH-02 I6：宿主恢复后进入 takeover_reconcile 的对账回调（缺省=verifyEventsChain + platform.fields.schema） */
   reconcileWriteMode?: () => Promise<{ ok: boolean; detail: string }>
 }
