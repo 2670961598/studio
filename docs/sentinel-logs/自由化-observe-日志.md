@@ -192,3 +192,9 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 18:26 L3 canary 首次扫描 12-24：blocked `l0-l0-line-1-invalid-background`（公司 L0 副本旧版 background 空；L3 严格 fail-closed）；autoCreated=0；monitor blocked=1/ALERT；无自动动作；run key 12-24 不重试。
 - 已用当前 capture 覆盖公司 L0 并 dry-run 验证（wouldCreate=0，skip域缺失×2/not-adopt×1）；12-25 起每次 triage 后重新生成/校验 L0 再复制（写入运行手册 §六/§七）。12-24 本来无合规候选（无 domain/kind）；首个候选 12-25。
 - 无事故；L3/A 仍开启；S=hold；未用 agy；生产健康 pid 54924。
+
+## 2026-12-24 18:31 追加 P2 人工批次（12-24-02/12-21-02）
+- 18:30 建单：LOCAL-2081（PROP-20261224-02 成本桶边界校准 P2；立即派发 ENG-10，18:30:26）；LOCAL-2082（PROP-20261221-02 重启纪律实例留痕 P2；新单）。L2 人工审批（Lead HMAC），非 L3；不涉及 A release；正常队列。
+- 12-25 日批剩余：P1 12-24-01（P1 帽 12-25 08:00 重置后放请求）；12-24-02/12-21-02 已在 12-24 建出，不再重复；12-25 新报告 adopt 再加。
+- 12-25 预演：三张 staged 审批 dry-run 均通过（24-01 P1、24-02 P2、21-02 P2 各候选 1）；24-02/21-02 已用；24-01 留 12-25。
+- L3 canary：12-24 首次 blocked（旧 L0 副本）；已修 L0；12-25 首次候选；S/L3/A 保持开启；无自动单；未用 agy。
