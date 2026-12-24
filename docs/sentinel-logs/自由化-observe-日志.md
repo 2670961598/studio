@@ -102,3 +102,7 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 哨班 ✓（`哨班-2026-12-24-0930.md`）；前沿侦察 ✓（`前沿侦察-2026-12-24.md`）；12:00 前落盘。
 - 昨日日批 1999/2000/2001 全部交付（11:10/11:38/12:29）；验收闸 HOLD（待验收）。12-24 PLN LOCAL-2054 生产运行中，plan L0 3/3（pending 3，待 triage）。
 - 1899 CLOSE 仍 HOLD（A2 第 2/7 日）；坏单 1896-1898 仍在；L2 canary 开启；未用 agy。
+
+## 2026-12-24 09:32 日批第 2 日
+- 新建 3 张：LOCAL-2056（12-23-02 cost-close P1，已派发/AGENT-1）、LOCAL-2057（12-22-02 bug池决断 P2，已派发/ENG-1）、LOCAL-2058（12-21-03 债面改报 P2，新单）。
+- 昨日 1999/2000/2001 均已交付；12-24 PLN 生产中；12-24 triage 正在跑；值守第 2/7 日完成。
