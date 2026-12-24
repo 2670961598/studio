@@ -4,7 +4,8 @@
 > `docs/sentinel-logs/提案-策划产出评审闸-2026-11-16.md` 两段式评审岗设计；
 > `docs/sentinel-logs/提案闭环基线-2026-12-18.md` §四（12-18 五条 dry-run）。
 > 输入：L0 机读段（`docs/quality/proposal-format.md`、`scripts/ops/proposal-capture.mjs`）。
-> 实现：`scripts/ops/proposal-review.mjs`；自测：`scripts/ops/proposal-review.test.mjs`。
+> 实现：`scripts/ops/proposal-review.mjs` + `scripts/ops/proposal-review-domain.mjs`（domain 契约 helper）；自测：`scripts/ops/proposal-review.test.mjs`、`scripts/ops/proposal-review-domain.test.mjs`。
+> `domain` 字段依据：`docs/quality/proposal-import-l3.md` §3.2 / §7.1。
 > 本规范只定义 L1 observe 的只读 triage；不建单、不改单、不写平台/台账/公司仓。
 
 ## 0. 历史资产复核（不可取 → 按 11-16 提案重建）
@@ -20,7 +21,7 @@
 - **输入**：L0 JSONL（`--in <jsonl>` 或 stdin）；每条含 `proposal_id`/`source_role`/`title`/`background`/`expected`/
   `acceptance_criteria`/`priority`/`risk_level`/`source_report`/`dedupe_key`/`status`（冻结口径见 `proposal-format.md` §2）。
 - **输出**：`triage-<date>.json` + `triage-<date>.md`；每条含三档结论、6 项评分（0–2+理由）、总分（仅参考，不自动定档）、
-  验收标准补全、去重键、机械预检留痕。
+  `domain`（与 `priority`/`risk_level` 同级）、验收标准补全、去重键、机械预检留痕。
 - **独立评审（PR-1）**：评审方不得是提案方或实现方；工具只做机械校验与版面，不替评审下 `adopt/reject` 结论；
   评审者填写结论并逐项给理由，评审记录具名（缺省 `PR-1`，可显式写 `reviewer`）。
 - **只读**：不建单/不改单/不关单/不派单/不 approve/assign；不写平台、台账、`daemon_kv`、公司目录或源报告；
@@ -45,8 +46,9 @@
 5. **验收完整度**：每项须 `id`/`check`/`evidence` 均非空；给出 `acceptance_complete` 与原因。
 6. **优先级/来源/去重键**：保留 L0 的 `P0–P3`、`source_role`、64 位 hex `dedupe_key`；缺省值不臆造。
 7. **坏输入跳过留痕**：坏 JSON 行记 `invalid-json`；schema 错记 `schema:<字段>`；不输出原始行内容（防泄漏）。
-8. **评审占位**：`review` 提供 `verdict:""`、6 项 `{score:null,reason:""}`、`priority`（可改）、
-   `acceptance_criteria:[]`、`acceptance_suggestion:""`、`rationale:""`，由独立评审填写。
+8. **评审占位**：`review` 提供 `verdict:""`、`domain:""`（每条均留空占位，不预填、不推断、不从标题/关键词/来源猜测）、
+   6 项 `{score:null,reason:""}`、`priority`（可改）、`acceptance_criteria:[]`、
+   `acceptance_suggestion:""`、`rationale:""`，由独立评审填写。
 
 ### 2.2 `--finalize --review <worksheet.json>`：校验 + triage
 
@@ -56,6 +58,8 @@
 - **6 项评分校验**：`mission`/`acceptance`/`value_cost`/`duplication`/`dependency`/`contract_security`
   六项必须齐全；每项 `score` 为整数 `0|1|2` 且 `reason` 非空；否则拒绝（exit 1、无输出、不落文件）。
 - **三档结论**：`verdict` 只能是 `adopt|pending-info|reject`；必须有非空 `rationale`（一句话理由）。
+- **`domain` 校验**（§2.3）：`adopt` 必填非空合法枚举；`pending-info`/`reject` 可空/省略（显式给出仍须合法）；
+  缺失/非法枚举/硬禁止域/`other`/宿主路径/换行/超长一律拒绝（exit 1、无输出、不落文件），报错含 item 与原因。
 - **验收补全校验**：
   - `adopt`：必须有非空且合法的 `acceptance_criteria`（`id`/`check`/`evidence` 非空）；最终验收 = review 补全 ∪ L0 已有完整验收
     （review 可省略或仅补缺，按 `id` 合并；L0 已有完整验收可被继承；review 写了非法项仍拒绝；缺 L0 且 review 未补仍拒绝）；
@@ -69,6 +73,25 @@
   对象键兼容裸 64hex 与 `proposal.seen.<key>`）命中同样跳过并留痕；工具不写 `--seen` 文件。
 - **坏 L0 输入**：finalize 的 `--in` 坏行仍跳过并留痕（`l0:invalid-json` 等），不崩溃、不静默吞掉。
 - **日期**：`review.date` 或 `--date YYYY-MM-DD` 必填且一致；输出文件名用该日期；无运行时钟。
+
+### 2.3 `domain` 字段契约（L3 白名单前置，冻结）
+
+- **冻结枚举**（评审显式选择；脚本/Agent 不得按关键词、评分、来源路径推断或填默认）：
+  - 允许域：`docs`、`tests`、`readonly-ops`、`scripts`、`config-ops`、`observability`；
+  - 硬禁止域（永不放行）：`cross-dept`、`contract`、`permission`、`security`、`production-config`、
+    `budget`、`organization`、`deployment`、`credentials`；
+  - 兜底拒绝域：`other`（默认拒绝，评审须改标具体允许域或交 L2 人工）。
+- **必填范围**：仅 `verdict=adopt` 必填非空枚举；`pending-info`/`reject` 可省略/空串（写入 triage 为 `""`），
+  若显式给出仍须为允许域枚举值（`other`/硬禁止域/未知值同样拒绝）。
+- **校验**：token `^[a-z][a-z0-9-]{0,31}$`、最大 32 字符；含宿主路径（`/`、`\\`、盘符、`..`）、换行/制表/控制字符、
+  超长或非字符串 → 拒绝；错误信息不回显宿主路径。
+- **落盘与兼容**：`--prepare` worksheet 每条留空占位（不预填）；`--finalize` 将校验后的 `domain` 写入
+  `triage-<date>.json` 每个 item（`triage md` 表与逐条理由同步显示），`schema_version` 保持 `proposal-review-v1`
+  （增量可选字段，不升版）。历史无 `domain` 的 triage 仍合法可读，不强制、不自动回填；L3 对其全量
+  `skip:white-list-domain-missing`。L0 JSONL 与 `docs/quality/proposal-format.md` 不改。
+- **L2 hash 影响**：按设计 §3.2，`approvedContentHash` 公式字段为
+  `{proposal_id,title,source_report,priority,dedupe_key,merged_acceptance_criteria}`，不含 `domain`；
+  L2 既有审批 hash 可复算一致，L3 白名单直接使用 triage item 的 `domain`。`docs/quality/proposal-import-l2.md` 不改。
 
 ## 3. 评分卡、三档与去重键
 
@@ -142,13 +165,15 @@ node scripts/ops/proposal-review.mjs --finalize --review <worksheet.json> --in <
 # L1 热停：命令行 --kill-switch 或 PROPOSAL_KILL=1（不读 daemon_kv；L2 由 daemon 消费 proposal.kill=1）
 PROPOSAL_KILL=1 node scripts/ops/proposal-review.mjs --finalize --review <worksheet.json>
 # 自测与提交闸
-node --test scripts/ops/proposal-review.test.mjs scripts/ops/proposal-capture.test.mjs
+node --test scripts/ops/proposal-review.test.mjs scripts/ops/proposal-review-domain.test.mjs scripts/ops/proposal-capture.test.mjs
 node scripts/ops/precommit-gate.mjs
 ```
 
 - 退出码：`0`=成功（含坏输入跳过留痕）；`1`=校验/运行失败；`2`=用法错误。
 - 验收：A1 prepare/finalize 正常、缺验收强制 `pending-info`、坏分数/坏结论拒绝；A2 重复键与 `--seen` 只评一次；
-  A3 同输入同字节、只读（无 `--out`/`--out-dir` 零写）、坏输入跳过留痕、无宿主路径；A4 12-18 五条回放落盘且不建单/不改单。
+  A3 同输入同字节、只读（无 `--out`/`--out-dir` 零写）、坏输入跳过留痕、无宿主路径；A4 12-18 五条回放落盘且不建单/不改单；
+  A5 `domain`：adopt 合法枚举通过、缺/非法/硬禁止/`other`/宿主路径拒绝并指明 item、pending/reject 可空、
+  worksheet 不预填/不推断、历史无 `domain` triage 可读兼容、`schema_version` 保持 `proposal-review-v1`。
 
 ## 8. 不做什么（硬边界）
 
