@@ -115,3 +115,9 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 累计：9 个报告日 **24 条提案：adopt 18 / pending 6 / reject 0**。
 - 12-24 日批：2056（cost-close P1，已派发/AGENT-1）、2057（bug池 P2，已派发/ENG-1）、2058（债面 P2，新单）；P1 日帽已用。
 - 观察：PLN plan 版式再次漂移（新字段名/散文验收）→ L0 仍能采到 3 条但 background/expected 为空、pending 3；L1 读原文补全后 adopt 2；建议 L0 提取器补「一句话/验收标准」；不阻塞本窗。
+
+## 2026-12-24 10:38 独立验收/CLOSE 与 L3 设计
+- 2056 cost-close：独立 verifier **pass** → **10:33:46 CLOSE**（首张提案单完整闭环：建单→实现→交付→验收→CLOSE）。
+- 1999/2000/2001：verifier 均判 **return**（具体缺口见 `docs/quality/verify-2026-12-24-proposals.md`）；记录 return，HOLD 待返工/核收。
+- L3 自动建单设计：`docs/quality/proposal-import-l3.md` 已出（P2-low 白名单、canary≤1/日/on≤3/日、actor=daemon:auto-l3、不伪造人工签名、`proposalAutoCreate=false|canary|on`、`proposal.auto.hold`/`proposal.kill`、09:00 触发；待独立复验与制作人拍板）。
+- 1899 仍 need-evidence（A2 第 2/7 日）；1999/2000/2001 返工；2058 新单；L2 canary 开启；未用 agy。
