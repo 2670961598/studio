@@ -213,3 +213,7 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 20:31 在途=0 备份→写回 S/L3/A canary on；`--health-timeout-ms 600000` 部署 `dcda6865`；20:34 deploy OK pid 25876 health 51s；20:35–20:40 health ok、tick 3.5s/拍、lastStall=None、loop-lag ≤5.1s（无 17s 级）；无 l4 键；12-24 run blocked 未重试；无自动单。
 - tag `stable-2026-12-24d`=`dcda6865`；回滚 c25aeaa4。
 - 12-25 首候选：09:00 报告→L1 triage(domain+kind)→L3 auto≤1→Lead release→A→实现→验收；每日监控；异常即关。2081/2082/2086/2087 已交付。
+
+## 2026-12-24 20:46 canary 重开后 10 分钟稳定
+- pid 25876；health ok；tick 1773939（~3.45s/拍）；loopLag 83–158ms；lastStall None；loop-lag 最大 5.1s；无 17s 级；chain ok；autoCreated=0；blocked=1（12-24 旧 L0，不重试）；l4 键=0。
+- 结论：性能修复+canary 开启稳定；等 12-25 09:00 报告→triage→首候选；12-25 09:30 值守已建定时；P1 12-24-01 已备；未用 agy。
