@@ -4,7 +4,7 @@
 > 代码只读依据：`apps/daemon/src/control/proposal-import/{types,channel,validation,consumer,serve-wire,index}.ts`、`apps/daemon/src/assembly/serve/{config-types,config,run,runtime}.ts`；
 > L1/L2 现场：`docs/sentinel-logs/triage-YYYY-MM-DD.json`、`docs/sentinel-logs/自由化-L2首单运行-2026-12-21.md`、`docs/sentinel-logs/自由化-日批次-2026-12-24.md`。
 > 本单**只写设计文档**：不改代码/生产 yaml/台账，不建单、不 commit/push/部署，不使用宿主绝对路径。实施须另立实现单并经制作人批准。
-> 修订版：v2（2026-12-25，针对 `proposal-import-l3.review.md` M1-M8 逐项去留见 §10）。
+> 修订版：v3（2026-12-25，按 `proposal-import-l3.delta-review.md` D1-D3 修订 + 采纳 5 条非阻断澄清，见 §10）。
 
 ## 0. 结论先行
 
@@ -15,6 +15,7 @@
 - **domain 最小字段契约（M2）**：L1 评审输入/输出增加冻结枚举 `domain`（仅 `adopt` 必填），L1 工具/文档/测试同步变更；`proposal-review-v1` 保持增量可选；历史无 `domain` 的 triage 全 skip 并记原因，不自动回填；L2 `approvedContentHash` 公式不含 `domain`，既有审批 hash 不受影响；L0 与 `proposal-format.md` 不改。
 - **关键缺口先说**：现行 L1 triage 项**没有 `domain` 字段**（`scripts/ops/proposal-review.mjs` 输出的 triage item 只有 priority/risk_level/source_role/scores/mechanical 等）。本设计**保守要求显式 `domain`**；字段缺失即 `skip:white-list-domain-missing` 并留痕。因此在 L1 补齐 `domain`（另立 L1 变更并获批）前，L3 即使打开也只会全量跳过、零建单——不拿关键词/评分/路径猜测代替白名单。
 - **依赖同拍串行与共享幂等锁**：L3 与 L2 共用建单函数、`proposal.seen.<dedupe>`/`proposal.<proposal_id>` 索引、平台侧 `proposal_id` 整行二次校验与同一互斥锁；L2 人工请求与 L3 自动扫描同拍先后执行，优先 L2；同提案在 L2 当前/待处理时 L3 本拍跳过。
+- **v3 硬约束（D1-D3）**：严格解析/自动资格/自动描述拆入新 `l3-auto.ts`，扫描/触发/幂等拆入新 `l3-trigger.ts`，`validation.ts`（573 行）只做小幅增量；`proposal-import-l2.md` 列入同步文件表；建单后索引/PATROL 写失败按「本拍失败即停 + pending 计入日帽」双保险执行。
 
 ## 1. 做什么 / 不做什么
 
@@ -50,7 +51,7 @@
 - **严格解析器（M3，禁止只用宽松函数宣称 fail-closed）**：
   1. 新增/扩展纯函数 `parseStrictTriageForAuto(text, expectedDate)`：校验整文件根为对象、`schema_version='proposal-review-v1'`、`date` 为合法日期且=`expectedDate`、`items` 为数组、根 `mode`/`killSwitch` 合法；逐项完整校验并**保留 `date`/`status`/`mechanical`/`domain`/`risk_level`/`priority`/`verdict`/`acceptance_criteria`/`proposal_id`/`dedupe_key`**；任何坏 JSON/坏字段/非对象项→整日 blocked；全量扫描批内重复 `proposal_id`/`dedupe_key`，重复项按 §3.3 处理（同键同内容后续项 skip；同键冲突→整日 blocked）。现有 `parseTriage`（单 proposal、根条件、丢弃字段）只保留给 L2，不得用于 L3 严格扫描。
   2. 新增/扩展纯函数 `parseStrictL0ForAuto(text, expectedDate)`：**每个非空行**必须为合法 JSON 对象且通过 L0 字段/安全校验，保留全部字段；任何非空坏 JSON 行、坏的非对象行、坏记录（含非目标 proposal 行）都不得静默跳过，一律→整日 blocked；全文件统计重复 `proposal_id`/`dedupe_key`，任何重复→整日 blocked；行数/大小有界。不得只调用现有宽松 `parseL0`（其静默跳过坏行）后宣称满足 fail-closed。
-  3. 严格解析器与 L2 现有 `parseL0`/`parseTriage` 并存于 `validation.ts`，L2 行为不回归；新增对应单测（§7 AC）。
+  3. 严格解析器放新文件 `control/proposal-import/l3-auto.ts`（不塞入 `validation.ts`，见 §7.1 行预算），与 L2 现有 `parseL0`/`parseTriage` 并存，L2 行为不回归；新增对应单测（§7 AC）。
 - **三输入复用**：L3 可复用 `validation.ts` 的 `mergeAcceptance`、`approvedContentHash`（仅作 auto `content_hash`）与 L2 同一描述渲染器的自动分支（§4）；不经过 `approvals` 校验/验签；不复用 `parseApprovals`/`verifyApproval`。
 
 ### 2.2 触发模型（M1 修订核心）
@@ -65,10 +66,10 @@
 - **选择算法（每拍、候选集内）**：
   1. 计算配置时区的本地今日 `today`；列出文件名日期合法且 `date <= today` 的 triage（`ready/manual` 模式再叠加对应就绪/控制文件）。
   2. 取其中**日期最大**的一份作为唯一候选；若不存在候选→**常态结束**：不写 blocked、不告警、不建单（可写正常心跳日志/结果，不产生 ALERT）。
-  3. 若候选日期的 `proposal.auto.run.<date>` 已是 `done`→等待下一份 triage，**不回头批量补更早日期**；若已是 `blocked`→本日不再重复处理（已有告警；文件哈希变化按第 6 条处理）。
+  3. 若候选日期的 `proposal.auto.run.<date>` 已是 `done`→等待下一份 triage，**不回头批量补更早日期**；若已是 `blocked`→本日不再重复处理（已有告警）。**`blocked` 后文件被 L1 重跑改写**：记录/比较 `triage_sha256`，发现变化仅告警 `triage-rewritten-after-blocked` 并保持 blocked，不自动重评；需人工显式复位 `proposal.auto.run.<date>`（留痕）后才按新内容重新评估（含 `settle-timeout` 阻塞后放宽文件的情形）。
   4. 候选 `date` 与 `today` 的本地日历日差 > `maxLagDays`→记 `stale`（结果 skip 原因 `stale-exceeds-maxlag` + 告警），不自动建单，交 L2 人工；不回头处理更早日期。
   5. 候选在 `maxLagDays` 内→要求配对 `l0-<date>.jsonl` 存在；两文件 mtime 均须早于当前至少 `proposalL3.settleSeconds`（默认 60s）；太新则本拍跳过、不标完成、下拍重试（半成品窗口 fail-closed）。
-  6. 文件已出现但超过 `proposalL3.graceMinutes`（默认 60 分钟，**自首次观测到该候选文件起算**）仍无法稳定/校验通过→标 `blocked`（`settle-timeout`/`file-invalid`）+ 告警，当日不再等；**无文件不启动 grace 计时、不 blocked、不告警**。
+  6. 文件已出现但超过 `proposalL3.graceMinutes`（默认 60 分钟，**自首次观测到该候选文件起算**）仍无法稳定/校验通过→标 `blocked`（`settle-timeout`/`file-invalid`）+ 告警，当日不再等；**无文件不启动 grace 计时、不 blocked、不告警**。首见时刻持久化在 `daemon_kv proposal.auto.firstSeen.<date>`（ISO 时刻，首次发现候选时先写再计时），重启/停机不重置；进入 `done`/`blocked` 后清除该键。
   7. 候选合法且稳定、`proposal.auto.run.<date>` 缺省或为 `running`（上拍中断）→进入 §3 逐项判定；同一 `date` 只消费一次（`proposal.auto.run.<date>` 幂等）。
 - **幂等键与重跑**：`daemon_kv proposal.auto.run.<date>` 记录 `{status:'done'|'blocked'|'running', triage_sha256, auto_day, created_day, started_at, decided_at, reason?}`。`done/blocked` 后同日不再处理；`running` 表示上拍中断，下一拍从剩余项重试。若同日 triage 被 L1 重跑改写且 `triage_sha256` 与已 `done` 记录不同→**不静默漏单**：告警（`triage-rewritten-after-done`）并要求人工复位该日期键；不得自动二次建单。
 - **时区/日界/DST**：`auto_day` 取 triage 的 `date` 字段（L1 报告日本地口径）；`created_day` 取实际建单时刻在配置时区的本地日历日；滞后按两个本地日历日的差值计算（非 24 小时差）。`runAfter` 按配置时区本地钟表判定；DST 跳变/回拨期间每拍扫描 + per-date 幂等保证不重复、不因固定整点漏掉；L2 现有 `countDailyPriority` 的 UTC 口径与本设计本地日口径不同，文档明示、互不混算。
@@ -95,7 +96,7 @@
 1. **L1 结论**：严格 triage `schema_version='proposal-review-v1'`、`mode` 非 `killed`、`killSwitch` 非真；item `verdict='adopt'`；`status='collected'`（`pending-info` 状态即使 reviewer 写 adopt 也不自动，交 L2/补料）；`mechanical.schema_ok===true`、`mechanical.acceptance_complete===true`、`mechanical.forced_verdict==null`、`mechanical.risk_keyword_flags` 为空数组；缺 `mechanical` 或字段缺失=不自动。
 2. **优先级/风险**：`priority='P2'`（P0/P1/P3 一律不自动）；triage `risk_level='low'` **且** L0 记录 `risk_level='low'`（两者缺一/不一致/缺失都不自动）；L0 `priority` 亦须为 `P2` 且与 triage 一致。
 3. **白名单域**：item 显式 `domain`（仅 `adopt` 必填）必须为 §3.2 冻结枚举值，且 ∈ `proposalL3.domainAllowlist`（默认 `docs,tests,readonly-ops,scripts,config-ops,observability`），且不在硬禁止集 `cross-dept,contract,permission,security,production-config,budget,organization,deployment,credentials`；`other` 默认拒绝且不得配置放行。**缺 `domain`/未知值/禁止域/`other` 一律跳过**；硬禁止集永不可通过配置放行（配置与禁止集有交集或含 `other` 时 `CONFIG_INVALID` 拒启）。
-4. **验收完整**：`mergeAcceptance(l0.acceptance_criteria, item.acceptance_criteria)` 无 problem 且合并结果非空；`item.acceptance_criteria` 必须存在（L3 要求 L1 已显式给出验收，不靠 L0 单方面兜底）；字段/长度/宿主路径规则沿用 L2 `validation.ts`；`verdict=adopt` 但缺验收→明确 `skip:missing-acceptance-criteria`（不靠隐式失败表达）。
+4. **验收完整（v3 口径）**：`item.acceptance_criteria` 键**必须存在且为非空数组**（`[]`/缺键/`null` 均不通过；不靠 L0 单方面兜底）；逐项字段/长度/宿主路径规则沿用 L2 `validation.ts`；再做 `mergeAcceptance(l0.acceptance_criteria, item.acceptance_criteria)`，须 `problems` 为空且 `merged` 非空。缺键/空数组→`skip:missing-acceptance-criteria`，字段非法→`skip:invalid-acceptance-criteria`，合并冲突/`problems` 非空→`skip:acceptance-incomplete`；`verdict=adopt` 不得以隐式失败表达。
 5. **L0 一致**：严格 L0 中存在且仅存在一条同 `proposal_id` 记录，`title/source_report/dedupe_key` 与 triage 完全一致且通过 L2 安全校验（相对 POSIX 路径、无宿主路径/绝对路径/`..`）；`source_report` 与实际产物的对应只读校验不在 L3（L2 亦只做字符串一致性）。
 6. **去重未命中**：见 §3.3。
 7. **开关/风控**：见 §5；`proposal.kill` 或 `proposal.auto.hold` 任一置位/未知态 → 不动作（fail-closed）。
@@ -125,7 +126,7 @@
 | `priority` | triage item（L1 `proposal-review-v1`） | 缺失/非 P2 → `skip:not-p2` / `skip:invalid-priority` |
 | `risk_level` | triage item + L0 record（两者都须 `low`） | 缺失/非 low/不一致 → `skip:risk-not-low` / `skip:risk-missing` |
 | `domain` | **triage item 显式冻结枚举**（§3.2） | 缺失 → `skip:white-list-domain-missing`；未知 → `skip:white-list-domain-invalid`；禁止/`other`/不在 allowlist → `skip:white-list-domain-denied` |
-| `acceptance_criteria` | triage item（+ L0 合并）且 `mechanical.acceptance_complete=true` | 缺失/坏 → `skip:missing-acceptance-criteria` / `skip:invalid-acceptance-criteria` / `skip:acceptance-incomplete` |
+| `acceptance_criteria` | triage item 必须显式非空数组（+ L0 合并）且 `mechanical.acceptance_complete=true` | 缺键/空数组 → `skip:missing-acceptance-criteria`；字段坏 → `skip:invalid-acceptance-criteria`；合并 problem/合并为空 → `skip:acceptance-incomplete` |
 | `mechanical.*` | L1 重算输出（`proposal-review.mjs` 的 `precheck`/mechanical） | 缺失/`acceptance_complete!=true`/`forced_verdict!=null`/`risk_keyword_flags` 非空 → `skip:mechanical-*` |
 
 ### 3.3 去重与已有索引
@@ -133,7 +134,7 @@
 - 键沿用 program §4/L2：`dedupe_key` 已由 L1 归一并校验 64hex；`proposal_id` 映射同键。
 - **索引命中即跳过**：`proposal.seen.<dedupe_key>` 或 `proposal.<proposal_id>` 任一非空（不区分既有状态 ticket-created/rejected/其它）→ `skip:already-indexed`，不覆盖/不改写旧索引。
 - **批内重复**：同一 triage 内重复 `proposal_id`/`dedupe_key` 的后续项 → `skip:duplicate-in-batch`；若同键却内容冲突→整日 blocked（`triage-duplicate-conflict`）；L2/L3 建单前再用同一去重判定。
-- **平台二次校验**：建单前用与 L2 同一函数按**整行精确匹配** `- proposal_id: <id>`（不使用子串 `includes`；修复 `PROP-...-2` 命中 `PROP-...-20` 风险），命中则写索引（如尚未写）并跳过 `already-created`，不建第二张。**平台二次校验不可用**（`issues.list` 不可用/抛错/超时）→ L3 自动路径 **fail-closed**：`skip:platform-double-check-unavailable`，不建单 + 告警，不退化为仅索引。
+- **平台二次校验**：建单前用与 L2 同一函数按**整行精确匹配** `- proposal_id: <id>`（抽取/保持整行匹配，不得回退为子串 `includes`；现 `consumer.ts:37-40` 已是整行匹配，回归用例覆盖 `PROP-...-2` 不命中 `PROP-...-20`），命中则写索引（如尚未写）并跳过 `already-created`，不建第二张。**平台二次校验不可用**（`issues.list` 不可用/抛错/超时）→ L3 自动路径 **fail-closed**：`skip:platform-double-check-unavailable`，不建单 + 告警，不退化为仅索引。
 - **竞态**：L2 人工与 L3 自动共享同一互斥锁与索引；同拍先 L2 后 L3，或跨拍先写索引者胜；崩溃窗口靠平台二次校验兜底。
 - **L2/L3 同拍同提案（M4）**：组合面 `check()` 的共享锁覆盖「L2 先、L3 后」整个组合过程；若 L2 当前请求/待处理请求指向同一 `proposal_id`（即使 L2 因验签/权限/字段失败而终止）→ L3 本拍跳过该提案，记 `l2-pending`/`l2-handled`，避免人工路径处理中被自动路径接手；下一拍若 L2 不再引用且符合条件，L3 才可按自动路径处理。
 - **跨报告重申同键**：沿用原键/原索引，只建一次。
@@ -141,18 +142,18 @@
 ### 3.4 日帽、排序与优先级（M4 口径修订）
 
 - **两个日期分开**：`auto_day` = triage `date` 字段（用于资格/幂等）；`created_day` = 实际建单时刻在配置时区的本地日历日（用于日帽）。迟到 triage 在同实际日处理时，不得因 `auto_day` 不同而绕过日帽。
-- **统计键与过滤**：只统计精确键 `proposal.<PROP-...>`（按 `^proposal\.PROP-` 精确匹配，排除 `proposal.seen.*`、`proposal.import.*`、`proposal.auto.*`、`proposal.auto.attempt.*`、`proposal.auto.pending.*`），且索引中 `created_by='l3-auto'`；按唯一 `proposal_id` 去重（同 id 多条索引只计 1）。
+- **统计键与过滤（v3 含 pending）**：统计两部分并按唯一 `proposal_id` 去重取并集：① 精确键 `proposal.<PROP-...>`（按 `^proposal\.PROP-` 精确匹配，排除 `proposal.seen.*`、`proposal.import.*`、`proposal.auto.*`、`proposal.auto.attempt.*`、`proposal.auto.pending.*`）且索引 `created_by='l3-auto'`；② 仍存在的 `proposal.auto.pending.<proposal_id>` 占位（建单已成功但索引未写，按其中的 `created_day`/`auto_day` 计入）。pending 在索引补写成功后清除，计数随之并入①不重复计。
 - **有效日帽**：`canary` 有效帽 = `min(1, proposalProgram.autoCreateDailyCap)`；`on` 有效帽 = `min(3, proposalProgram.autoCreateDailyCap)`；`autoCreateDailyCap`（int 0..3，默认 3，>3/非法 `CONFIG_INVALID` 拒启，0=禁用）。**同时统计** `created_day=<本地今日>` 与 `auto_day=<triage date>` 的已建单数，两者都须 `< 有效帽`（取更严者）；`created_day` 是主口径，`auto_day` 作补充防迟到跨日重复占用。
 - **与 L2 人工日帽独立**：L3 自动单只计自动帽；L2 的 P0≤1/P1≤2（`proposalImport.p0DailyCap/p1DailyCap`）与 `proposalAutoCreate` 档位无关，不因 L3 占用；L2 人工建的 P2 也不占 L3 自动帽（L3 帽是自动动作帽，不混人工单）。
-- **排序与超帽**：按 triage `items` 顺序（L1 已按 `proposal_id`/`dedupe_key` 稳定排序）逐项判定；命中有效帽后其余合格项记 `skip:auto-daily-cap`，不排队到次日、不自动跨日补建。
+- **排序与超帽**：按 triage `items` 顺序（L1 已按 `proposal_id`/`dedupe_key` 稳定排序）逐项判定；每次建单前重算含 pending 的有效帽，命中后其余合格项记 `skip:auto-daily-cap`，不排队到次日、不自动跨日补建。
 - **P0/P1**：永不自动（无论帽/开关）；只可走 L2 人工签名审批与人工日帽。L3 不改变 L2 的 P0/P1 校验逻辑。
 
 ## 4. 审批/审计语义
 
 ### 4.1 自动决定 ≠ 人工审批（M5 拆分）
 
-- **分析函数拆分**：`validation.ts` 明确拆为 `analyzeManual`（保留 `parseApprovals`/`verifyApproval`/`approved_content_hash` 及 L2 既有行为）与 `analyzeAuto`（**不读 approvals、不验签、不调用 `verifyApproval`**；只做字段/白名单/验收/L0 一致校验并产出自动上下文）。L3 不得把自动决策塞入人工上下文。
-- **`buildDescription` 双分支**：强制拆 `buildManualDescription`（既有 `## 人工确认` 块不变）与 `buildAutoDescription`（自动分支）。自动分支只输出 `## 自动建单（L3）` 及 `mode/auto_day/actor=daemon:auto-l3/decided_at/content_hash`；**不得出现** `## 人工确认`、`approved_at`、`key_id`、`approved_content_hash`、`signature`。保留 `proposal_id`、`dedupe_key`、`source_report`、`priority=P2`、`risk_level=low`、验收 JSON 块、`<!-- acceptance: ... -->` 标记块（`verification_mode=code`，`risk_level=low`）与评审摘要（reviewer/rationale/scores 原样，仅作上下文）。
+- **分析函数拆分**：`validation.ts` 保留 `analyzeManual`（原 `analyzeProposal` 改名/导出别名，保留 `parseApprovals`/`verifyApproval`/`approved_content_hash` 及 L2 既有行为）；`analyzeAuto` 放新 `l3-auto.ts`（**不读 approvals、不验签、不调用 `verifyApproval`**；只做字段/白名单/验收/L0 一致校验并产出自动上下文）。L3 不得把自动决策塞入人工上下文。
+- **`buildDescription` 双分支**：强制拆 `buildManualDescription`（留 `validation.ts`，既有 `## 人工确认` 块不变）与 `buildAutoDescription`（放新 `l3-auto.ts` 自动分支）。自动分支只输出 `## 自动建单（L3）` 及 `mode/auto_day/actor=daemon:auto-l3/decided_at/content_hash`；**不得出现** `## 人工确认`、`approved_at`、`key_id`、`approved_content_hash`、`signature`。保留 `proposal_id`、`dedupe_key`、`source_report`、`priority=P2`、`risk_level=low`、验收 JSON 块、`<!-- acceptance: ... -->` 标记块（`verification_mode=code`，`risk_level=low`）与评审摘要（reviewer/rationale/scores 原样，仅作上下文）。
 - **自动决策对象**：`{proposal_id, dedupe_key, priority:'P2', risk_level:'low', domain, triage_ref, l0_ref, auto_day, created_day, mode:'canary'|'on', content_hash, decided_at}`。`content_hash` = `approvedContentHash` 同公式（对 `{proposal_id,title,source_report,priority,dedupe_key,merged_acceptance_criteria}` 规范 JSON 取 sha256），仅作内容完整性/可追溯锚，**字段名不叫 `approved_content_hash`**，不配 `approved_at`/`key_id`/`signature`。
 - 任何字段/开关/白名单/日帽/平台校验不满足 → 停在 L2 人工待确认，不自动降格/不绕过。
 
@@ -163,17 +164,19 @@
   （清洗分号/换行、长度有界；不含密钥/宿主路径/审批 actor）。`failed`/`skipped` 不落 `PATROL`。
 - **索引**（`daemon_kv`，沿用既有键，不新增表）：`proposal.seen.<dedupe_key>` 与 `proposal.<proposal_id>` 同写一份 JSON，含 L2 已有字段 + L3 附加字段：`state:'ticket-created'`、`issue_id`、`triage_ref`、`decided_at`、`proposal_id`、`dedupe_key`、`priority:'P2'`、`risk_level:'low'`、`domain`、`created_by:'l3-auto'`、`actor:'daemon:auto-l3'`、`auto_mode`、`auto_day`、`created_day`、`content_hash`；**不写** `approved_at`、`key_id`、`approved_content_hash`。
 - **索引写入与读取异常**：读取异常 fail-closed（不建单 + hold/告警）；写入异常按下方恢复路径处理。
-- **建单成功但索引/PATROL 写失败（M4）**：
+- **建单成功但索引/PATROL 写失败（M4 + v3 D3）**：
   1. 网关 `issues.create` 成功并拿到 `issue_id` 后，立即尽力落 `proposal.auto.pending.<proposal_id>`（`{issue_id, index_written:false, patrol_written:false, auto_day, created_day, content_hash}`）；同时写结果文件/日志，缺一不可（若 kv 也失败，至少记录结果文件与 ALERT，并由平台二次校验兜底发现）。
-  2. 索引写成功→置 `index_written=true`；否则保留 pending，**绝不重复建单**。下一拍先处理 pending：用平台二次校验/已知 `issue_id` 确认票据存在，补写索引（幂等，已存在不覆盖）并标记；不再调用 `issues.create`。
-  3. `PATROL` 写成功→置 `patrol_written=true` 并清除 pending；写失败则告警并保留 pending，下拍仅补写一次审计（以 `patrol_written` 为准；若进程在写审计与置位之间崩溃，允许至多一次审计重复，换取**建单 at-most-once**；审计 at-least-once 可接受并记录）。
-  4. 单 item 恢复失败同样计入 `proposal.auto.attempt.<proposal_id>` 重试上限（3 次）；达上限标 `retry-exhausted` + 告警并计入当日 `done`，防无限循环。失败路径不得把 `state` 写成成功索引；不得重复 `PATROL`/重复建单。
+  2. **本拍失败即停（fail-stop）**：任一索引/PATROL 落账失败（或 pending 占位写失败）时，当拍立即中止，**后续 item 不再处理**（不记 skip、不标 `done`）；`proposal.auto.run.<date>` 保持 `running`，下拍从 pending 恢复开始。
+  3. **pending 计入日帽**：仍存在的 `proposal.auto.pending.<proposal_id>` 占位按 §3.4 计入 `created_day`/`auto_day` 帽统计（与索引取并集），因此下拍/重启恢复期间即使已建单未写索引也不能突破 canary 1/on 3 硬帽（本拍停 + pending 计帽双保险，取更严）。
+  4. 索引写成功→置 `index_written=true`；否则保留 pending，**绝不重复建单**。下一拍先处理 pending：用平台二次校验/已知 `issue_id` 确认票据存在，补写索引（幂等，已存在不覆盖）并标记；不再调用 `issues.create`。
+  5. `PATROL` 写成功→置 `patrol_written=true` 并清除 pending；写失败则告警并保留 pending，下拍仅补写一次审计（以 `patrol_written` 为准；若进程在写审计与置位之间崩溃，允许至多一次审计重复，换取**建单 at-most-once**；审计 at-least-once 可接受并记录）。
+  6. 单 item 恢复失败同样计入 `proposal.auto.attempt.<proposal_id>` 重试上限（3 次）；达上限标 `retry-exhausted` + 告警并计入当日 `done`，防无限循环。失败路径不得把 `state` 写成成功索引；不得重复 `PATROL`/重复建单。
 - **回执/日志**：见 §2.2；拒绝/跳过只记原因码（不含原文）；建单成功写 `created` 结果与日志。
 - **幂等与失败语义**：网关成功后才写索引；建单失败不写索引/不落 PATROL，下一拍同键重试；PATROL 落账失败不回滚已建单（与 L2 同，`consumer.ts:361-367`）；写索引失败时保持已建单事实，下一次由平台二次校验发现并补跳，不重复建单。
 
 ### 4.3 与 L2 共用建单函数与锁
 
-- 把 `consumer.ts` 中「开关/kill → 读文件/校验 → 幂等索引 → 平台二次校验 → 日帽 → writeMode 闸 → `platform.issues.create` → 索引 → PATROL」拆为共享 `materialize` 函数（`control/proposal-import/materialize.ts`，新建、<600 行）；L2 传入手工 `approval` 上下文，L3 传入 `auto` 上下文，二者同一 `issues.create` 形状、同一 `level=0/初始态新单/不 assign 不 approve`、同一整行平台校验。
+- 把 `consumer.ts` 中「开关/kill → 读文件/校验 → 幂等索引 → 平台二次校验 → 日帽（含 pending 占位）→ writeMode 闸 → `platform.issues.create` → 索引 → PATROL」拆为共享 `materialize` 函数（`control/proposal-import/materialize.ts`，新建、<600 行）；L2 传入手工 `approval` 上下文，L3 传入 `auto` 上下文，二者同一 `issues.create` 形状、同一 `level=0/初始态新单/不 assign 不 approve`、同一整行平台校验。
 - 同一互斥锁（`inFlight`）由组合面持有：`check()` 内先 L2 人工消费、再 L3 扫描；若 L2 已处理完请求并建单，索引即时生效，L3 同拍即跳过同键；L2 当前/待处理包含但未成功的同 `proposal_id` 也跳过（§3.3）。`proposalAutoCreate` 变为枚举后，**L2 的人工消费不再要求 `===false`**（改为合法枚举且交叉开关满足即可；L2 仍必须签名审批）；非法 `true` 在配置解析期 fail-closed。
 
 ## 5. 配置（M6 修订）
@@ -232,25 +235,32 @@
 
 > 规模门禁：每文件 <600 行；`run.ts` 当前 599 行、`runtime.ts` 596 行——**不新增行**到这两文件，L3 调用并入现有 `proposalImport?.check()` 组合面（`run.ts:528`），接线继续走 `runtime.ts:315` 的 `wireProposalImportFromServe`。
 
-### 7.1 文件/函数改动清单
+### 7.1 文件/函数改动清单（含 v3 D1 行预算）
 
-| 文件/函数 | 改动 |
-|---|---|
-| `control/proposal-import/types.ts` | 新增 `ProposalAutoCreateMode='false'|'canary'|'on'`、`ProposalAutoDeps`/`Outcome`、`AUTO_ACTOR='daemon:auto-l3'`、`PROPOSAL_AUTO_HOLD_KV_KEY='proposal.auto.hold'`、`PROPOSAL_AUTO_RUN_PREFIX='proposal.auto.run.'`、`PROPOSAL_AUTO_PENDING_PREFIX='proposal.auto.pending.'`、默认白名单/禁止域/枚举常量、`TriggerMode='posts'|'ready'|'manual'`；`ProposalImportSwitches.proposalAutoCreate` 改为枚举 + auto 开关 |
-| `assembly/serve/config-types.ts` | `proposalAutoCreate` 类型改枚举（默认 `'false'`）；`proposalProgram.autoCreateDailyCap:3`；`proposalL3:{trigger,runAfter,timezone,settleSeconds,graceMinutes,maxLagDays,domainAllowlist}` 缺省值；**不新增** `proposalProgram.killSwitch` |
-| `assembly/serve/config.ts` | 解析 `false`/`canary`/`on`：bool false 与字符串 `'false'` 归一、bool `true`/`'true'`/非法串 `CONFIG_INVALID`；解析 cap 0..3、trigger、runAfter、timezone（Intl）、settle、grace、maxLagDays、allowlist；禁止域交集/含 `other`/非法 token 拒启；新增解析/拒启测试（裸写与引号写法） |
-| `control/proposal-import/auto-rules.ts`（新） | 纯函数资格判定：`evaluateAutoEligibility({item,l0,merged,config})` → `{ok:true}` / `{ok:false, reason}`；硬门槛/白名单/mechanical/去重原因码；L1 `domain` 枚举/必填规则也在纯函数；可单测无 IO |
-| `control/proposal-import/validation.ts` | 抽 `analyzeManual`/`analyzeAuto`；`TriageItem`/`parseTriage` 保留 `domain/date/status/mechanical`；新增严格 `parseStrictTriageForAuto`、`parseStrictL0ForAuto`（全行严格、坏行不跳过、批内/全文件重复扫描）；新增/拆 `buildAutoDescription` 与人工描述分支；`approvedContentHash` 公式不变 |
-| `control/proposal-import/materialize.ts`（新） | 从 `consumer.ts` 抽取共享建单函数：索引读写、平台二次校验（整行精确 `proposal_id`、**不可用 fail-closed**）、writeMode、`issues.create`、索引写入、PATROL note（actor 显式 `daemon:auto-l3`）；L2/L3 分上下文；建单成功后 pending 恢复（索引/PATROL 补写、不重复建单）；不含密钥/签名生成 |
-| `control/proposal-import/auto-consumer.ts`（新） | `createProposalAutoFace(deps)`：`check()` 拍边界；门控（§5 交叉开关 + kill + hold fail-closed）；触发模式 `posts/ready/manual` 最新未处理选择、`maxLagDays`/`stale`、settle/grace（无文件不 blocked）；严格解析 + mtime settle + 整日 fail-closed；`proposal.auto.run.<date>`（含 triage_sha256）幂等；日帽统计（精确 `proposal.PROP-*` + `created_by='l3-auto'` + `created_day`/`auto_day` 取严）；逐项判定与重试计数；L2 同拍同提案跳过；调用共享 `materialize`；结果文件/日志/告警；硬异常写 hold |
-| `control/proposal-import/channel.ts` / 新 `proposal-auto-io.ts` | L3 安全读/原子写 helper：`realpath`/逐级 `lstat` containment、目录/文件非符号链接、属主、mode 禁组其他写、大小有界；文件名日期=`date`、triage/L0 日期一致；就绪/控制文件校验；结果文件原子写 0600（不改 L2 请求/审批通道契约） |
-| `control/proposal-import/serve-wire.ts` | 装配组合面：`check()` 先 L2 人工后 L3 自动（共享锁，覆盖同拍同提案）；默认 `false` 返回 `undefined` 零副作用；`canary/on` 且 L2 交叉闸关不装配动作面；**密钥装载/启用条件改为 L2 面条件** `program.enabled && l2 && import.enabled`，不绑定 `proposalAutoCreate===false`；L3 不要求审批密钥；`ServeProposalImportConfigLike` 增加新键 |
-| `control/proposal-import/consumer.ts` | 抽出建单共用段后保留 L2 人工语义；`switchesOn` 改为枚举闸（不再硬要 `===false`）；修正/补齐平台二次校验精确匹配与测试；L2 索引/note 不回归；`isProposalKillEngaged` 口径与文档对齐 |
-| `control/proposal-import/index.ts` | 导出 auto 面/类型/严格解析器（维持边界） |
-| `scripts/ops/proposal-review.mjs` + `docs/quality/proposal-review.md` + `scripts/ops/proposal-review.test.mjs` | L1 `domain` 冻结枚举、`adopt` 必填/校验、worksheet 留空、`--finalize` 拒绝缺失/非法、`triage` 写入、`ready` 文件（可选）；文档与测试同步（§3.2） |
-| `scripts/ops/proposal-auto.mjs`（新，只读 dry-run） | 给定 `--company/--triage/--l0/--date/--mode/--seen/--now` 重算资格、白名单、去重、帽，输出 would-create/skip 原因；不写平台/台账/kv/公司目录，不调 LLM；供 canary 演练 |
-| `scripts/ops/proposal-auto-monitor.mjs`（新，只读） | 输出 §6 指标：自动建单数（按 created_day/auto_day）、跳过原因、重复、失败/blocked/retry-exhausted、日帽触发、索引/PATROL 写失败、kill/hold 状态；只读、无密钥/宿主路径 |
-| 测试：`apps/daemon/test/v2/control/proposal-import-auto.test.ts`、`-wiring.test.ts`、config 测试、`scripts/ops/proposal-auto.test.mjs`、`proposal-auto-monitor.test.mjs` | 按下方 AC 全量覆盖；无 skip/only/空断言；既有 L2 28 例与 config/gateway/control 回归全绿 |
+> **行预算铁律**：每文件 <600 行（`BC-S2`，`validation.ts`/`proposal-review*.mjs` 不在基线）。**v3 硬拆**：`validation.ts` 现有 573 行，只允许 ≤+15 行的小幅增量，不再塞入严格解析器/`analyzeAuto`/`buildAutoDescription`；`proposal-review.mjs`（553 行）与 `proposal-review.test.mjs`（512 行）的新增逻辑/用例拆到新 helper/测试文件。下面每个新增/改动文件均标注预计行数与不过 600 的理由；AC-22 须附 `wc -l` / boundaries gate 证据。
+
+| 文件/函数 | 预计行数（含理由/不过 600） | 改动 |
+|---|---|---|
+| `control/proposal-import/types.ts` | 127→约 175（仅常量/类型，无逻辑堆叠；<600） | 新增 `ProposalAutoCreateMode='false'|'canary'|'on'`、`ProposalAutoDeps`/`Outcome`、`AUTO_ACTOR='daemon:auto-l3'`、`PROPOSAL_AUTO_HOLD_KV_KEY='proposal.auto.hold'`、`PROPOSAL_AUTO_RUN_PREFIX='proposal.auto.run.'`、`PROPOSAL_AUTO_PENDING_PREFIX='proposal.auto.pending.'`、`PROPOSAL_AUTO_FIRST_SEEN_PREFIX='proposal.auto.firstSeen.'`、默认白名单/禁止域/枚举常量、`TriggerMode='posts'|'ready'|'manual'`；`ProposalImportSwitches.proposalAutoCreate` 改为枚举 + auto 开关 |
+| `assembly/serve/config-types.ts` | 445→约 470（纯类型/缺省字段；<600） | `proposalAutoCreate` 类型改枚举（默认 `'false'`）；`proposalProgram.autoCreateDailyCap:3`；`proposalL3:{trigger,runAfter,timezone,settleSeconds,graceMinutes,maxLagDays,domainAllowlist}` 缺省值；**不新增** `proposalProgram.killSwitch` |
+| `assembly/serve/config.ts` | 496→约 590（解析/拒启逻辑集中且只增必算分支；距 600 留 ≤10 行余量，若超则把 `proposalL3.*`/枚举解析抽 `config-proposal-l3.ts`） | 解析 `false`/`canary`/`on`：bool false 与字符串 `'false'` 归一、bool `true`/`'true'`/非法串 `CONFIG_INVALID`；解析 cap 0..3、trigger、runAfter、timezone（Intl）、settle、grace、maxLagDays、allowlist；禁止域交集/含 `other`/非法 token 拒启；新增解析/拒启测试（裸写与引号写法） |
+| `control/proposal-import/l3-auto.ts`（新） | 约 380（解析约 140 + 资格/枚举约 100 + `analyzeAuto` 约 60 + `buildAutoDescription` 约 70 + 常量/导入；纯函数零 IO，天然可拆测试；<600） | **承载 D1 迁出的全部 L3 纯逻辑**：严格解析 `parseStrictTriageForAuto`/`parseStrictL0ForAuto`（全行严格、非对象/坏行不跳过、全量重复扫描、整日 blocked）；`evaluateAutoEligibility({item,l0,merged,config})` 硬门槛/白名单/mechanical/验收（v3 非空数组口径）/原因码；`analyzeAuto`（不读 approvals/不验签）；`buildAutoDescription`（仅 `## 自动建单（L3）`）；L1 `domain` 枚举/必填规则；复用 `validation.ts` 的 `mergeAcceptance`/`approvedContentHash`/`hasHostPath` |
+| `control/proposal-import/validation.ts` | 573→≤588（仅 +≤15 行：`TriageItem`/`parseTriage` 保留 `domain/date/status/mechanical`；`analyzeProposal`→导出别名 `analyzeManual`；`buildDescription`→导出别名 `buildManualDescription`；**净新增近似 0，坚决不迁入 L3 严格解析/自动分支**，<600） | 保留 L2 原语与人工行为；`approvedContentHash` 公式不变；导出供 `l3-auto.ts` 复用的纯函数；L2 回归不变 |
+| `control/proposal-import/materialize.ts`（新） | 约 300（从 `consumer.ts` 392 行抽建单共用段约 200 + pending 恢复/帽统计含 pending 约 60 + 类型约 40；<600） | 共享建单函数：索引读写、平台二次校验（整行精确 `proposal_id`、**不可用 fail-closed**）、writeMode、`issues.create`、索引写入、PATROL note（actor 显式 `daemon:auto-l3`）；L2/L3 分上下文；建单成功后 pending 恢复（索引/PATROL 补写、不重复建单、写失败 fail-stop 信号返回给调用方）；日帽统计含 pending 占位；不含密钥/签名生成 |
+| `control/proposal-import/l3-trigger.ts`（新） | 约 420（门控/触发选择约 130 + settle/grace/firstSeen 约 70 + per-date 幂等约 50 + 逐项调度/retry/结果文件约 120 + 类型约 50；<600） | **承载 D1 的扫描/触发/幂等**：`createProposalAutoFace(deps)` 的 `check()`；门控（§5 交叉开关 + kill + hold fail-closed）；`posts/ready/manual` 最新未处理选择、`maxLagDays`/`stale`、settle/grace（无文件不 blocked；`proposal.auto.firstSeen.<date>` 持久化首见）；严格解析调用 `l3-auto`；`proposal.auto.run.<date>`（含 `triage_sha256`）幂等；日帽（委托 `materialize` 含 pending）；逐项判定与重试计数；L2 同拍同提案跳过；调用共享 `materialize`；写失败 fail-stop 本拍；结果文件/日志/告警；硬异常写 hold |
+| `control/proposal-import/channel.ts` / 新 `proposal-auto-io.ts` | channel 118→约 125（<600）；新文件约 180（安全读/原子写/校验各自小函数；<600） | L3 安全读/原子写 helper：`realpath`/逐级 `lstat` containment、目录/文件非符号链接、属主、mode 禁组其他写、大小有界；文件名日期=`date`、triage/L0 日期一致；就绪/控制文件校验；结果文件原子写 0600（不改 L2 请求/审批通道契约） |
+| `control/proposal-import/serve-wire.ts` | 136→约 155（组合面接线；<600） | 装配组合面：`check()` 先 L2 人工后 L3 自动（共享锁，覆盖同拍同提案）；默认 `false` 返回 `undefined` 零副作用；`canary/on` 且 L2 交叉闸关不装配动作面；**密钥装载/启用条件改为 L2 面条件** `program.enabled && l2 && import.enabled`，不绑定 `proposalAutoCreate===false`；L3 不要求审批密钥；`ServeProposalImportConfigLike` 增加新键 |
+| `control/proposal-import/consumer.ts` | 392→约 330（抽出建单共用段后净减；<600） | 保留 L2 人工语义；`switchesOn` 改为合法枚举闸（不再硬要 `===false`）；调用 `materialize`；平台二次校验精确匹配回归；L2 索引/note 不回归；`isProposalKillEngaged` 口径与文档对齐 |
+| `control/proposal-import/index.ts` | 7→约 15（导出 only；<600） | 导出 auto 面/类型/严格解析器（维持边界） |
+| `scripts/ops/proposal-review.mjs` | 553→≤590（只加 `import` 与 `domain`/`ready` 接线 ≤+35 行；**校验/就绪写文件逻辑外移**；<600） | L1 `--prepare` worksheet 增加 `domain` 留空占位；`--finalize` 调用 helper 校验/写 `triage` 与可选 `.ready`；不承载枚举表/文件原子写实现 |
+| `scripts/ops/proposal-review-domain.mjs`（新 helper） | 约 160（枚举/allowlist/token/宿主路径校验 + `.ready` 原子写 + 参数解析辅助；纯函数 + 小 IO；<600） | 承载 `proposal-review.mjs` 新增逻辑，避免 553 行主脚本逼近/超过 600；供 `proposal-review.test.mjs` 与新测试直接引用 |
+| `scripts/ops/proposal-review.test.mjs` | 512→≤570（仅改既有用例对 `domain`/`ready` 的接线断言 ≤+58 行；<600） | 既有 L1 回归与基础 `domain`/ready 用例；新增细粒度枚举/拒启/旧 triage 兼容用例放独立文件 |
+| `scripts/ops/proposal-review-domain.test.mjs`（新测试） | 约 220（独立覆盖 D2/L1 新契约；<600） | `adopt` 缺/非法 `domain` 拒 finalize、`pending-info/reject` 可空、`other`/禁止域不推断放行、`.ready` 内容哈希/原子写、旧 triage 兼容 |
+| `docs/quality/proposal-import-l2.md` | 322→约 340（文档；<600） | **D2 同步**：§2.1.6（第6条，L2 动作条件=合法枚举 `false|canary|on`，不再绑定 `===false`；保留「默认 false；L2 人工路径不因 L3 开启而放宽」）；§8.2 配置表（`proposalAutoCreate` 改枚举 `false|canary|on`，默认 `false`，bool `false` 兼容，bool `true`/`'true'`/未知串拒启=有意变更）；§5 dry-run 输出/退出码口径同步枚举（`true` 从不动作改为非法/unsafe 拒绝）；§8.4/§8.5 启用与 canary 步骤同步（L2 启用默认保持 `false` 或合法枚举，L3 由 `canary/on` 另开；密钥装载按 L2 面条件） |
+| `docs/quality/proposal-review.md` | 文档（<600） | L1 `domain` 冻结枚举、`adopt` 必填/校验、worksheet 留空、`--finalize` 拒绝缺失/非法、`triage` 写入、`ready` 文件说明；`schema_version` 仍 `proposal-review-v1` |
+| `scripts/ops/proposal-auto.mjs`（新，只读 dry-run） | 约 260（只读回放；<600） | 给定 `--company/--triage/--l0/--date/--mode/--seen/--now` 重算资格、白名单、去重、帽，输出 would-create/skip 原因；不写平台/台账/kv/公司目录，不调 LLM；供 canary 演练 |
+| `scripts/ops/proposal-auto-monitor.mjs`（新，只读） | 约 280（只读指标；<600） | 输出 §6 指标：自动建单数（按 created_day/auto_day）、跳过原因、重复、失败/blocked/retry-exhausted、日帽触发、索引/PATROL 写失败、kill/hold 状态；只读、无密钥/宿主路径 |
+| 测试：`apps/daemon/test/v2/control/proposal-import-auto.test.ts`（约 430）、`-wiring.test.ts`（约 300）、`scripts/ops/proposal-auto.test.mjs`（约 240）、`proposal-auto-monitor.test.mjs`（约 220）、config/ops 相关新用例 | 各文件均 <600；按主题拆分，避免单测文件膨胀 | 按下方 AC 全量覆盖；无 skip/only/空断言；既有 L2 28 例与 config/gateway/control 回归全绿 |
 
 ### 7.2 验收标准（编号 AC + 证据，M8）
 
@@ -265,21 +275,22 @@
 | AC-05 | `maxLagDays` 边界与 stale | `date相差=maxLagDays` 可处理；>`maxLagDays` 记 `stale-exceeds-maxlag`、不建单、告警、不回头补更早日期（T/I） | 单测 + dry-run 输出 |
 | AC-06 | 跨零点/时区/DST/停机多日 | 配置时区与宿主不同、DST 跳变/回拨、跨日运行、连续多日停机重启：仅处理最新合法候选、不爆发、不重复、不因整点漏单；`proposal.auto.run.<date>` 幂等（T/I） | 时区/时钟注入测试 + 结果文件 |
 | AC-07 | 触发模式 | `posts/ready/manual` 各自候选集；无 ready/控制文件常态；坏/哈希不符 ready、坏控制文件 blocked+告警（T/I） | 模式单测 |
-| AC-08 | 半成品/settle/grace | mtime 太新等待不标 done；文件出现后超 `graceMinutes` 仍不稳定 → blocked+告警；无文件不计时（T/I） | settle 测试 |
+| AC-08 | 半成品/settle/grace | mtime 太新等待不标 done；文件出现后超 `graceMinutes` 仍不稳定 → blocked+告警；无文件不计时；首见时刻 `proposal.auto.firstSeen.<date>` 持久化，重启/停机后计时不重置（T/I） | settle/重启测试 |
 | AC-09 | `domain` L1 契约与旧 triage | 旧 triage 无 `domain` 全 skip（`white-list-domain-missing`）+ 留痕；新 triage `docs/tests/readonly-ops/scripts/config-ops/observability` 通过；`adopt` 缺/非法 `domain` 被 `proposal-review.mjs --finalize` 拒绝；`other`/禁止域拒；不得推断（T/I） | `proposal-review.test.mjs` + L3 单测 |
 | AC-10 | L0/L2 hash 不受影响 | `proposal-format.md`/L0 无变更；`approvedContentHash` 用既有公式复算既有 L2 审批 hash 不变；L2 既有 28 例全绿（T/I） | hash fixture + 回归输出 |
 | AC-11 | 严格 L0/triage 解析 | 任意非空坏 JSON/非对象/坏字段/缺配对/日期不一致/重复键 → 整日 blocked；坏 L0 行不静默跳过；批内重复按 skip/冲突 blocked；全量扫描（T） | 解析器单测 + 故障注入 |
 | AC-12 | 文件安全与泄露 | 符号链接（含中间目录）、属主/mode 过宽、超长、日期文件名不匹配、缺 L0、L0 坏行、结果文件 0600 原子写；结果/日志/描述无密钥/宿主路径/原始坏行（T/I + P） | 故障注入 + scan 结果 |
 | AC-13 | 去重/重复/整行边界 | 索引命中、批内重复、`PROP-...-2` vs `PROP-...-20` 整行精确不误命中、平台二次校验命中补跳不建第二张、跨报告同键只建一次（T/I） | 单测/集成 |
 | AC-14 | 平台二次校验不可用 | `issues.list` 抛错/不可用 → `platform-double-check-unavailable` fail-closed，不建单 + 告警，不退化为仅索引（T/I） | 集成测试 |
-| AC-15 | 日帽口径与 L2 独立 | canary=1/on=3/配置 0/3 上限；按 `created_day` 与 `auto_day` 取严统计；过滤 `proposal.auto.*`/`seen`/`import`；唯一 `proposal_id` 去重；L2 人工日帽不混算（T/I） | 帽测试 + 查询 fixture |
+| AC-15 | 日帽口径与 L2 独立 | canary=1/on=3/配置 0/3 上限；按 `created_day` 与 `auto_day` 取严统计；过滤 `proposal.auto.*`/`seen`/`import`；**仍存在的 `proposal.auto.pending.*` 占位计入帽**；唯一 `proposal_id` 去重；L2 人工日帽不混算（T/I） | 帽测试 + 查询 fixture |
 | AC-16 | L2/L3 同拍同提案 | L2 当前/待处理同 `proposal_id`（含 L2 验签/权限失败终止）→ L3 本拍 skip（`l2-pending`/`l2-handled`）；L2 成功建单后 L3 索引跳过；L2 失败后下一拍按条件可接管（T/I） | 组合面集成测试 |
-| AC-17 | 建单成功但索引/PATROL 写失败 | 索引写失败→pending 保留、下拍补写索引、不重复建单；PATROL 写失败→下拍补审计至多一次重复、不重复建单；达重试上限 `retry-exhausted` 计入 done + 告警（I） | 故障注入集成 + 结果/指标 |
+| AC-17 | 建单成功但索引/PATROL 写失败 | 索引写失败→pending 保留、**本拍 fail-stop（后续项不处理）**、下拍补写索引、不重复建单；PATROL 写失败→下拍补审计至多一次重复、不重复建单；达重试上限 `retry-exhausted` 计入 done + 告警（I） | 故障注入集成 + 结果/指标 |
 | AC-18 | 重启中断/重试/幂等 | 建单前/后崩溃注入、`proposal.auto.run.<date>=running` 恢复、失败不写索引、装单成功不重复、triage 重跑改写 hash → 告警+需人工复位（T/I） | 崩溃注入 + 集成 |
 | AC-19 | 描述/审计/索引自动语义 | 自动描述仅 `## 自动建单（L3）`，无 `## 人工确认`/`approved_at`/`key_id`/`approved_content_hash`/`signature`；保留必需字段与验收块；`PATROL` actor 显式 `daemon:auto-l3`（不沿用 `deps.auditActor`），failed/skipped 不落 PATROL；自动索引无 `approved_*`/`key_id`（T/I） | 逐字段断言测试 |
 | AC-20 | kill/hold 与未知态 | kill/hold 缺省/空串/`false` 未置位；`1`/`0`/未知态 fail-closed；hold 仅停 L3、L2 人工仍建；kill 两路停；清除需授权留痕；默认关与 canary/on 下密钥装载条件正确（T/I） | 集成测试 + 配置测试 |
 | AC-21 | dry-run 与监控只读 | `proposal-auto.mjs --company/--seen/--now` 历史 triage 只读回放（当前无 domain 全 skip）；`proposal-auto-monitor.mjs` 输出 §6 指标且只读零写入；输出无宿主路径/密钥（D/P） | dry-run 输出 + 只读核验 |
-| AC-22 | 全量门禁 | `bun run test`、`bun run typecheck`、`node scripts/guards/boundaries.mjs`、`node scripts/ops/precommit-gate.mjs` 全 exit 0；无 skip/only/空断言（T/I） | 命令输出留档 |
+| AC-22 | 全量门禁 | `bun run test`、`bun run typecheck`、`node scripts/guards/boundaries.mjs`、`node scripts/ops/precommit-gate.mjs` 全 exit 0；无 skip/only/空断言；新增/改动文件 `wc -l` 均 <600（含 `proposal-import-l2.md` 同步已落盘）（T/I） | 命令输出留档 |
+| AC-23 | D3 失败路径硬帽（补） | cap=1，首项建单成功但索引写失败→当拍立即停止、次项不得建单（不标 done/保持 running）；pending 计入帽；下拍/重启先补写索引（幂等不覆盖）并清 pending，平台票据仅 1 张、不重复建单、日帽不超 1；PATROL 写失败同样本拍停止（I + 重启注入） | 故障注入集成 + 结果/监控指标 |
 
 ### 7.3 不破坏 L2 人工路径
 
@@ -304,7 +315,7 @@
 - [ ] dry-run 历史 triage + L0：无 `domain` 全 skip 并给出 `white-list-domain-missing`；构造 fixture 下 P2-low 域通过、P0/P1/medium/high/禁止域/`other` 不通过。
 - [ ] 迟到 triage 演练：复现 12-21 15:05/12-23 10:17/12-24 10:05 时间线，`runAfter` 后每拍扫描可建；无文件常态不 blocked；`maxLagDays` 边界/stale；跨零点/DST/停机多日不爆发。
 - [ ] fake/staging：canary 第 1 张建单成功（初始态新单、无 assign/approve、验收块、自动描述、PATROL actor）；第 2 张同键/重复请求跳过不建；迟到 triage 同 `created_day` 超帽 skip。
-- [ ] 失败演练：网关抛错不写索引、未标 done、下拍重试；连续失败达上限告警；坏 JSON/缺 L0/坏 L0 整日 blocked 零建单；平台二次校验不可用 fail-closed；**建单成功但索引/PATROL 写失败**下拍补写且不重复建单。
+- [ ] 失败演练：网关抛错不写索引、未标 done、下拍重试；连续失败达上限告警；坏 JSON/缺 L0/坏 L0 整日 blocked 零建单；平台二次校验不可用 fail-closed；**建单成功但索引/PATROL 写失败**下拍补写且不重复建单；**cap=1 首项索引写失败→本拍 fail-stop 次项不建、pending 计入帽、重启补写后仍仅 1 张**；blocked 后文件改写仅告警不自动重评。
 - [ ] 跨路径/同拍演练：L2 当前/待处理同提案（含 L2 失败）时 L3 跳过；L2 成功建单后同拍/跨拍不重复。
 - [ ] 热停演练：`proposal.auto.hold=1` 仅停 L3、L2 人工请求仍可建；`proposal.kill=1` 两路均停；空串/`0`/未知值 fail-closed；恢复需显式清位并获授权留痕。
 - [ ] 回退演练：`on → canary → false`（含重启窗口/备份还原/health）、确认已建单与在途单未被删/关/杀；triage 重跑改写已 done 日期触发告警并需人工复位。
@@ -313,7 +324,7 @@
 ## 9. 风险与未决问题（待制作人拍板）
 
 1. **批准点与节奏**：是否确认「L2 满 2 周（2027-01-04/06）且零事故 → 制作人书面批 canary（≤1/日、仅 P2-low）→ canary ≥7 日达标 → 再书面批 on（≤3/日）」且每档不自动升级？12-21 首日 L2 缺陷/3 张坏单是否计入「零事故」窗口，请裁定。
-2. **`domain` 冻结枚举与历史回填**：是否同意 §3.2 枚举（允许 `docs/tests/readonly-ops/scripts/config-ops/observability`，硬禁止 `cross-dept/contract/permission/security/production-config/budget/organization/deployment/credentials`，`other` 默认拒绝）？历史无 `domain` triage 是否确认全部 skip、不自动回填（需要时重跑 L1 或走 L2 人工）？是否还需排除 `tests`/`scripts`/`config-ops` 等更保守条件？
+2. **`domain` 冻结枚举与历史回填（v3 白名单拍板点）**：是否同意 §3.2 枚举（允许 `docs/tests/readonly-ops/scripts/config-ops/observability`，硬禁止 `cross-dept/contract/permission/security/production-config/budget/organization/deployment/credentials`，`other` 默认拒绝）？**实施单前置确认**：制作人须在写代码前书面确认默认 allowlist，尤其 `scripts`/`config-ops` 是否保留；未获确认前实现默认收紧为 `docs,tests,readonly-ops,observability`。历史无 `domain` triage 是否确认全部 skip、不自动回填（需要时重跑 L1 或走 L2 人工）？是否还需排除 `tests`/`scripts`/`config-ops` 等更保守条件？
 3. **日帽与计数口径**：canary 1/日、on 3/日（全局自动建单，按 `created_day` 与 `auto_day` 取严、只计成功建单、不跨日补建）是否确认？L2 人工日帽独立、L3 不占人工帽是否确认？`autoCreateDailyCap` 是否允许调小至 0（禁自动）？
 4. **触发时点/迟到窗口**：默认 `trigger=posts`、`runAfter=09:00`、`timezone`=daemon 本地时区（建议固定公司时区）、`settleSeconds=60`、`graceMinutes=60`、`maxLagDays=3`、允许处理窗口内最新迟到 triage、不批量补历史，是否确认？是否需要默认启用 `ready` 信号或更晚/更早时点？
 5. **无人值守失败告警渠道**：当前设计为结果文件 + 日志 `[ALERT]` + Lead/PR-1 每日巡检 + 只读监控脚本；是否需要在首期就接入现有通知/升级通道主动告警（不新增事件词的前提下另立单）？告警接收人/时限（如 blocked 30 分钟内）请指定。
@@ -322,7 +333,7 @@
 8. **审计 actor 命名**：事件/索引 actor 用 `daemon:auto-l3`（与既有系统 actor 风格一致），不使用 LEAD-0/制作人/`SYSTEM`；如制作人希望固定 `SYSTEM`/`AUTO-L3` 请指定（仅命名，不改语义）。
 9. **`killSwitch` 配置键取舍**：本设计**删除**原 `proposalProgram.killSwitch`（当前代码不存在），统一只保留 kv `proposal.kill`；是否确认不再新增 yaml 配置键？
 
-## 10. 修订记录（对 review M1-M8 逐项去留）
+## 10. 修订记录（对 review M1-M8 逐项去留 + v3 delta-review D1-D3）
 
 > 对应关系：任务 M1=review M1；任务 M2=review M2；任务 M3=review M3-M7 合并；任务 M4=review M8。所有 M 项均已在 v2 修订关闭（文档层），实现层待另立实现单按 §7 验收。
 
@@ -343,3 +354,16 @@
 | 建议项 5（yaml 引号/固定时区） | **已采纳** | §5 生产 yaml 流程建议枚举加引号、固定公司时区 |
 | 建议项 6（dry-run 确定性） | **已采纳** | §7.1 dry-run 支持 `--company/--seen/--now`，只读不泄露宿主路径；AC-21 |
 | 建议项 7（同日多份/缺验收原因码） | **已采纳** | §2.2 候选取最新日期且 per-date 幂等/hash 告警；§3.1/§3.2 明确 `skip:missing-acceptance-criteria` 等 skip 原因码 |
+
+### 10.1 v3 修订（2026-12-25，按 `proposal-import-l3.delta-review.md`）
+
+| 项 | 去留 | 落点与处理说明 |
+|---|---|---|
+| D1（阻断）文件行预算与 600 行门禁 | **已采纳并关闭（文档 v3）** | §2.1、§4.1、§7.1：`validation.ts`（573）只保留 L2 原语/人工分支（≤588）；严格解析/资格/`analyzeAuto`/`buildAutoDescription` 迁新 `l3-auto.ts`（约 380）；扫描/触发/幂等迁新 `l3-trigger.ts`（约 420）；共享建单 `materialize.ts`（约 300）；IO `proposal-auto-io.ts`（约 180）；`proposal-review.mjs`（553）只接线、新 helper `proposal-review-domain.mjs`（约 160）；`proposal-review.test.mjs`（512）只小改、新测试文件（约 220）；每个文件标注预计行数与不过 600 理由，AC-22 加 `wc -l`/boundaries 证据 |
+| D2（阻断）L2 文档同步 | **已采纳并关闭（文档 v3）** | §7.1 新增 `docs/quality/proposal-import-l2.md` 行：明确同步 §2.1.6（第6条）、§8.2 配置表、§5 dry-run 口径、§8.4/§8.5 开关与密钥装载条件；`proposalAutoCreate` 枚举 `false|canary|on`、默认 `false`、bool `false` 兼容、bool `true`/`'true'` 拒启；保持「默认 false；L2 人工路径不因 L3 开启而放宽」、L2 文档与代码一致；`consumer`/`serve-wire` 不再绑 `===false` |
+| D3（必须收口）失败路径硬帽 | **已采纳并关闭（文档 v3）** | §3.4、§4.2：索引/PATROL 写失败**本拍失败即停**（后续项不处理、不标 done、保持 running）；同时 **pending 计入日帽**（`proposal.auto.pending.*` 与索引并集按唯一 `proposal_id` 计，双保险取更严）；下拍/重启先补写索引并清 pending、不重复建单；新增 AC-23（cap=1 首项索引失败→次项不建，重启补写后不超帽不重复） |
+| 澄清 1：验收字段口径 | **已采纳** | §3.1/§3.2：`item.acceptance_criteria` 必须存在且为非空数组（`[]`/缺键均 `skip:missing-acceptance-criteria`）；合并 problem/为空→`acceptance-incomplete`；字段坏→`invalid-acceptance-criteria`；L0 不单独兜底 |
+| 澄清 2：`blocked` 后文件改写 | **已采纳** | §2.2：`triage_sha256` 变化仅告警 `triage-rewritten-after-blocked` 并保持 blocked，需人工复位 `proposal.auto.run.<date>` 留痕后才重评，不自动重评 |
+| 澄清 3：平台整行匹配措辞 | **已采纳** | §3.3：改为「保持/抽取整行精确匹配，现 `consumer.ts:37-40` 已整行匹配，迁移不得回退子串」；回归覆盖 `PROP-...-2` vs `PROP-...-20` |
+| 澄清 4：grace 首见时刻持久化 | **已采纳** | §2.2、§7.1：`daemon_kv proposal.auto.firstSeen.<date>` 持久化首见 ISO 时刻，首次发现先写再计时，重启不重置，done/blocked 后清除；AC-08 覆盖 |
+| 澄清 5：默认白名单拍板点 | **已采纳** | §9-Q2：实施单前置确认默认 allowlist（尤其 `scripts`/`config-ops`），未确认前默认收紧为 `docs,tests,readonly-ops,observability`；与 D 冲突时以 D 为准 |
