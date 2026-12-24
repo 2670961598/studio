@@ -181,3 +181,9 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 18:15 制作人「全部东西都由你决定，代签即可，尽快把策划这部分完全跑起来」→ 决定提前关口：18:24 in-flight=0 备份并重启；18:25:22 pid 54924 健康；`proposalSourceHold=true`、`proposalAutoCreate=canary`、`proposalAutoImplement=canary`；无 auto/l4 键；L2 正常。
 - 今日无合规 L3 候选（12-24 triage 无 domain/kind、P2 medium/pending）；12-25 09:00 报告 + triage（带字段）为首次候选窗口；Lead 代签 release；≤1/日。
 - 文档：`自由化-策划闭环提前开启-2026-12-24.md`、路线图 §九；回滚备份；未用 agy。
+
+## 2026-12-24 18:35 提前开启后准备
+- S/L3/A canary 生效；今日无 L3 候选；首次候选 12-25 09:00 report + triage（带 domain/kind）。
+- 首次候选运行手册写入提前开启档 §六；release 签名 helper 自检通过（`/tmp/l4-release.mjs --check`；Lead keyId k-d213…；HMAC 一次性 12h）。
+- 新功能候选 backlog 初稿：`feature-backlog-2026-12-24.md`（FEAT-001..006；仅候选池；feature 试点在 L4 on 后，需六步；不自动 feature）。
+- 12-25 已备：09:30 值守；P1 12-24-01/P2 12-24-02/P2 12-21-02 人工日批；2058 A5 待下槽报告；1899 A2 第 2/7 日。
