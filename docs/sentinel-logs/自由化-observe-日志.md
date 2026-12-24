@@ -159,3 +159,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - L1 `proposal_kind` 已实现（ops|feature，仅 adopt 必填；不默认 feature；历史 unrecognized）；L3 canary 前置（domain + proposal_kind）已具备；旧 triage 保守 skip。
 - 下一步：12-25 值守第 3/7 日 + 日批（P1 12-24-01、P2 12-24-02、P2 12-21-02）；12-30 A2→1899；开 S（true）+ L3 canary 约 2027-01-04/06；L4 A/release 另立实现。
 - 未用 agy；L3/S 均默认关；生产健康。
+
+## 2026-12-24 13:50 L4 部件 A 状态
+- A 实现 `0aa5a318`（默认关）：配置/放行/白名单/release/日帽/审计/监控/dry-run 已写；56 tests/双 typecheck/boundaries/gate PASS；独立复验 **需修订**（6 必改，4 项=builder 自列未做：diff 闸接入、L3 写 proposal_kind、dispatch-failed 对账、自动降级/监控）。
+- A 未部署；S 已默认关部署；L3 canary 与 L4 canary 门槛不变；修复 builder 进行中（50 分钟盒）。
+- 12-25 已备：P1 12-24-01、P2 12-24-02、P2 12-21-02；204? 报告 09:00 后 Triage builder 需带 domain+proposal_kind；2058 A5 下槽报告；未用 agy。
