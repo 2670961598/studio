@@ -364,7 +364,14 @@ function parseBlock(block) {
   }
 }
 
-const NEW_FIELD_RE = /^\s*(?:[-*+]\s+)?(background|expected|acceptance_criteria|priority|risk_level)\s*[:：=]\s*(.*)$/i
+const NEW_FIELD_RE = /^\s*(?:[-*+]\s+|\d+[.)、]\s+)?(background|背景|问题|现状|expected|期望|一句话|acceptance_criteria|验收标准|acceptance|priority|优先级|risk_level|风险等级)\s*[:：=]\s*(.*)$/iu
+const NEW_FIELD_ANY_BULLET_RE = /^\s*(?:[-*+]\s+|\d+[.)、]\s+)[\p{Script=Han}A-Za-z_][\p{Script=Han}A-Za-z0-9_ ]{0,20}\s*[:：=]/u
+const NEW_FIELD_ALIAS = {
+  background: 'background', 背景: 'background', 问题: 'background', 现状: 'background',
+  expected: 'expected', 期望: 'expected', 一句话: 'expected',
+  acceptance_criteria: null, 验收标准: null, acceptance: null,
+  priority: null, 优先级: null, risk_level: null, 风险等级: null,
+}
 
 function extractNewFields(lines) {
   const map = { background: [], expected: [] }
@@ -372,14 +379,20 @@ function extractNewFields(lines) {
   for (const line of lines) {
     const m = NEW_FIELD_RE.exec(line)
     if (m) {
-      const key = m[1].toLowerCase()
-      if (key === 'background' || key === 'expected') { cur = key; map[key].push(m[2]) }
-      else cur = null
+      const key = NEW_FIELD_ALIAS[m[1].toLowerCase()] ?? NEW_FIELD_ALIAS[m[1]] ?? null
+      cur = key
+      if (key) map[key].push(m[2])
       continue
     }
+    if (NEW_FIELD_ANY_BULLET_RE.test(line)) { cur = null; continue }
     if (cur) map[cur].push(line)
   }
-  return { background: squash(map.background.join('\n')), expected: squash(map.expected.join('\n')) }
+  const background = squash(map.background.join('\n'))
+  const expected = squash(map.expected.join('\n'))
+  // 仅给「一句话」无显式背景时，background 同取 expected（与旧格式无「建议」标记时同正文口径一致，不丢信息）
+  if (!background && expected) return { background: expected, expected }
+  if (!expected && background) return { background, expected: background }
+  return { background, expected }
 }
 
 function newPriorityOf(heading, fullText) {

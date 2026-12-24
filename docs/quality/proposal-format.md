@@ -95,11 +95,14 @@
 - **标题形态**：`### PROP-YYYYMMDD-NN（P1）标题`、`### PROP-YYYYMMDD-NN (P1) 标题`，
   或无括号但正文/行内给出 `priority` 的 `### PROP-YYYYMMDD-NN 标题`；块范围到下一个
   `### ` 或 `## ` 标题（围栏内标题不算边界）。
-- **字段提取**：`- background：`、`- expected：`（中英文冒号；续行并入直到下一字段/标题）；
+- **字段提取**：`- background：`、`- expected：`（中英文冒号；续行并入直到下一字段/未知标签行/标题）；
+  中文兼容别名（12-24 起）：`- 一句话：`→`expected`（多条/多别名按序拼接）；`- 背景：`/`- 问题：`/`- 现状：`→`background`；
+  仅给 `一句话` 无显式背景时 `background` 同取 `expected`（同旧格式无「建议」标记口径，不丢信息）；
+  `- 评分预判：` 等未知标签行终止续行，不并入任何字段。
   `priority` 取标题括号 `P0–P3`，否则 `- priority：`/行内 `priority=`，否则 `P2`；
   `risk_level` 取显式 `risk_level=low|medium|high` / `- risk_level：`，缺省 `medium`。
-- **散文验收**：`- acceptance_criteria：…` 或块内无结构化 JSON/fenced 验收 → `acceptance_criteria=[]`、
-  `status=pending-info`、`pending_details.reason=prose-acceptance-criteria`；绝不伪造结构化验收；
+- **散文验收**：`- acceptance_criteria：…` / `- 验收标准：…`（12-24 起中文散文）或块内无结构化 JSON/fenced 验收 →
+  `acceptance_criteria=[]`、`status=pending-info`、`pending_details.reason=prose-acceptance-criteria`；绝不伪造结构化验收；
   `title`/`background`/`expected` 仍正常提取。若块内提供合法结构化验收（fenced `acceptance`/`json`、
   注释、行内 JSON），仍按既有规则判 `collected`。
 - **不重复解析**：已按既有「今日提案」格式识别的 `PROP` 不再由新段解析重复产出；文件内同
@@ -146,6 +149,10 @@ node scripts/ops/precommit-gate.mjs
 - 12-19 `LOCAL-1762`：6 条 `PROP-20261219-01…06` 仍 `found=6/parsed=6/skipped=0`（内嵌验收）。
 - 12-22 `LOCAL-1937`（新段格式）：4 条 `PROP-20261222-01…04` 均识别，`found=4/parsed=4/pending=4/skipped=0`，
   散文验收全 `pending-info`（`prose-acceptance-criteria`），`priority` 取标题，`risk_level` 显式/缺省。
+- 12-23 `LOCAL-1994`：仍 `found=4/parsed=4/pending=0`（既有格式无回归）。
+- 12-24 `LOCAL-2054`（中文散文段「一句话/验收标准」）：3 条 `PROP-20261224-01…03`，
+  `found=3/parsed=3/pending=3/skipped=0`，`expected` 取「一句话」非空，`background` 无显式背景时同取，
+  `acceptance_criteria=[]` + `status=pending-info`（`prose-acceptance-criteria`），不伪造结构化验收。
 - 历史抽样：`LOCAL-1648` 5 条、`LOCAL-1591` 6 条（段头基号）均为 `pending-info`。
 - 验收：A1 解析/计数正确；A2 重跑同字节、重复不重出、源不改；A3 零平台/台账/schema/事件词改动，
   `node --test` 与 `precommit-gate` exit=0；A4 独立 verifier + Lead 验收。

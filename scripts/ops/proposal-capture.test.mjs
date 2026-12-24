@@ -483,3 +483,83 @@ test('parseReportText：12-19 式今日提案不受新段解析影响', () => {
   assert.equal(r.entries[0].expected, '做法一。')
   assert.deepEqual(r.entries[1].acceptance_criteria, [{ id: 'B1', check: '接线正确', evidence: '配置' }])
 })
+
+const PLAN_1224 = [
+  '# plan · DEMO-2024 att1（12-24 中文散文提案段样式）',
+  '',
+  '## 四、今日提案（PROP-20261224-01…03；均为只读件，验收标准内嵌 A1–A4）',
+  '### PROP-20261224-01 验收挂起家族核收件（P1）',
+  '- 一句话：4 张已交付未 CLOSE（1899/1999/2000/2001）逐日年龄/证据就绪核收，供制作人签收决策，不代签。',
+  '- 评分预判：①使命 2②可验收 2③收益成本 2④重复 1⑤前置 2⑥契约 2。预判 adopt。',
+  '- 验收标准：A1 家族状态表行——4 单 mirror state＋hold status＋年龄逐日（证据：台账只读查询＋报告行）。',
+  '',
+  '### PROP-20261224-02 成本桶边界残余带校准件（P2，承已 adopt 的 PROP-20261223-02 增量）',
+  '- 一句话：邻桶残余 −$2.95/+$2.94 净≈0 已两桶实证，把 ±$3 带规则成文并入预测口径，三桶定案。',
+  '- 验收标准：A1 三桶残余行——12-21 −$2.95／12-22 +$2.9505／12-23 关账实测（证据：cost-close 事件注）。',
+  '',
+  '### PROP-20261224-03 watchdog 死靶告警摆动观测件（P3）',
+  '- 一句话：窗末死靶 recoveryTimes 3 跳＋lastAlertAt 同刻但 lastOkAt 未动——摆动面首次成案。',
+  '- 验收标准：A1 摆动面行——3+1 跳时点/间隔（证据：watchdog-state 快照）；A2 不变量行（证据：快照前后对照）。',
+  '',
+  '### 附：A2 值守逐槽续表',
+  '| 日期 | 晨档双件 | 状态 |',
+  '|---|---|---|',
+  '| 12-24 | 待下槽核 | ⏳ |',
+  '',
+  '## 五、下槽移交',
+  '1. 沿用正文不提取。',
+].join('\n') + '\n'
+
+test('parseReportText：12-24 中文散文段——一句话→expected、评分预判不污染、验收标准散文仍 pending-info', () => {
+  const r = parseReportText(PLAN_1224, '.AIWS/departments/研发部/PLN-1/tickets/DEMO-2024/att1/deliverables/plan.md')
+  assert.equal(r.found, 3)
+  assert.deepEqual(r.skipped, [])
+  assert.deepEqual(r.entries.map((e) => [e.proposal_id, e.priority, e.risk_level, e.status]), [
+    ['PROP-20261224-01', 'P1', 'medium', 'pending-info'],
+    ['PROP-20261224-02', 'P2', 'medium', 'pending-info'],
+    ['PROP-20261224-03', 'P3', 'medium', 'pending-info'],
+  ])
+  assert.ok(r.entries.every((e) => e.expected.length > 0), '一句话→expected 非空')
+  assert.ok(r.entries.every((e) => e.background.length > 0), '无显式背景时同取 expected，不丢信息')
+  assert.ok(r.entries.every((e) => e.pendingReason === 'prose-acceptance-criteria'))
+  assert.ok(r.entries.every((e) => e.acceptance_criteria.length === 0), '验收标准散文不得伪造结构化验收')
+  assert.equal(r.entries[0].expected, '4 张已交付未 CLOSE（1899/1999/2000/2001）逐日年龄/证据就绪核收，供制作人签收决策，不代签。')
+  assert.ok(!r.entries[0].expected.includes('评分预判'), '未知中文标签终止续行，不并入 expected')
+  assert.equal(r.entries[1].expected, '邻桶残余 −$2.95/+$2.94 净≈0 已两桶实证，把 ±$3 带规则成文并入预测口径，三桶定案。')
+  assert.equal(r.entries[2].expected, '窗末死靶 recoveryTimes 3 跳＋lastAlertAt 同刻但 lastOkAt 未动——摆动面首次成案。')
+
+  const cliR = (() => {
+    const { company } = (() => {
+      const dir = mkdtempSync(path.join(os.tmpdir(), 'proposal-capture-1224-'))
+      const company = path.join(dir, 'demo-co')
+      mkdirSync(path.join(company, '.AIWS'), { recursive: true })
+      return { company }
+    })()
+    try {
+      putPlan(company, 'DEMO-2024', PLAN_1224)
+      const out = cli(['--root', company, '--json'])
+      assert.equal(out.status, 0, out.stderr)
+      return JSON.parse(out.stdout)
+    } finally {
+      rmSync(path.dirname(company), { recursive: true, force: true })
+    }
+  })()
+  assert.deepEqual([cliR.found, cliR.parsed, cliR.pending, cliR.skipped], [3, 3, 3, 0])
+})
+
+test('parseReportText：中文 背景/问题/现状 映射 background；验收标准行不并入正文', () => {
+  const txt = [
+    '## 五、本槽新提案',
+    '### PROP-20261224-20（P2）背景别名件',
+    '- 问题：验收挂起 4 张。',
+    '- 一句话：逐日核收。',
+    '- 验收标准：只读核对（散文）。',
+  ].join('\n') + '\n'
+  const r = parseReportText(txt)
+  assert.equal(r.entries.length, 1)
+  assert.equal(r.entries[0].background, '验收挂起 4 张。')
+  assert.equal(r.entries[0].expected, '逐日核收。')
+  assert.equal(r.entries[0].status, 'pending-info')
+  assert.equal(r.entries[0].pendingReason, 'prose-acceptance-criteria')
+  assert.deepEqual(r.entries[0].acceptance_criteria, [])
+})
