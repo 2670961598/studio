@@ -22,7 +22,7 @@
   人工确认块与 L3 信号/索引矛盾 = `provenance-ambiguous`；含 `- proposal_id:`/坏索引/未知索引 = `provenance-unknown`。
 - L2 人工单（`## 人工确认` 或有效 L2 索引）与无提案标记普通单：**不 hold**，路径与行为不变。
 - 索引读失败：仅已确认/疑似 L3 与 proposal_id 未知来源 hold；不误 hold L2/普通单。
-- 性能/历史：每拍仅 1 次有界 daemon_kv 索引读（`proposal.seen.%`/`proposal.PROP-%`/`proposal.auto.pending.%`），0 次 events 查询，无 PATROL 快照/缓存。历史无索引 L3 单（早于本修复建单）不在每拍 hold 面，需人工或一次性只读脚本按 PATROL note 核验后另行处置。
+- 性能/历史：S 每拍仅 1 次有界 daemon_kv 索引读（`proposal.seen.%`/`proposal.PROP-%`/`proposal.auto.pending.%`），0 次 events 查询，无 PATROL 快照/缓存。A 读取边界：每拍 1 次三族索引列表（`entryMap` 只建一次）+1 次 `proposal.l4.dispatch.%` 精确族（A 自身日帽/对账）+候选单/闸态精确单键（release/consumed/violation/hold）；`proposal.l4.*`/`auto.run.*`/`attempt`/`firstSeen` 不进通用列表，不用 `proposal.%`/`proposal.l4.%` 宽查，0 次 events 全表扫描；每拍读取量有界，随提案/授权单增长但不随 events 增长。历史无索引 L3 单（早于本修复建单）不在每拍 hold 面，需人工或一次性只读脚本按 PATROL note 核验后另行处置。
 - 命中后：本地决策 `L3_SOURCE_HOLD`；不占泳道、不占动作槽、不耗 attempt、不写 DISPATCH/decision 事件、不写
   `proposal.seen.*`、不自动 assign；已派发/在途 L3 单不回收、不改态。`proposal.kill`/`proposal.auto.hold`/`proposal.l4.hold`
   置位时 S 仍 hold（不放行），且 S 不自动清任何开关；后续部件 A/release 另单实现。

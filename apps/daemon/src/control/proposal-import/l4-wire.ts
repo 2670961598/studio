@@ -26,7 +26,22 @@ function ledgerStore(ledger: Ledger): ProposalImportStore {
     kvDelete: (key) => { ledger.db.prepare('DELETE FROM daemon_kv WHERE key = ?').run(key) },
     appendEvent: (rec) => ledger.appendEvent(rec),
     listProposalEntries: () => {
-      const rows = ledger.db.prepare("SELECT key, value FROM daemon_kv WHERE key LIKE 'proposal.%'").all() as unknown as Array<Record<string, unknown>>
+      // 仅取 L2/L3/S 需要的索引族（每拍有界；不扫 events/PATROL，不返回 l4.*/auto.run.* 等累积键）。
+      const rows = ledger.db
+        .prepare("SELECT key, value FROM daemon_kv WHERE key LIKE 'proposal.seen.%' OR key LIKE 'proposal.PROP-%' OR key LIKE 'proposal.auto.pending.%'")
+        .all() as unknown as Array<Record<string, unknown>>
+      const out: Array<{ key: string; value: string }> = []
+      for (const row of rows) {
+        if (typeof row['key'] === 'string' && typeof row['value'] === 'string') out.push({ key: row['key'], value: row['value'] })
+      }
+      return out
+    },
+    listL4DispatchEntries: () => {
+      // A 自身状态按精确族单独读取（不混入通用索引列表，不用 proposal.%
+      // 或 proposal.l4.% 宽查）；release/violation/releaseConsumed 走精确单键 kvGet。
+      const rows = ledger.db
+        .prepare("SELECT key, value FROM daemon_kv WHERE key LIKE 'proposal.l4.dispatch.%'")
+        .all() as unknown as Array<Record<string, unknown>>
       const out: Array<{ key: string; value: string }> = []
       for (const row of rows) {
         if (typeof row['key'] === 'string' && typeof row['value'] === 'string') out.push({ key: row['key'], value: row['value'] })

@@ -104,9 +104,6 @@ interface EntryMap {
   byIssue: Map<string, { proposalId: string; index: L4IndexMeta }>
   l3Issues: Set<string>
   dispatchByTicket: Map<string, Record<string, unknown>>
-  releaseByTicket: Map<string, string>
-  consumedNonces: Set<string>
-  violations: Set<string>
   todayCount: number
   unavailable: boolean
 }
@@ -237,6 +234,7 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
         let stateOk = false
         try {
           writeDispatchShared(ticket, 'dispatched', rec, 'reconciled-dispatched')
+          em.dispatchByTicket.set(ticket, { ...rec, status: 'dispatched', reason: 'reconciled-dispatched' })
           stateOk = true
         } catch {
           log(`[proposal-l4][ALERT] authorized 对账状态写失败（保持 authorized，下拍重试）ticket=${safePart(ticket)}`)
@@ -247,7 +245,10 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
         }
       } else {
         const why = fact === false ? 'authorized-unreconciled' : 'reconcile-unavailable'
-        try { writeDispatchShared(ticket, 'dispatch-failed', rec, why) } catch { /* keep authorized */ }
+        try {
+          writeDispatchShared(ticket, 'dispatch-failed', rec, why)
+          em.dispatchByTicket.set(ticket, { ...rec, status: 'dispatch-failed', reason: why })
+        } catch { /* keep authorized */ }
         escalateOnce(ticket, `authorized:${why}`)
         engageAutoHold(why, ticket)
       }
@@ -256,41 +257,35 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
 
   const entryMap = (today: string): EntryMap => {
     const out: EntryMap = {
-      byIssue: new Map(), l3Issues: new Set(), dispatchByTicket: new Map(), releaseByTicket: new Map(),
-      consumedNonces: new Set(), violations: new Set(), todayCount: 0, unavailable: false,
+      byIssue: new Map(), l3Issues: new Set(), dispatchByTicket: new Map(),
+      todayCount: 0, unavailable: false,
     }
     let entries: ReadonlyArray<{ key: string; value: string }> | null
-    try { entries = typeof deps.store.listProposalEntries === 'function' ? deps.store.listProposalEntries() : null } catch { entries = null }
-    if (entries === null) { out.unavailable = true; return out }
+    let dispatchEntries: ReadonlyArray<{ key: string; value: string }>
+    try {
+      entries = typeof deps.store.listProposalEntries === 'function' ? deps.store.listProposalEntries() : null
+      if (entries === null) { out.unavailable = true; return out }
+      dispatchEntries = typeof deps.store.listL4DispatchEntries === 'function'
+        ? deps.store.listL4DispatchEntries()
+        : entries.filter((e) => e.key.startsWith(PROPOSAL_L4_DISPATCH_PREFIX))
+    } catch { out.unavailable = true; return out }
     const todayTickets = new Set<string>()
+    for (const entry of dispatchEntries) {
+      const { key, value } = entry
+      if (!key.startsWith(PROPOSAL_L4_DISPATCH_PREFIX)) continue
+      const ticket = key.slice(PROPOSAL_L4_DISPATCH_PREFIX.length)
+      if (ticket === '') continue
+      let o: unknown
+      try { o = JSON.parse(value) } catch { continue }
+      if (!isObj(o)) continue
+      out.dispatchByTicket.set(ticket, o)
+      const status = o['status']
+      if ((status === 'authorized' || status === 'dispatched' || status === 'dispatch-failed') && o['created_day'] === today) {
+        todayTickets.add(ticket)
+      }
+    }
     for (const entry of entries) {
       const { key, value } = entry
-      if (key.startsWith(PROPOSAL_L4_DISPATCH_PREFIX)) {
-        const ticket = key.slice(PROPOSAL_L4_DISPATCH_PREFIX.length)
-        if (ticket === '') continue
-        let o: unknown
-        try { o = JSON.parse(value) } catch { continue }
-        if (!isObj(o)) continue
-        out.dispatchByTicket.set(ticket, o)
-        const status = o['status']
-        if ((status === 'authorized' || status === 'dispatched' || status === 'dispatch-failed') && o['created_day'] === today) {
-          todayTickets.add(ticket)
-        }
-        continue
-      }
-      if (key.startsWith(PROPOSAL_L4_RELEASE_CONSUMED_PREFIX)) {
-        const nonceHash = key.slice(PROPOSAL_L4_RELEASE_CONSUMED_PREFIX.length)
-        if (nonceHash !== '') out.consumedNonces.add(nonceHash)
-        continue
-      }
-      if (key.startsWith(PROPOSAL_L4_RELEASE_PREFIX)) {
-        out.releaseByTicket.set(key.slice(PROPOSAL_L4_RELEASE_PREFIX.length), value)
-        continue
-      }
-      if (key.startsWith(PROPOSAL_L4_VIOLATION_PREFIX)) {
-        out.violations.add(key.slice(PROPOSAL_L4_VIOLATION_PREFIX.length))
-        continue
-      }
       if (key.startsWith('proposal.auto.pending.') && value !== '') {
         const pid = key.slice('proposal.auto.pending.'.length)
         let o: unknown
@@ -308,7 +303,8 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
         if (!out.byIssue.has(issueId)) out.byIssue.set(issueId, { proposalId: pid, index: meta })
         continue
       }
-      if (key.startsWith('proposal.seen.') || key.startsWith('proposal.')) {
+      // 仅消费三族索引中的 seen/PROP；l4.*/auto.run.* 等累积键不进入 A 映射。
+      if (key.startsWith('proposal.seen.') || key.startsWith('proposal.PROP-')) {
         let o: unknown
         try { o = JSON.parse(value) } catch { continue }
         if (!isObj(o) || typeof o['issue_id'] !== 'string' || o['issue_id'].trim() === '') continue
@@ -358,7 +354,14 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
     const req = parsed.request
     const verified = verifyL4ReleaseRequest(req, deps.approvalKeys, now)
     if (!verified.ok) return reject(`release-${verified.reason}`)
-    if (em.consumedNonces.has(verified.nonceHash)) return reject('release-replay')
+    let nonceConsumed: boolean
+    try {
+      nonceConsumed = deps.store.kvGet(`${PROPOSAL_L4_RELEASE_CONSUMED_PREFIX}${verified.nonceHash}`) !== null
+    } catch {
+      engageAutoHold('state-unavailable')
+      return reject('release-state-unavailable')
+    }
+    if (nonceConsumed) return reject('release-replay')
     const gateState = readGateState()
     if (gateState.readError) {
       engageAutoHold('state-unavailable')
@@ -415,12 +418,12 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
     beginTick(): ProposalL4GateTick {
       const now = deps.clock()
       const today = localDate(now, deps.timezone)
-      const em0 = entryMap(today)
-      if (!em0.unavailable) {
-        consumeReleaseFile(em0, now)
-        reconcileAuthorized(em0)
+      // 每拍仅构建一次映射（consume/reconcile 的写入由精确单键/映射更新反映，不再二次全量读）。
+      const em = entryMap(today)
+      if (!em.unavailable) {
+        consumeReleaseFile(em, now)
+        reconcileAuthorized(em)
       }
-      const em = em0.unavailable ? em0 : entryMap(today)
       const allowed = new Map<string, L4Eligibility & { allow: true }>()
       currentAllowed = allowed
       currentL3 = new Set([...em.l3Issues, ...em.byIssue.keys()])
@@ -434,7 +437,12 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
         if (gateState.kill) return { allow: false, reason: 'kill' }
         if (gateState.l4Hold) return { allow: false, reason: 'l4-hold' }
         if (gateState.autoHold) return { allow: false, reason: 'l3-hold' }
-        if (em.violations.has(issue.id)) return { allow: false, reason: 'violation-recorded' }
+        try {
+          if (deps.store.kvGet(`${PROPOSAL_L4_VIOLATION_PREFIX}${issue.id}`) !== null) return { allow: false, reason: 'violation-recorded' }
+        } catch {
+          engageAutoHold('state-unavailable')
+          return { allow: false, reason: 'state-unavailable' }
+        }
         const existing = recordOf(issue.id)
         if (existing !== undefined) {
           const status = existing['status']
@@ -448,12 +456,27 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
         const proposalId = rec?.proposalId ?? desc.proposalId
         if (proposalId === undefined) return { allow: false, reason: 'metadata-unavailable' }
         let release: { assignee: string; authorizationRef: string } | undefined
-        const releaseRaw = em.releaseByTicket.get(issue.id)
-        if (releaseRaw !== undefined) {
+        let releaseRaw: string | null
+        try {
+          releaseRaw = deps.store.kvGet(`${PROPOSAL_L4_RELEASE_PREFIX}${issue.id}`)
+        } catch {
+          engageAutoHold('state-unavailable')
+          return { allow: false, reason: 'state-unavailable' }
+        }
+        if (releaseRaw !== null) {
           let parsed: unknown
           try { parsed = JSON.parse(releaseRaw) } catch { parsed = undefined }
           const verified = verifyL4ReleaseRecord(parsed, deps.approvalKeys, now, issue.id, proposalId)
-          if (verified.ok && em.consumedNonces.has(verified.nonceHash)) {
+          let nonceConsumed = false
+          if (verified.ok) {
+            try {
+              nonceConsumed = deps.store.kvGet(`${PROPOSAL_L4_RELEASE_CONSUMED_PREFIX}${verified.nonceHash}`) !== null
+            } catch {
+              engageAutoHold('state-unavailable')
+              return { allow: false, reason: 'state-unavailable' }
+            }
+          }
+          if (verified.ok && nonceConsumed) {
             release = { assignee: verified.assignee, authorizationRef: verified.authorizationRef }
           } else if ((issue.assignee ?? '').trim() === '') {
             return { allow: false, reason: 'release-invalid' }
@@ -493,7 +516,8 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
           if (gateState.autoHold) return { ok: false, reason: 'l3-hold' }
           const now2 = deps.clock()
           const today2 = localDate(now2, deps.timezone)
-          const fresh = entryMap(today2)
+          // 同拍复用 beginTick 的映射（每拍 ≤1 次列表读）；仅跨日边界需按新日期重读。
+          const fresh = today2 === today ? em : entryMap(today2)
           if (fresh.unavailable) { engageAutoHold('state-unavailable', issue.id); return { ok: false, reason: 'state-unavailable' } }
           if (fresh.dispatchByTicket.has(issue.id)) { engageAutoHold('duplicate-dispatch', issue.id); return { ok: false, reason: 'already-dispatched' } }
           if (fresh.todayCount > effectiveCap) { engageAutoHold('daily-cap-overrun', issue.id); return { ok: false, reason: 'daily-cap' } }

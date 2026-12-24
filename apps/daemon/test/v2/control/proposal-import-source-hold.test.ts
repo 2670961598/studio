@@ -228,6 +228,29 @@ describe('S 性能回归：不扫全表 PATROL，每拍读取次数有界', () =
   })
 })
 
+describe('S 性能/键族回归：三族限定 SQL 与排除键不进每拍映射', () => {
+  it('假 store 返回累积键时，l4.*/auto.run.*/attempt/firstSeen 不进入 S 映射（仅三族生效）', () => {
+    const entries = [
+      { key: 'proposal.PROP-20261222-01', value: indexL3('T-PROP') },
+      { key: `proposal.seen.${'a'.repeat(64)}`, value: indexL3('T-SEEN') },
+      { key: 'proposal.auto.pending.PROP-20261222-03', value: JSON.stringify({ issue_id: 'T-PEND' }) },
+      { key: 'proposal.l4.dispatch.T-L4', value: indexL3('T-L4') },
+      { key: 'proposal.auto.run.2026-12-22', value: indexL3('T-RUN') },
+      { key: 'proposal.auto.attempt.PROP-20261222-04', value: indexL3('T-ATT') },
+      { key: 'proposal.auto.firstSeen.2026-12-22', value: indexL3('T-FS') },
+    ]
+    const f = makeStore(entries)
+    const face = faceOf(f.store)!.beginTick()
+    expect(face.inspect(issue('T-PROP', L3_DESC()))).toMatchObject({ hold: true, reason: 'provenance-l3' })
+    expect(face.inspect(issue('T-SEEN', L3_DESC()))).toMatchObject({ hold: true, reason: 'provenance-l3' })
+    expect(face.inspect(issue('T-PEND'))).toMatchObject({ hold: true, reason: 'provenance-l3' })
+    expect(face.inspect(issue('T-L4'))).toEqual({ hold: false })
+    expect(face.inspect(issue('T-RUN'))).toEqual({ hold: false })
+    expect(face.inspect(issue('T-ATT'))).toEqual({ hold: false })
+    expect(face.inspect(issue('T-FS'))).toEqual({ hold: false })
+  })
+})
+
 describe('S 观测行：固定码与签名去重', () => {
   function report(decisions: Array<{ ticket: string; reason: string }>): TickReport {
     return {

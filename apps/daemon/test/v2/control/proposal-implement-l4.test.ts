@@ -387,6 +387,99 @@ async function newIssue(platform: FlowPlatform, title: string, description: stri
   return platform.issues.create({ title, description, type: 'task', initialState: '新单', level: 0 })
 }
 
+describe('A 性能回归：限定键族 SQL / 每拍单次 entryMap / 排除累积键', () => {
+  it('真实台账：索引列表仅三族 + A 自身仅 l4.dispatch 精确族；无 proposal.% / l4.% 宽查；排除键不进映射', () => {
+    const dir = tmp()
+    const ledger = openLedger(path.join(dir, 'ledger.sqlite'))
+    ledger.kvSet(`proposal.${PID}`, indexL3('T-1'))
+    ledger.kvSet(`proposal.seen.${'a'.repeat(64)}`, indexL3('T-2'))
+    ledger.kvSet('proposal.auto.pending.PROP-20261225-03', JSON.stringify({ issue_id: 'T-3', domain: 'docs' }))
+    ledger.kvSet('proposal.l4.dispatch.T-9', JSON.stringify({ status: 'dispatched', created_day: '2026-12-24' }))
+    ledger.kvSet('proposal.l4.other.T-L4', indexL3('T-L4'))
+    ledger.kvSet('proposal.l4.release.T-REL', '{}')
+    ledger.kvSet('proposal.l4.releaseConsumed.' + 'b'.repeat(64), '{}')
+    ledger.kvSet('proposal.l4.violation.T-VIO', '{}')
+    ledger.kvSet('proposal.auto.run.2026-12-25', indexL3('T-RUN'))
+    ledger.kvSet('proposal.auto.attempt.PROP-20261225-04', indexL3('T-ATT'))
+    ledger.kvSet('proposal.auto.firstSeen.2026-12-25', indexL3('T-FS'))
+    const gate = wireProposalL4GateFromServe({
+      config: {
+        rootDir: dir, company: 'demo', proposalSourceHold: true, proposalAutoImplement: 'canary',
+        proposalProgram: { enabled: true, l2: true, autoImplementDailyCap: 1 },
+        proposalImport: { enabled: true }, proposalAutoCreate: 'canary', proposalL3: { timezone: 'UTC' },
+      },
+      ledger, clock: () => T0, makeId: () => 'EV-PERF-1', log: () => {}, approvalKeys: [KEY],
+    })!
+    const origPrepare = ledger.db.prepare.bind(ledger.db)
+    const sqls: string[] = []
+    ledger.db.prepare = ((sql: string) => { sqls.push(sql); return origPrepare(sql) }) as typeof ledger.db.prepare
+    gate.beginTick()
+    const listSqls = sqls.filter((sql) => sql.includes('proposal.seen.%'))
+    expect(listSqls).toHaveLength(1)
+    const listSql = listSqls[0] ?? ''
+    expect(listSql).toContain("key LIKE 'proposal.seen.%'")
+    expect(listSql).toContain("key LIKE 'proposal.PROP-%'")
+    expect(listSql).toContain("key LIKE 'proposal.auto.pending.%'")
+    expect(listSql).not.toMatch(/LIKE\s+'proposal\.%'/)
+    expect(listSql).not.toMatch(/proposal\.l4|proposal\.auto\.run|proposal\.auto\.attempt|proposal\.auto\.firstSeen/)
+    const l4Sqls = sqls.filter((sql) => sql.includes('proposal.l4'))
+    expect(l4Sqls).toHaveLength(1)
+    expect(l4Sqls[0]).toContain("key LIKE 'proposal.l4.dispatch.%'")
+    expect(sqls.some((sql) => /LIKE\s+'proposal\.l4\.%'/.test(sql))).toBe(false)
+    expect(sqls.some((sql) => /LIKE\s+'proposal\.%'/.test(sql))).toBe(false)
+    expect(sqls).toHaveLength(2)
+    expect(gate.isL3Source('T-1')).toBe(true)
+    expect(gate.isL3Source('T-2')).toBe(true)
+    expect(gate.isL3Source('T-3')).toBe(true)
+    expect(gate.isL3Source('T-L4')).toBe(false)
+    expect(gate.isL3Source('T-RUN')).toBe(false)
+    expect(gate.isL3Source('T-ATT')).toBe(false)
+    expect(gate.isL3Source('T-FS')).toBe(false)
+    expect(gate.isL3Source('T-9')).toBe(false)
+    ledger.close()
+  })
+
+  it('每拍 entryMap/list ≤1 次：beginTick+evaluate+reserve 同拍复用映射；l4.*/auto.run.* 不进 A 映射', () => {
+    const entries = [
+      { key: `proposal.${PID}`, value: indexL3('T-1') },
+      { key: 'proposal.auto.run.2026-12-25', value: indexL3('T-RUN') },
+      { key: 'proposal.l4.dispatch.T-OLD', value: JSON.stringify({ status: 'dispatched', created_day: '2026-12-24' }) },
+      { key: 'proposal.l4.other.T-L4', value: indexL3('T-L4') },
+    ]
+    const kv = new Map(entries.map((e) => [e.key, e.value]))
+    let listCalls = 0
+    let l4ListCalls = 0
+    const events: EventRecord[] = []
+    const store: ProposalImportStore = {
+      kvGet: (k) => kv.get(k) ?? null,
+      kvSet: (k, v) => { kv.set(k, v) },
+      kvDelete: (k) => { kv.delete(k) },
+      appendEvent: (e) => { events.push(e) },
+      listProposalEntries: () => { listCalls += 1; return entries },
+      listL4DispatchEntries: () => { l4ListCalls += 1; return entries.filter((e) => e.key.startsWith('proposal.l4.dispatch.')) },
+    }
+    const gate = createProposalL4Gate({
+      mode: 'canary', dailyCap: 1, store, company: 'demo', rootDir: tmp(), clock: () => T0,
+      makeId: () => 'EV-PERF-2', approvalKeys: [KEY], timezone: 'UTC',
+    })!
+    const tick = gate.beginTick()
+    expect(listCalls).toBe(1)
+    expect(l4ListCalls).toBe(1)
+    expect(gate.isL3Source('T-RUN')).toBe(false)
+    expect(gate.isL3Source('T-L4')).toBe(false)
+    const issue = contractIssue()
+    expect(tick.evaluate(issue, 'provenance-l3')).toEqual({ allow: true })
+    expect(tick.reserve(issue)).toEqual({ ok: true })
+    // 同拍 reserve 不再重读；下一拍每拍仍各 1 次
+    expect(listCalls).toBe(1)
+    expect(l4ListCalls).toBe(1)
+    gate.beginTick()
+    expect(listCalls).toBe(2)
+    expect(l4ListCalls).toBe(2)
+    expect(events.some((e) => e.event === 'PATROL')).toBe(true)
+  })
+})
+
 describe('A 引擎集成：白名单放行/日帽/L2 不受影响/无 assignee 不自动选人/feature/停闸/release', () => {
   it('A 开：白名单 L3 具名 assignee 放行一次（占帽→dispatched，PATROL actor=auto-l4）；第二张 L3 同拍/同日 hold daily-cap；L2 与普通单正常派发', async () => {
     const s = buildEngine('on', { implement: 'canary', cap: 1 })

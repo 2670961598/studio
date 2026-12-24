@@ -199,6 +199,8 @@ describe('S 性能回归（真实台账）：大量 PATROL 事件下 beginTick �
     for (let i = 0; i < 400; i += 1) {
       ledger.kvSet(`proposal.l4.dispatch.OLD-${i}`, '{"status":"dispatched"}')
       ledger.kvSet(`proposal.auto.run.2026-12-${String((i % 28) + 1).padStart(2, '0')}.${i}`, '{}')
+      ledger.kvSet(`proposal.auto.attempt.PROP-20261222-99.${i}`, '{}')
+      ledger.kvSet(`proposal.auto.firstSeen.2026-12-${String((i % 28) + 1).padStart(2, '0')}.${i}`, '{}')
     }
     ledger.kvSet(`proposal.${PID_L3}`, JSON.stringify({
       state: 'ticket-created', issue_id: 'T-1', actor: 'daemon:auto-l3', proposal_id: PID_L3, created_by: 'l3-auto',
@@ -220,6 +222,12 @@ describe('S 性能回归（真实台账）：大量 PATROL 事件下 beginTick �
     const elapsed = Date.now() - started
     expect(elapsed).toBeLessThan(500)
     expect(sqls).toHaveLength(1)
+    const listSql = sqls[0] ?? ''
+    expect(listSql).toContain("key LIKE 'proposal.seen.%'")
+    expect(listSql).toContain("key LIKE 'proposal.PROP-%'")
+    expect(listSql).toContain("key LIKE 'proposal.auto.pending.%'")
+    expect(listSql).not.toMatch(/LIKE\s+'proposal\.%'/)
+    expect(listSql).not.toMatch(/proposal\.l4|proposal\.auto\.run|proposal\.auto\.attempt|proposal\.auto\.firstSeen/)
     expect(sqls.some((sql) => /\bevents\b/i.test(sql) || /PATROL/i.test(sql))).toBe(false)
     expect(tick.inspect(await_issue('OLD-1', '无描述'))).toEqual({ hold: false })
     expect(tick.inspect(await_issue('T-1', L3_DESC))).toMatchObject({ hold: true, reason: 'provenance-l3' })

@@ -166,6 +166,8 @@ export interface ProposalImportStore {
   kvDelete?(key: string): void
   appendEvent?(rec: EventRecord): unknown
   listProposalEntries?(): ReadonlyArray<{ key: string; value: string }>
+  /** A 专用：仅列举 `proposal.l4.dispatch.*` 精确族（不随通用索引列表膨胀读取） */
+  listL4DispatchEntries?(): ReadonlyArray<{ key: string; value: string }>
 }
 
 export type ProposalImportOutcome =
