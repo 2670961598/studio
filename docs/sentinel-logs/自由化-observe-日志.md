@@ -203,3 +203,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 18:25 开启 S/L3/A canary 后 S 每拍 PATROL 全表扫描（1.78M events）→ loop-lag 16-19s、health 偶发 000；18:35 关三开关；18:41 重启遇 crash-loop/chain 超时；18:58 恢复 pid 74346、canary off、chain ok；无自动单/无数据丢失；2081/2082 自动重跑。
 - 18:59 性能修复提交（去 PATROL 扫描/有界索引读；82 tests/双 tsc/边界/gate 通过）；独立复验中；复验过→在途0部署→重开 canary 并观察 loop-lag。
 - 事故档：`事故-2026-12-24-S开启导致事件循环停顿与重启抖动.md`。
+
+## 2026-12-24 19:43 性能修复复验通过/待部署
+- S perf review 需修订（A 仍有宽查）→ A 修复 → A perf delta **通过**；S/A 每拍读取有界、无 PATROL/events 全表扫描；110+178 用例/双 tsc/边界/precommit/密钥扫描通过。
+- canary 三开关仍 false；生产 health ok pid 74346；2081/2082 在跑（attempt 3/4，自动重试）；等待 in-flight=0 部署修复（先 canary off），再按 S→L3→A 重开并观察 ≥10 分钟。若 2081/2082 较久，12-25 首候选可能延后。
+- 事故档已更新 §五；未用 agy。
