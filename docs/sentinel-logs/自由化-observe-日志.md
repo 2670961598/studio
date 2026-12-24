@@ -198,3 +198,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 12-25 日批剩余：P1 12-24-01（P1 帽 12-25 08:00 重置后放请求）；12-24-02/12-21-02 已在 12-24 建出，不再重复；12-25 新报告 adopt 再加。
 - 12-25 预演：三张 staged 审批 dry-run 均通过（24-01 P1、24-02 P2、21-02 P2 各候选 1）；24-02/21-02 已用；24-01 留 12-25。
 - L3 canary：12-24 首次 blocked（旧 L0 副本）；已修 L0；12-25 首次候选；S/L3/A 保持开启；无自动单；未用 agy。
+
+## 2026-12-24 19:00 S性能事故与修复（canary 暂关）
+- 18:25 开启 S/L3/A canary 后 S 每拍 PATROL 全表扫描（1.78M events）→ loop-lag 16-19s、health 偶发 000；18:35 关三开关；18:41 重启遇 crash-loop/chain 超时；18:58 恢复 pid 74346、canary off、chain ok；无自动单/无数据丢失；2081/2082 自动重跑。
+- 18:59 性能修复提交（去 PATROL 扫描/有界索引读；82 tests/双 tsc/边界/gate 通过）；独立复验中；复验过→在途0部署→重开 canary 并观察 loop-lag。
+- 事故档：`事故-2026-12-24-S开启导致事件循环停顿与重启抖动.md`。
