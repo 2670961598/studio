@@ -208,3 +208,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - S perf review 需修订（A 仍有宽查）→ A 修复 → A perf delta **通过**；S/A 每拍读取有界、无 PATROL/events 全表扫描；110+178 用例/双 tsc/边界/precommit/密钥扫描通过。
 - canary 三开关仍 false；生产 health ok pid 74346；2081/2082 在跑（attempt 3/4，自动重试）；等待 in-flight=0 部署修复（先 canary off），再按 S→L3→A 重开并观察 ≥10 分钟。若 2081/2082 较久，12-25 首候选可能延后。
 - 事故档已更新 §五；未用 agy。
+
+## 2026-12-24 20:40 性能修复部署+canary 重开（成功）
+- 20:31 在途=0 备份→写回 S/L3/A canary on；`--health-timeout-ms 600000` 部署 `dcda6865`；20:34 deploy OK pid 25876 health 51s；20:35–20:40 health ok、tick 3.5s/拍、lastStall=None、loop-lag ≤5.1s（无 17s 级）；无 l4 键；12-24 run blocked 未重试；无自动单。
+- tag `stable-2026-12-24d`=`dcda6865`；回滚 c25aeaa4。
+- 12-25 首候选：09:00 报告→L1 triage(domain+kind)→L3 auto≤1→Lead release→A→实现→验收；每日监控；异常即关。2081/2082/2086/2087 已交付。
