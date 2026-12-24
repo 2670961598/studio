@@ -141,3 +141,9 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - L3 默认关上线：`proposalAutoCreate=false`；无 `proposal.auto.*` 键；L3 代码在树但未激活；L2 正常（密钥 2 把装载）；队列 已交付 3441/新单 26/在途 0。
 - 打标 `stable-2026-12-24`=`325a2edb`；回滚点 `edf379b4`/`stable-2026-12-19b`。
 - 下一步：12-25 值守第 3/7 日 + 日批（P1 12-24-01 验收挂起家族核收；P2 12-24-02 成本桶校准）；2058 等 12-25 下槽报告补 A5；L3 canary 批点 2027-01-04/06。
+
+## 2026-12-24 12:27 L3 默认关运行证据（生产只读）
+- 监控脚本：`proposal-auto-monitor.mjs`（只读）→ autoCreatedTotal=0；pending=[]；blocked=0；failed=0；capHits=0；skipReasons={}；kill/hold=unset；recentResults=[]；company=studio-dev。
+- dry-run（12-24 triage + L0；mode=canary）：wouldCreate=[]；skipped：12-24-01/02 `white-list-domain-missing`、12-24-03 `not-adopt`（历史/本窗 triage 尚无 domain → L3 安全全跳过）。
+- 结论：L3 默认关上线后零自动动作、零建单；L2 人工路径正常（12-23/24 批已建单）；待 12-25 起新 triage 评审按 L1 新字段填 domain 后，L3 才有白名单候选（需批 canary）。
+- 生产：pid 33112、health ok、tick 前进、chain ok；队列 已交付 3441 / 新单 26 / 在途 0；未用 agy。
