@@ -131,3 +131,7 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - LOCAL-2058（债面实测改报与并档 P2，11:31 交付）= **need-evidence**：A1-A4 满足；A5 待下槽（12-25）报告债面节+行号后转 pass；验收记录 need-evidence（eng0）。
 - L3 实现（commit 548e99e8）独立复验 = **需修订**（6 必改：验收块注入、pending 无重试上限、索引部分失败突破 canary 帽、typecheck:v2 红、dry-run 未计帽、monitor 指标不实）；修复已派单（35 分钟盒）；修完 delta 复验→默认关部署→L2 满 2 周后按批开 canary。
 - L2 批验收小结：2056 pass→CLOSE；1999/2000/2001/2057 return；2058 need-evidence；共性：worker 写域仅工位，验收要求仓面正本的件需 Lead 升仓（或改验收口径）；2056 口径在工位可复核 → 首张 CLOSE。
+
+## 2026-12-24 12:08 部署事故（L3 默认关）
+- 11:59 部署 L3 默认关（在途=0）→ 300s 健康窗内链全量复核未完成 → 部署回滚（12:04:14）；新 pid 19590 被 guardian 重启为 23653，~12:05:40 健康恢复；约 6 分钟 503；部署前在途 0，无 worker 被杀；L3 未激活（无 proposal.auto.* 键）。事故档：`事故-2026-12-24-L3默认关部署超时回滚.md`。
+- 状态：运行 pid 23653（回滚前启动，内存含 L3 但默认关）；部署树/state 回滚到 edf379b4；需在下一无在途窗口用 `--health-timeout-ms 600000` 重新部署对齐，勿在重型测试并发时部署。
