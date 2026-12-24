@@ -187,3 +187,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 首次候选运行手册写入提前开启档 §六；release 签名 helper 自检通过（`/tmp/l4-release.mjs --check`；Lead keyId k-d213…；HMAC 一次性 12h）。
 - 新功能候选 backlog 初稿：`feature-backlog-2026-12-24.md`（FEAT-001..006；仅候选池；feature 试点在 L4 on 后，需六步；不自动 feature）。
 - 12-25 已备：09:30 值守；P1 12-24-01/P2 12-24-02/P2 12-21-02 人工日批；2058 A5 待下槽报告；1899 A2 第 2/7 日。
+
+## 2026-12-24 18:45 L3 首次运行 blocked（旧 L0 副本）
+- 18:26 L3 canary 首次扫描 12-24：blocked `l0-l0-line-1-invalid-background`（公司 L0 副本旧版 background 空；L3 严格 fail-closed）；autoCreated=0；monitor blocked=1/ALERT；无自动动作；run key 12-24 不重试。
+- 已用当前 capture 覆盖公司 L0 并 dry-run 验证（wouldCreate=0，skip域缺失×2/not-adopt×1）；12-25 起每次 triage 后重新生成/校验 L0 再复制（写入运行手册 §六/§七）。12-24 本来无合规候选（无 domain/kind）；首个候选 12-25。
+- 无事故；L3/A 仍开启；S=hold；未用 agy；生产健康 pid 54924。
