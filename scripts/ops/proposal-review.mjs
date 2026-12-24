@@ -22,6 +22,7 @@ import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { ALLOWED_DOMAINS, validateDomain } from './proposal-review-domain.mjs'
+import { PROPOSAL_KINDS, validateProposalKind } from './proposal-review-kind.mjs'
 
 const EXIT = { ok: 0, fail: 1, usage: 2 }
 const SCHEMA_VERSION = 'proposal-review-v1'
@@ -49,7 +50,8 @@ const USAGE = `用法：
   公共：--kill-switch 或环境变量 PROPOSAL_KILL=1 立即停新评审/不产出；--help/-h
 说明：--prepare 缺 --in 读 stdin；--finalize 默认 stdout（--format json|md，缺省 json），
      --out-dir 才写 triage-<date>.json + triage-<date>.md；proposalAutoCreate 恒为 false；
-     adopt 项必填 domain（允许域：${ALLOWED_DOMAINS.join('|')}；不预填/不推断）。`
+     adopt 项必填 domain（允许域：${ALLOWED_DOMAINS.join('|')}）与 proposal_kind（${PROPOSAL_KINDS.join('|')}）；
+     均不预填/不推断；proposal_kind 缺失/未知在 L3/L4 视为 unrecognized。`
 
 const usageError = (msg) => Object.assign(new Error(msg), { usage: true })
 const failError = (msg) => Object.assign(new Error(msg), { usage: false })
@@ -191,9 +193,11 @@ function worksheetItem(rec, mech) {
     status: rec.status,
     mechanical: mech,
     domain: '',
+    proposal_kind: '',
     review: {
       verdict: '',
       domain: '',
+      proposal_kind: '',
       priority: rec.priority,
       scores: emptyScores(),
       acceptance_criteria: [],
@@ -228,8 +232,9 @@ const mdCell = (v) => squash(v).replace(/\|/g, '\\|')
 function renderWorksheetMd(ws) {
   const out = []
   out.push('# 提案评审 worksheet（L1 observe）', '')
-  out.push('> proposalAutoCreate=false · 只读预检；评审需填写 review.verdict/domain/scores/acceptance_criteria/acceptance_suggestion/rationale（adopt 必填 domain）', '')
+  out.push('> proposalAutoCreate=false · 只读预检；评审需填写 review.verdict/domain/proposal_kind/scores/acceptance_criteria/acceptance_suggestion/rationale（adopt 必填 domain 与 proposal_kind）', '')
   out.push(`- domain 允许域：${ALLOWED_DOMAINS.join('|')}（仅 adopt 必填；不预填/不推断）`, '')
+  out.push(`- proposal_kind 允许值：${PROPOSAL_KINDS.join('|')}（仅 adopt 必填；不预填/不推断；缺失/未知在 L3/L4 视为 unrecognized）`, '')
   out.push(`- 解析 ${ws.counts.parsed} 条｜机械强制 pending-info ${ws.counts.forced_pending_info} 条｜跳过 ${ws.counts.skipped} 条`, '')
   out.push('| 提案 | 优先级 | 风险 | 来源 | 验收完整 | 机械强制 | 风险关键词 | 去重键 |', '|---|---|---|---|---|---|---|---|')
   for (const it of ws.items) {
@@ -331,6 +336,9 @@ export function buildTriage(reviewText, { l0Text = null, seenKeys = new Set(), d
     const rawDomain = reviewFields.domain !== undefined ? reviewFields.domain : item.domain
     const domainCheck = validateDomain(rawDomain, { verdict, label })
     if (!domainCheck.ok) throw failError(domainCheck.reason)
+    const rawKind = (reviewFields.proposal_kind !== undefined && reviewFields.proposal_kind !== '') ? reviewFields.proposal_kind : item.proposal_kind
+    const kindCheck = validateProposalKind(rawKind, { verdict, label })
+    if (!kindCheck.ok) throw failError(kindCheck.reason)
     const { scores, total } = validateScores(reviewFields.scores, label)
     const rawReviewAcc = reviewFields.acceptance_criteria
     const reviewAcc = acceptanceCompleteness(rawReviewAcc ?? [])
@@ -408,6 +416,7 @@ export function buildTriage(reviewText, { l0Text = null, seenKeys = new Set(), d
       priority: assignedPriority,
       risk_level: meta.risk_level,
       domain: domainCheck.value,
+      proposal_kind: kindCheck.value,
       source_report: meta.source_report,
       dedupe_key: key,
       status: meta.status,
@@ -447,15 +456,15 @@ function renderTriageMd(t) {
   out.push(`# 提案评审 triage（${t.date}）`, '')
   out.push(`> mode=${t.mode} · reviewer=${t.reviewer} · proposalAutoCreate=false · 只读：不建单/不改单/不写平台台账`, '')
   out.push(`- 共 ${t.counts.total} 条：adopt ${t.counts.adopt}｜pending-info ${t.counts['pending-info']}｜reject ${t.counts.reject}｜跳过 ${t.counts.skipped}`, '')
-  out.push('| 提案 | 结论 | 优先级 | 风险 | domain | ① | ② | ③ | ④ | ⑤ | ⑥ | 合计 | 一句话理由 |', '|---|---|---|---|---|---|---|---|---|---|---|---|---|')
+  out.push('| 提案 | 结论 | 优先级 | 风险 | domain | proposal_kind | ① | ② | ③ | ④ | ⑤ | ⑥ | 合计 | 一句话理由 |', '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
   for (const it of t.items) {
     const s = it.scores
-    out.push(`| ${mdCell(it.proposal_id)} ${mdCell(it.title)} | **${it.verdict}** | ${it.priority} | ${it.risk_level} | ${mdCell(it.domain) || '—'} | ${s.mission.score} | ${s.acceptance.score} | ${s.value_cost.score} | ${s.duplication.score} | ${s.dependency.score} | ${s.contract_security.score} | ${it.total_score} | ${mdCell(it.rationale)} |`)
+    out.push(`| ${mdCell(it.proposal_id)} ${mdCell(it.title)} | **${it.verdict}** | ${it.priority} | ${it.risk_level} | ${mdCell(it.domain) || '—'} | ${mdCell(it.proposal_kind) || 'unrecognized'} | ${s.mission.score} | ${s.acceptance.score} | ${s.value_cost.score} | ${s.duplication.score} | ${s.dependency.score} | ${s.contract_security.score} | ${it.total_score} | ${mdCell(it.rationale)} |`)
   }
   out.push('', '## 逐条评分理由与验收补全', '')
   for (const it of t.items) {
     out.push(`### ${it.proposal_id} ${it.title}`, '')
-    out.push(`- 结论：**${it.verdict}**｜优先级：${it.priority}｜风险：${it.risk_level}｜domain：${it.domain || '—'}｜来源：${it.source_role} ${it.source_report}｜去重键：\`${it.dedupe_key}\``)
+    out.push(`- 结论：**${it.verdict}**｜优先级：${it.priority}｜风险：${it.risk_level}｜domain：${it.domain || '—'}｜proposal_kind：${it.proposal_kind || 'unrecognized'}｜来源：${it.source_role} ${it.source_report}｜去重键：\`${it.dedupe_key}\``)
     out.push(`- 机械预检：源验收完整=${it.mechanical.acceptance_complete ? '是' : '否'}；强制结论=${it.mechanical.forced_verdict ?? '—'}${it.mechanical.risk_keyword_flags.length ? `；风险关键词=${it.mechanical.risk_keyword_flags.join('、')}` : ''}`)
     for (const key of SCORE_KEYS) out.push(`- ${SCORE_LABELS[key]}：${it.scores[key].score} — ${it.scores[key].reason}`)
     out.push(`- 理由：${it.rationale}`)

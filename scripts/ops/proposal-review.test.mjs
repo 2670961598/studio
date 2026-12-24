@@ -108,8 +108,11 @@ test('prepare：schema/缺验收强制/重复键/坏行跳过留痕；JSON 输�
   assert.equal(item2.status, 'pending-info')
   assert.equal(item2.review.verdict, '')
   assert.equal(item1.domain, '')
+  assert.equal(item1.proposal_kind, '')
   assert.equal(item1.review.domain, '')
+  assert.equal(item1.review.proposal_kind, '')
   assert.equal(item2.review.domain, '')
+  assert.equal(item2.review.proposal_kind, '')
   assert.deepEqual(Object.keys(item2.review.scores), KEYS)
   assert.deepEqual(snapshot(dir), before, 'prepare 不写任何文件')
   assert.ok(!a.stdout.includes(dir), '输出不含宿主绝对路径')
@@ -144,6 +147,7 @@ function reviewFixture(overrides = {}) {
         dedupe_key: k('a'),
         verdict: 'adopt',
         domain: 'docs',
+        proposal_kind: 'ops',
         priority: 'P1',
         scores: SCORES_OK,
         acceptance_criteria: GOOD_ACC,
@@ -190,7 +194,9 @@ test('finalize：正常三档/6 项评分/验收补全/去重键；JSON+MD 确�
   assert.deepEqual(triage.items.map((i) => i.proposal_id), ['PROP-20261218-01', 'PROP-20261218-02', 'PROP-20261218-03'])
   assert.equal(triage.items[0].priority, 'P1')
   assert.equal(triage.items[0].domain, 'docs')
+  assert.equal(triage.items[0].proposal_kind, 'ops')
   assert.equal(triage.items[1].domain, '')
+  assert.equal(triage.items[1].proposal_kind, '')
   assert.equal(triage.items[0].total_score, 12)
   assert.equal(triage.items[0].acceptance_criteria.length, 2)
   assert.equal(triage.items[1].acceptance_criteria.length, 0)
@@ -201,6 +207,7 @@ test('finalize：正常三档/6 项评分/验收补全/去重键；JSON+MD 确�
   assert.equal(md.status, 0, md.stderr)
   assert.match(md.stdout, /# 提案评审 triage（2026-12-18）/)
   assert.match(md.stdout, /proposalAutoCreate=false/)
+  assert.match(md.stdout, /proposal_kind/)
   assert.ok(!out.stdout.includes(dir), '输出不含宿主绝对路径')
   assert.ok(!md.stdout.includes(dir), 'MD 不含宿主绝对路径')
   const outDir = path.join(dir, 'out')
@@ -223,6 +230,7 @@ test('缺验收强制 pending-info：最终 adopt 必须完成合法 acceptance_
     dedupe_key: k('b'),
     verdict: 'adopt',
     domain: 'docs',
+    proposal_kind: 'ops',
     priority: 'P2',
     scores: SCORES_OK,
     acceptance_criteria: [],
@@ -266,6 +274,7 @@ test('坏分数/坏结论/坏去重键/偷开 proposalAutoCreate 拒绝（exit 1
       dedupe_key: k('a'),
       verdict: 'adopt',
       domain: 'docs',
+      proposal_kind: 'ops',
       priority: 'P2',
       scores: SCORES_OK,
       acceptance_criteria: GOOD_ACC,
@@ -296,7 +305,7 @@ test('重复键：prepare 跳过重复；finalize 进程内/--seen 同键只评�
   const review = {
     date: '2026-12-18',
     items: [
-      { proposal_id: 'PROP-20261218-01', dedupe_key: k('a'), verdict: 'adopt', domain: 'docs', priority: 'P2', scores: SCORES_OK, acceptance_criteria: GOOD_ACC, rationale: '一次' },
+      { proposal_id: 'PROP-20261218-01', dedupe_key: k('a'), verdict: 'adopt', domain: 'docs', proposal_kind: 'ops', priority: 'P2', scores: SCORES_OK, acceptance_criteria: GOOD_ACC, rationale: '一次' },
       { proposal_id: 'PROP-20261218-01', dedupe_key: k('a'), verdict: 'reject', rationale: '二次应跳过' },
     ],
   }
@@ -321,7 +330,7 @@ test('finalize --in 坏行跳过留痕；非法文件/用法错误返回码正�
   const l0File = writeTmp(dir, 'l0.jsonl', `${jsonl([R1])}{bad\n`)
   const reviewFile = writeTmp(dir, 'r.json', JSON.stringify({
     date: '2026-12-18',
-    items: [{ proposal_id: 'PROP-20261218-01', dedupe_key: k('a'), verdict: 'adopt', domain: 'docs', priority: 'P2', scores: SCORES_OK, acceptance_criteria: GOOD_ACC, rationale: '理由' }],
+    items: [{ proposal_id: 'PROP-20261218-01', dedupe_key: k('a'), verdict: 'adopt', domain: 'docs', proposal_kind: 'ops', priority: 'P2', scores: SCORES_OK, acceptance_criteria: GOOD_ACC, rationale: '理由' }],
   }))
   const r = cli(['--finalize', '--review', reviewFile, '--in', l0File])
   assert.equal(r.status, 0, r.stderr)
@@ -377,6 +386,7 @@ test('MF-1：L0 已有完整验收可被 adopt 继承，review 可仅补缺；L0
     dedupe_key: k('a'),
     verdict: 'adopt',
     domain: 'docs',
+    proposal_kind: 'ops',
     priority: 'P1',
     scores: SCORES_OK,
     rationale: '沿用 L0 验收',
@@ -405,6 +415,7 @@ test('MF-1：L0 已有完整验收可被 adopt 继承，review 可仅补缺；L0
       dedupe_key: k('b'),
       verdict: 'adopt',
       domain: 'docs',
+      proposal_kind: 'ops',
       priority: 'P2',
       scores: SCORES_OK,
       acceptance_criteria: [],
@@ -429,6 +440,7 @@ test('MF-2：--in 下 mechanical 由 L0 重算，review 篡改字段被忽略', 
       dedupe_key: k('b'),
       verdict: 'adopt',
       domain: 'docs',
+      proposal_kind: 'ops',
       priority: 'P2',
       scores: SCORES_OK,
       acceptance_criteria: [],
@@ -447,6 +459,7 @@ test('MF-2：--in 下 mechanical 由 L0 重算，review 篡改字段被忽略', 
         dedupe_key: k('a'),
         verdict: 'adopt',
         domain: 'docs',
+        proposal_kind: 'ops',
         priority: 'P2',
         scores: SCORES_OK,
         acceptance_criteria: GOOD_ACC,
@@ -485,7 +498,7 @@ test('MF-3：--seen 对象格式兼容 proposal.seen.<key> 与裸 64hex 键', (t
   const dir = tmp(t)
   const reviewFile = writeTmp(dir, 'r.json', JSON.stringify({
     date: '2026-12-18',
-    items: [{ proposal_id: 'PROP-20261218-01', dedupe_key: k('a'), verdict: 'adopt', domain: 'docs', priority: 'P2', scores: SCORES_OK, acceptance_criteria: GOOD_ACC, rationale: '理由' }],
+    items: [{ proposal_id: 'PROP-20261218-01', dedupe_key: k('a'), verdict: 'adopt', domain: 'docs', proposal_kind: 'ops', priority: 'P2', scores: SCORES_OK, acceptance_criteria: GOOD_ACC, rationale: '理由' }],
   }))
   for (const [name, obj] of [
     ['prefixed', { [`proposal.seen.${k('a')}`]: { state: 'triaged' } }],

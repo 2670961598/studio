@@ -54,6 +54,7 @@ function item(overrides = {}) {
     dedupe_key: k('a'),
     verdict: 'adopt',
     domain: 'docs',
+    proposal_kind: 'ops',
     priority: 'P2',
     scores: SCORES_OK,
     acceptance_criteria: GOOD_ACC,
@@ -214,9 +215,11 @@ test('finalize：review 嵌套（worksheet 流）/扁平兼容；--in 重算/幂
     proposal_id: 'PROP-20261218-01',
     dedupe_key: k('a'),
     domain: '',
+    proposal_kind: '',
     review: {
       verdict: 'adopt',
       domain: 'scripts',
+      proposal_kind: 'ops',
       priority: 'P1',
       scores: SCORES_OK,
       acceptance_criteria: GOOD_ACC,
@@ -257,4 +260,32 @@ test('历史 triage 无 domain 仍合法可读（不强制、不自动回填）�
   assert.equal(newAdopt.items[0].domain, 'readonly-ops')
   assert.equal(newAdopt.items[0].risk_level, 'low')
   assert.equal(newAdopt.items[0].mechanical.acceptance_complete, true)
+})
+
+test('proposal_kind 与 domain 组合：adopt 两者缺一不可；pending 可省略且不默认 feature', (t) => {
+  const dir = tmp(t)
+  const l0File = path.join(dir, 'l0.jsonl')
+  const l0 = JSON.stringify(rec('PROP-20261218-01', k('a'))) + '\n'
+  writeFileSync(l0File, l0)
+  const noKind = item({ domain: 'docs', proposal_kind: undefined })
+  delete noKind.proposal_kind
+  assert.throws(() => buildTriage(JSON.stringify({ date: '2026-12-18', items: [noKind] }), { l0Text: l0 }), /adopt requires non-empty proposal_kind/)
+  const noDomain = item({ domain: undefined, proposal_kind: 'feature' })
+  delete noDomain.domain
+  assert.throws(() => buildTriage(JSON.stringify({ date: '2026-12-18', items: [noDomain] }), { l0Text: l0 }), /adopt requires non-empty domain/)
+  const both = buildTriage(JSON.stringify({ date: '2026-12-18', items: [item({ domain: 'tests', proposal_kind: 'feature' })] }), { l0Text: l0 })
+  assert.equal(both.schema_version, 'proposal-review-v1')
+  assert.equal(both.items[0].domain, 'tests')
+  assert.equal(both.items[0].proposal_kind, 'feature')
+  const pending = buildTriage(JSON.stringify({
+    date: '2026-12-18',
+    items: [item({ verdict: 'pending-info', domain: undefined, proposal_kind: undefined, acceptance_criteria: [], acceptance_suggestion: '补', rationale: '缺' })],
+  }), { l0Text: l0 })
+  assert.equal(pending.items[0].domain, '')
+  assert.equal(pending.items[0].proposal_kind, '')
+  const old = JSON.parse(readFileSync('docs/sentinel-logs/triage-2026-12-18.json', 'utf8'))
+  assert.ok(old.items.every((x) => !Object.prototype.hasOwnProperty.call(x, 'proposal_kind')), '历史 triage 无 proposal_kind')
+  const r = cli(['--finalize', '--review', writeReview(dir, 'kind-adopt.json', [item({ proposal_kind: 'ops' })]), '--in', l0File])
+  assert.equal(r.status, 0, r.stderr)
+  assert.equal(JSON.parse(r.stdout).items[0].proposal_kind, 'ops')
 })

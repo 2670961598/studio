@@ -4,8 +4,8 @@
 > `docs/sentinel-logs/提案-策划产出评审闸-2026-11-16.md` 两段式评审岗设计；
 > `docs/sentinel-logs/提案闭环基线-2026-12-18.md` §四（12-18 五条 dry-run）。
 > 输入：L0 机读段（`docs/quality/proposal-format.md`、`scripts/ops/proposal-capture.mjs`）。
-> 实现：`scripts/ops/proposal-review.mjs` + `scripts/ops/proposal-review-domain.mjs`（domain 契约 helper）；自测：`scripts/ops/proposal-review.test.mjs`、`scripts/ops/proposal-review-domain.test.mjs`。
-> `domain` 字段依据：`docs/quality/proposal-import-l3.md` §3.2 / §7.1。
+> 实现：`scripts/ops/proposal-review.mjs` + `scripts/ops/proposal-review-domain.mjs`（domain 契约 helper）+ `scripts/ops/proposal-review-kind.mjs`（proposal_kind 契约 helper）；自测：`scripts/ops/proposal-review.test.mjs`、`scripts/ops/proposal-review-domain.test.mjs`、`scripts/ops/proposal-review-kind.test.mjs`。
+> `domain` 字段依据：`docs/quality/proposal-import-l3.md` §3.2 / §7.1；`proposal_kind` 字段依据：`docs/quality/proposal-import-l4.md` §8.1/B4（L3 canary 前置）。
 > 本规范只定义 L1 observe 的只读 triage；不建单、不改单、不写平台/台账/公司仓。
 
 ## 0. 历史资产复核（不可取 → 按 11-16 提案重建）
@@ -21,7 +21,7 @@
 - **输入**：L0 JSONL（`--in <jsonl>` 或 stdin）；每条含 `proposal_id`/`source_role`/`title`/`background`/`expected`/
   `acceptance_criteria`/`priority`/`risk_level`/`source_report`/`dedupe_key`/`status`（冻结口径见 `proposal-format.md` §2）。
 - **输出**：`triage-<date>.json` + `triage-<date>.md`；每条含三档结论、6 项评分（0–2+理由）、总分（仅参考，不自动定档）、
-  `domain`（与 `priority`/`risk_level` 同级）、验收标准补全、去重键、机械预检留痕。
+  `domain` 与 `proposal_kind`（与 `priority`/`risk_level` 同级）、验收标准补全、去重键、机械预检留痕。
 - **独立评审（PR-1）**：评审方不得是提案方或实现方；工具只做机械校验与版面，不替评审下 `adopt/reject` 结论；
   评审者填写结论并逐项给理由，评审记录具名（缺省 `PR-1`，可显式写 `reviewer`）。
 - **只读**：不建单/不改单/不关单/不派单/不 approve/assign；不写平台、台账、`daemon_kv`、公司目录或源报告；
@@ -46,7 +46,7 @@
 5. **验收完整度**：每项须 `id`/`check`/`evidence` 均非空；给出 `acceptance_complete` 与原因。
 6. **优先级/来源/去重键**：保留 L0 的 `P0–P3`、`source_role`、64 位 hex `dedupe_key`；缺省值不臆造。
 7. **坏输入跳过留痕**：坏 JSON 行记 `invalid-json`；schema 错记 `schema:<字段>`；不输出原始行内容（防泄漏）。
-8. **评审占位**：`review` 提供 `verdict:""`、`domain:""`（每条均留空占位，不预填、不推断、不从标题/关键词/来源猜测）、
+8. **评审占位**：`review` 提供 `verdict:""`、`domain:""`、`proposal_kind:""`（每条均留空占位，不预填、不推断、不从标题/关键词/来源/L0 夹带字段猜测）、
    6 项 `{score:null,reason:""}`、`priority`（可改）、`acceptance_criteria:[]`、
    `acceptance_suggestion:""`、`rationale:""`，由独立评审填写。
 
@@ -60,6 +60,8 @@
 - **三档结论**：`verdict` 只能是 `adopt|pending-info|reject`；必须有非空 `rationale`（一句话理由）。
 - **`domain` 校验**（§2.3）：`adopt` 必填非空合法枚举；`pending-info`/`reject` 可空/省略（显式给出仍须合法）；
   缺失/非法枚举/硬禁止域/`other`/宿主路径/换行/超长一律拒绝（exit 1、无输出、不落文件），报错含 item 与原因。
+- **`proposal_kind` 校验**（§2.4）：`adopt` 必填显式 `ops|feature` 之一；`pending-info`/`reject` 可空/省略（显式给出仍须合法）；
+  缺失/非法值/宿主路径/换行/超长/非字符串一律拒绝（exit 1、无输出、不落文件），报错含 item 与原因；不得推断或默认 `feature`。
 - **验收补全校验**：
   - `adopt`：必须有非空且合法的 `acceptance_criteria`（`id`/`check`/`evidence` 非空）；最终验收 = review 补全 ∪ L0 已有完整验收
     （review 可省略或仅补缺，按 `id` 合并；L0 已有完整验收可被继承；review 写了非法项仍拒绝；缺 L0 且 review 未补仍拒绝）；
@@ -92,6 +94,24 @@
 - **L2 hash 影响**：按设计 §3.2，`approvedContentHash` 公式字段为
   `{proposal_id,title,source_report,priority,dedupe_key,merged_acceptance_criteria}`，不含 `domain`；
   L2 既有审批 hash 可复算一致，L3 白名单直接使用 triage item 的 `domain`。`docs/quality/proposal-import-l2.md` 不改。
+
+### 2.4 `proposal_kind` 字段契约（L4/feature 边界前置，冻结）
+
+- **冻结枚举**（评审显式选择；脚本/Agent 不得按关键词、评分、来源、L0 字段推断或填默认）：`ops`、`feature`。
+- **必填范围**：仅 `verdict=adopt` 必填非空枚举；`pending-info`/`reject` 可省略（写入 triage 为 `""`），
+  若显式给出仍须为 `ops|feature` 之一。
+- **校验**：非字符串、非法值（含 `other`/`unrecognized`/大小写变体/未知 token）、含宿主路径（`/`、`\\`、盘符、`..`）、
+  换行/制表/控制字符、超长（最大 32 字符）→ 拒绝；错误信息不回显宿主路径。
+- **读取语义与不回填**：L1 显式输出 `ops|feature`；**缺失/未知/空串不是 `feature`，而是 `unrecognized`（不识别）**，
+  L3 一律 `skip:proposal-kind-unrecognized`、L4 不自动；只有显式 `ops` 且满足 L3/L4 白名单才可自动。
+  历史无 `proposal_kind` 的 triage 读取兼容（视为 `unrecognized`，保守 skip），**不强制、不自动回填**；需要时重跑 L1。
+- **与 `domain` 的关系**：两者独立且并列，均为 `adopt` 必填；adopt 必须同时具备合法 `domain` 与 `proposal_kind`，缺一即拒绝。
+  `proposal_kind` 表示提案类别（`ops` 可进入 L3/L4 白名单评估；`feature` 永不进入 L3/L4 自动白名单，走 L2 人工确认 + 六步提案流，feature 试点另立提案）。
+- **落盘与兼容**：`--prepare` worksheet 每条留空占位（不预填）；`--finalize` 将校验后的 `proposal_kind` 写入
+  `triage-<date>.json` 每个 item（`triage md` 表与逐条理由同步显示），`schema_version` 保持 `proposal-review-v1`（增量可选字段，不升版）；
+  L0 JSONL 与 `docs/quality/proposal-format.md` 不改；不新增契约/schema/事件词/表。
+- **L4 前置**：L1 显式 `proposal_kind` 列为 L3 canary 前置（与 `domain` 同批或更早，另立批准）；未落地前 L3 全量 skip、零建单为预期 fail-closed；
+  feature 边界与试点不在 L3/L4 设计内夹带，`docs/quality/proposal-import-l3.md`、`proposal-import-l4.md` 不改。
 
 ## 3. 评分卡、三档与去重键
 
@@ -165,7 +185,7 @@ node scripts/ops/proposal-review.mjs --finalize --review <worksheet.json> --in <
 # L1 热停：命令行 --kill-switch 或 PROPOSAL_KILL=1（不读 daemon_kv；L2 由 daemon 消费 proposal.kill=1）
 PROPOSAL_KILL=1 node scripts/ops/proposal-review.mjs --finalize --review <worksheet.json>
 # 自测与提交闸
-node --test scripts/ops/proposal-review.test.mjs scripts/ops/proposal-review-domain.test.mjs scripts/ops/proposal-capture.test.mjs
+node --test scripts/ops/proposal-review.test.mjs scripts/ops/proposal-review-domain.test.mjs scripts/ops/proposal-review-kind.test.mjs scripts/ops/proposal-capture.test.mjs
 node scripts/ops/precommit-gate.mjs
 ```
 
@@ -173,7 +193,9 @@ node scripts/ops/precommit-gate.mjs
 - 验收：A1 prepare/finalize 正常、缺验收强制 `pending-info`、坏分数/坏结论拒绝；A2 重复键与 `--seen` 只评一次；
   A3 同输入同字节、只读（无 `--out`/`--out-dir` 零写）、坏输入跳过留痕、无宿主路径；A4 12-18 五条回放落盘且不建单/不改单；
   A5 `domain`：adopt 合法枚举通过、缺/非法/硬禁止/`other`/宿主路径拒绝并指明 item、pending/reject 可空、
-  worksheet 不预填/不推断、历史无 `domain` triage 可读兼容、`schema_version` 保持 `proposal-review-v1`。
+  worksheet 不预填/不推断、历史无 `domain` triage 可读兼容、`schema_version` 保持 `proposal-review-v1`；
+  A6 `proposal_kind`：adopt 合法 `ops|feature` 通过、缺/非法/宿主路径/超长拒绝并指明 item、pending/reject 可省略且不默认 feature、
+  worksheet 不预填/不推断、历史无字段视为 `unrecognized` 且不回填、与 `domain` 同时必填、`schema_version` 保持 `proposal-review-v1`。
 
 ## 8. 不做什么（硬边界）
 
