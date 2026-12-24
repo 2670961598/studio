@@ -164,3 +164,9 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - A 实现 `0aa5a318`（默认关）：配置/放行/白名单/release/日帽/审计/监控/dry-run 已写；56 tests/双 typecheck/boundaries/gate PASS；独立复验 **需修订**（6 必改，4 项=builder 自列未做：diff 闸接入、L3 写 proposal_kind、dispatch-failed 对账、自动降级/监控）。
 - A 未部署；S 已默认关部署；L3 canary 与 L4 canary 门槛不变；修复 builder 进行中（50 分钟盒）。
 - 12-25 已备：P1 12-24-01、P2 12-24-02、P2 12-21-02；204? 报告 09:00 后 Triage builder 需带 domain+proposal_kind；2058 A5 下槽报告；未用 agy。
+
+## 2026-12-24 14:24 L4 A 默认关上线
+- A delta2 通过（M1-M3 关闭）；默认关部署成功 `c25aeaa4`，pid 80026，health 48s，tree/state/pid 一致；tag `stable-2026-12-24c`（回滚 `stable-2026-12-24b`/88b794cb）。
+- 生产：autoCreate=false、autoImplement=false、sourceHold 缺省 false；无 `proposal.auto.*`/`proposal.l4.*` 键；L2 正常；无自动动作。
+- L4 A 能力：仅 L3 来源 + ops + P2/low + 白名单 domain + 具名 assignee/合法 HMAC release 才放行；日帽 min(1,cap) 事务化；diff 越权闸接 merge 前后；自动降级 hold/ALERT；不自动合并/部署/审批/验收/关单；feature 永不自动。
+- 下一步：12-25 值守第 3/7 日 + 日批（P1 12-24-01、P2 12-24-02、P2 12-21-02）；12-25 triage 带 domain+proposal_kind；2058 A5 待下槽报告；12-30 A2→1899；2027-01-04/06 待批 S+L3 canary；L4 canary 在 L3 on 稳定 ≥4 周后；feature 试点再后。未用 agy。
