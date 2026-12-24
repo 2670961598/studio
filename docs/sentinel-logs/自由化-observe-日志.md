@@ -121,3 +121,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 1999/2000/2001：verifier 均判 **return**（具体缺口见 `docs/quality/verify-2026-12-24-proposals.md`）；记录 return，HOLD 待返工/核收。
 - L3 自动建单设计：`docs/quality/proposal-import-l3.md` 已出（P2-low 白名单、canary≤1/日/on≤3/日、actor=daemon:auto-l3、不伪造人工签名、`proposalAutoCreate=false|canary|on`、`proposal.auto.hold`/`proposal.kill`、09:00 触发；待独立复验与制作人拍板）。
 - 1899 仍 need-evidence（A2 第 2/7 日）；1999/2000/2001 返工；2058 新单；L2 canary 开启；未用 agy。
+
+## 2026-12-24 11:10 验收 2057 与系统性发现
+- LOCAL-2057（bug 池决断 P2，10:42 交付）独立 verifier 判 **return**：A1 决断表仅在工位 `deliverables/` 未落仓面 `docs/sentinel-logs/`；A3 报告未并入中位数/最老口径；A2/A4 满足（23 单未越权改动、无新增 links）；验收记录 return（eng0）。
+- **系统性发现**：1999/2000/2001/2057 四单 return 的共同点之一是验收标准要求「仓面 docs/正本/签批」，但 worker 沙箱写域只在工位 `.AIWS`，无法落仓；交付物需 **Lead 整合升仓** 或把验收口径改为「工位交付件 + Lead 升仓」；12-24-01「验收挂起家族核收件」P1 正对应此问题（12-25 批）。
+- 2056 因验收口径在工位内且只读台账可复核 → 首个 pass→CLOSE；说明口径/升仓设计是当前 CLOSE 率的关键，不是 worker 不干活。
