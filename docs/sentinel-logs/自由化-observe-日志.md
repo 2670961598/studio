@@ -153,3 +153,9 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 路线图：`docs/sentinel-logs/自由化-路线图-2026-12-24.md`（关口/日期/待拍板/硬边界）。
 - 12-25 批已备：P1 12-24-01 验收挂起家族核收、P2 12-24-02 成本桶校准、P2 12-21-02 重启纪律实例留痕（审批/请求暂存 /tmp；triage/L0 12-24 已复制到公司 reports/proposals；12-25 08:00 后放请求）。
 - L3 默认关上线后监控：autoCreated=0、pending/blocked/failed=0、kill/hold=unset；dry-run canary wouldCreate=[]；无自动动作；未用 agy。
+
+## 2026-12-24 13:10 S 默认关部署 + L1 proposal_kind
+- `proposalSourceHold`（L4 部件 S）默认关部署成功：`88b794cb`，pid 55289，health 49s，tree/state/pid 一致；`proposalSourceHold` 缺省 false、无 `proposal.auto.*`/`proposal.l4.*` 键；L2 密钥装载正常；tag `stable-2026-12-24b`（回滚 `stable-2026-12-24`/`325a2edb`）。
+- L1 `proposal_kind` 已实现（ops|feature，仅 adopt 必填；不默认 feature；历史 unrecognized）；L3 canary 前置（domain + proposal_kind）已具备；旧 triage 保守 skip。
+- 下一步：12-25 值守第 3/7 日 + 日批（P1 12-24-01、P2 12-24-02、P2 12-21-02）；12-30 A2→1899；开 S（true）+ L3 canary 约 2027-01-04/06；L4 A/release 另立实现。
+- 未用 agy；L3/S 均默认关；生产健康。
