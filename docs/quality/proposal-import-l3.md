@@ -93,7 +93,7 @@
 
 ### 3.1 硬门槛（全部满足才可自动建单；任一不满足=跳过并记 skip 原因）
 
-1. **L1 结论**：严格 triage `schema_version='proposal-review-v1'`、`mode` 非 `killed`、`killSwitch` 非真；item `verdict='adopt'`；`status='collected'`（`pending-info` 状态即使 reviewer 写 adopt 也不自动，交 L2/补料）；`mechanical.schema_ok===true`、`mechanical.acceptance_complete===true`、`mechanical.forced_verdict==null`、`mechanical.risk_keyword_flags` 为空数组；缺 `mechanical` 或字段缺失=不自动。
+1. **L1 结论**：严格 triage `schema_version='proposal-review-v1'`、`mode` 非 `killed`、`killSwitch` 非真；item `verdict='adopt'`；`status='collected'`（**评审后口径**：见 `proposal-review.md` §2.5，adopt 且合并验收完整时 L1 置 collected 并保留 `source_status`；`pending-info` 状态即使 reviewer 写 adopt 也不自动，交 L2/补料）；`mechanical.schema_ok===true`、`mechanical.acceptance_complete===true`、`mechanical.forced_verdict==null`、`mechanical.risk_keyword_flags` 为空数组；缺 `mechanical` 或字段缺失=不自动。
 2. **优先级/风险**：`priority='P2'`（P0/P1/P3 一律不自动）；triage `risk_level='low'` **且** L0 记录 `risk_level='low'`（两者缺一/不一致/缺失都不自动）；L0 `priority` 亦须为 `P2` 且与 triage 一致。
 3. **白名单域**：item 显式 `domain`（仅 `adopt` 必填）必须为 §3.2 冻结枚举值，且 ∈ `proposalL3.domainAllowlist`（默认 `docs,tests,readonly-ops,scripts,config-ops,observability`），且不在硬禁止集 `cross-dept,contract,permission,security,production-config,budget,organization,deployment,credentials`；`other` 默认拒绝且不得配置放行。**缺 `domain`/未知值/禁止域/`other` 一律跳过**；硬禁止集永不可通过配置放行（配置与禁止集有交集或含 `other` 时 `CONFIG_INVALID` 拒启）。
 4. **验收完整（v3 口径）**：`item.acceptance_criteria` 键**必须存在且为非空数组**（`[]`/缺键/`null` 均不通过；不靠 L0 单方面兜底）；逐项字段/长度/宿主路径规则沿用 L2 `validation.ts`；再做 `mergeAcceptance(l0.acceptance_criteria, item.acceptance_criteria)`，须 `problems` 为空且 `merged` 非空。缺键/空数组→`skip:missing-acceptance-criteria`，字段非法→`skip:invalid-acceptance-criteria`，合并冲突/`problems` 非空→`skip:acceptance-incomplete`；`verdict=adopt` 不得以隐式失败表达。

@@ -1,0 +1,247 @@
+{
+  "schema_version": "proposal-review-v1",
+  "date": "2026-12-25",
+  "mode": "observe",
+  "observe": true,
+  "reviewer": "PR-1",
+  "proposalAutoCreate": false,
+  "killSwitch": false,
+  "counts": {
+    "total": 3,
+    "adopt": 3,
+    "pending-info": 0,
+    "reject": 0,
+    "skipped": 0
+  },
+  "items": [
+    {
+      "proposal_id": "PROP-20261225-01",
+      "source_role": "PLN",
+      "title": "崩溃环死因捕获件（P1）",
+      "priority": "P1",
+      "risk_level": "medium",
+      "risk_level_source": "l0",
+      "domain": "observability",
+      "proposal_kind": "ops",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-2116/att1/deliverables/plan.md",
+      "dedupe_key": "e18041708507c8657046a8341e210dfd90a74044c76cd67e869fa66e3ac79144",
+      "status": "collected",
+      "source_status": "pending-info",
+      "verdict": "adopt",
+      "total_score": 11,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "主循环崩溃环 5 连 child-exited(code=1) 且无日志留痕，直接关主循环可用性根因链，是 12-25 新立头号风险债（#23）。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "A1-A4 覆盖留痕规格、复发归因、guardian.err.log 零字节缺口与双启归因边界，均有文件/行号/实测证据落点可测。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "一次轻量 stderr/崩溃留痕改造可止复发盲区，规格与验收近零成本、收益直接。"
+        },
+        "duplication": {
+          "score": 2,
+          "reason": "首次成案的崩溃留痕缺口，与 deploy 断流 #20 及 12-24-03 死靶告警不同源，不重复。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "实施涉守护/运维变更需 Lead 批准与操作窗；本件只定规格与验收，前置可控但非纯只读零依赖。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "仅补日志留痕规格并明列脱敏红名单，不改契约/权限/凭据/生产配置，禁密钥入日志。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "留痕规格成文：写明 stderr/崩溃留痕落点、保留窗、脱敏红名单（密钥/凭据不入日志）与输出格式（exit code＋末 N 行）",
+          "evidence": "规格文档相对路径＋关键条款行号"
+        },
+        {
+          "id": "A2",
+          "check": "复现归因核：下次 child-exited 后可按规格回读 exit code 与末 N 行；72h 无复发则如实记零样本并标验证未完",
+          "evidence": "留痕文件相对路径＋实测输出或零样本报告行（标注读时刻）"
+        },
+        {
+          "id": "A3",
+          "check": "守护面缺口核：guardian.err.log 当前 0 字节现状与改造覆盖范围（守护主进程/子进程 stderr）逐项对照",
+          "evidence": "文件现状实测（wc -c）＋规格覆盖条款行号"
+        },
+        {
+          "id": "A4",
+          "check": "双启归因边界：10:24/10:40 无名双启并入崩溃环同一归因通道的判据与不归因分支写明",
+          "evidence": "报告移交段相对路径＋行号"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "崩溃环无日志留痕是 12-25 新立头号可用性债（#23），A1-A4 落盘/复现/覆盖/边界均可测且明列脱敏；adopt P1，交 L2 人工确认守护运维变更授权。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": [],
+        "source_acceptance_complete": false,
+        "source_forced_verdict_reason": "missing-acceptance-criteria"
+      }
+    },
+    {
+      "proposal_id": "PROP-20261225-02",
+      "source_role": "PLN",
+      "title": "验收挂起家族核收件·第 2 版（P2，承 pending-info 的 12-24-01 增量）",
+      "priority": "P2",
+      "risk_level": "low",
+      "risk_level_source": "review",
+      "domain": "readonly-ops",
+      "proposal_kind": "ops",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-2116/att1/deliverables/plan.md",
+      "dedupe_key": "ecd7a24a377dc15cc3e3cdfc243ceb9c4671f52f1a354762d574683ad36a6e06",
+      "status": "collected",
+      "source_status": "pending-info",
+      "verdict": "adopt",
+      "total_score": 11,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "验收挂起家族 10 张、窗内错误行 20,876 全为该路径，直接阻塞 CLOSE/签收且押 12-30 复核，是头号收口风险。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "A1-A4 家族状态表、证据就绪行数、错误行基线趋势与移交边界均纯只读可测，并注明读时刻。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "复用 PLN 复盘槽与既有 ledger/工位/日志只读面，近零新增成本，支撑制作人签收决策。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "承 12-22-01/12-23-01/12-24-01 执行线，增量=族扩至 10 张＋2081/2082 新样本，应并入原义务避免双轨。"
+        },
+        "dependency": {
+          "score": 2,
+          "reason": "纯只读查询与报告落行，不依赖生产改动、审批或配置备份，可立即执行。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "只读台账/工位/日志，不建单不改单不写台账不代签，不触契约/权限/凭据。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "家族状态表行：10 单（拦截 2：1897/1898；未关 8：1899/1999/2000/2001/2057/2058/2081/2082）逐单 mirror state＋hold status＋年龄逐日",
+          "evidence": "ledger 只读查询输出＋PLN 报告对应行（标注读时刻）"
+        },
+        {
+          "id": "A2",
+          "check": "证据就绪核：逐单 REPORT.md 与 deliverables/summary.json 非空并给 wc -l 实测行数，缺失单如实标 missing",
+          "evidence": "工位相对路径文件清单＋行数实测输出（标注读时刻）"
+        },
+        {
+          "id": "A3",
+          "check": "错误行收敛面：20,876/窗基线＋后续窗增量趋势，含 2081/2082 贡献 2,679 拆分",
+          "evidence": "daemon.log 窗切片行区间计数＋标注读时刻"
+        },
+        {
+          "id": "A4",
+          "check": "移交边界行：签收请求仅列待制作人 pass/waived 清单并给 2081/2082 missing→待核收通道建议，PLN 只报不催办不代签",
+          "evidence": "报告移交段相对路径＋行号"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "验收挂起族 10 张与 20,876 错误行/窗是当前头号收口风险；A1-A4 全只读可测、近零成本，独立评估风险属低；adopt P2，并入 12-22/23/24 原义务。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": [],
+        "source_acceptance_complete": false,
+        "source_forced_verdict_reason": "missing-acceptance-criteria"
+      }
+    },
+    {
+      "proposal_id": "PROP-20261225-03",
+      "source_role": "PLN",
+      "title": "成本桶行数口径校准件（P3，承已 adopt 的 12-24-02 增量）",
+      "priority": "P2",
+      "risk_level": "low",
+      "risk_level_source": "review",
+      "domain": "docs",
+      "proposal_kind": "ops",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-2116/att1/deliverables/plan.md",
+      "dedupe_key": "7c12be1c4f59254123fe46700bc2ddeb6a2b8cc01f3de47565fdeaf2ca8c95a8",
+      "status": "collected",
+      "source_status": "pending-info",
+      "verdict": "adopt",
+      "total_score": 10,
+      "scores": {
+        "mission": {
+          "score": 1,
+          "reason": "成本桶口径校准属报告次线，不直击可用性头号风险，但直接消除每日成本预测的行数口径偏差。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "A1-A4 规则成文、三桶回测 6/6/9、12-24 桶预挂 $32.5366/11 行与关账纠偏分支均有查询/行号证据可测。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "仅只读回测与口径成文，零新增成本，避免每槽重复预测行数偏差。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "承已 adopt 的 12-24-02 成本口径线，增量仅行数规则，执行并入原义务避免重复取数。"
+        },
+        "dependency": {
+          "score": 2,
+          "reason": "纯只读查询与文档落行，无生产改动或审批依赖，可立即执行。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "只读 cost_daily/usage_daily 与报告成文，不改台账/契约/权限/凭据。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "行数规则成文：rows 定义为 person×model 唯一组合，并写明与 GATE_PASS 计数的关系式并入 ±$3 带规则同页",
+          "evidence": "规格/口径文档相对路径＋关键规则行号"
+        },
+        {
+          "id": "A2",
+          "check": "三桶回测行：12-21/12-22/12-23 按新口径回测行数 6/6/9 与实际 6/6/9 逐桶对照一致",
+          "evidence": "cost_daily 只读查询输出＋对照表"
+        },
+        {
+          "id": "A3",
+          "check": "12-24 桶预挂行：按新口径预挂 $32.5366/11 行并注明 usage_daily 11 行依据",
+          "evidence": "累计报告/预测段落相对路径＋行号＋usage_daily 只读查询输出"
+        },
+        {
+          "id": "A4",
+          "check": "纠偏分支行：若 12-24 桶关账行数≠11 则按规则升级根因件并写明触发判据，否则记规则命中",
+          "evidence": "下槽关账核对行＋升级/命中记录（相对路径＋读时刻）"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "行数 9≠36 的偏差仅改口径成文即可消除，三桶回测与 12-24 预挂均可只读核验、零成本；L0 解析优先级为 P2（标题括注 P3 未闭合识别），按 P2 adopt 并入 12-24-02 原义务。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": [],
+        "source_acceptance_complete": false,
+        "source_forced_verdict_reason": "missing-acceptance-criteria"
+      }
+    }
+  ],
+  "skipped_details": []
+}

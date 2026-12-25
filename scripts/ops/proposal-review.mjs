@@ -199,6 +199,7 @@ function worksheetItem(rec, mech) {
       domain: '',
       proposal_kind: '',
       priority: rec.priority,
+      risk_level: '',
       scores: emptyScores(),
       acceptance_criteria: [],
       acceptance_suggestion: '',
@@ -371,6 +372,12 @@ export function buildTriage(reviewText, { l0Text = null, seenKeys = new Set(), d
     if (l0Text !== null && base) {
       if (reviewFields.priority !== undefined && !PRIORITIES.includes(reviewFields.priority)) throw failError(`${label}: invalid review.priority`)
     }
+    const rawRisk = reviewFields.risk_level
+    const hasRiskOverride = rawRisk !== undefined && rawRisk !== ''
+    if (hasRiskOverride) {
+      if (verdict !== 'adopt') throw failError(`${label}: risk_level override only allowed for adopt`)
+      if (typeof rawRisk !== 'string' || !RISKS.includes(rawRisk)) throw failError(`${label}: invalid review.risk_level (low|medium|high)`)
+    }
     const meta = base ?? {
       source_role: ROLES.includes(item.source_role) ? item.source_role : 'unknown',
       title: typeof item.title === 'string' ? item.title : '',
@@ -407,6 +414,17 @@ export function buildTriage(reviewText, { l0Text = null, seenKeys = new Set(), d
         risk_keyword_flags: riskKeywords([item.title, item.background, item.expected].join('\n')),
       }
     }
+    if (verdict === 'adopt') {
+      mech = {
+        ...mech,
+        acceptance_complete: true,
+        acceptance_reason: null,
+        forced_verdict: null,
+        forced_verdict_reason: null,
+        source_acceptance_complete: mech.acceptance_complete,
+        source_forced_verdict_reason: mech.forced_verdict_reason,
+      }
+    }
     const outScores = {}
     for (const key2 of SCORE_KEYS) outScores[key2] = scores[key2]
     outItems.push({
@@ -414,12 +432,14 @@ export function buildTriage(reviewText, { l0Text = null, seenKeys = new Set(), d
       source_role: meta.source_role,
       title: meta.title,
       priority: assignedPriority,
-      risk_level: meta.risk_level,
+      risk_level: hasRiskOverride ? rawRisk : meta.risk_level,
+      risk_level_source: hasRiskOverride ? 'review' : 'l0',
       domain: domainCheck.value,
       proposal_kind: kindCheck.value,
       source_report: meta.source_report,
       dedupe_key: key,
-      status: meta.status,
+      status: verdict === 'adopt' ? 'collected' : meta.status,
+      source_status: meta.status,
       verdict,
       total_score: total,
       scores: outScores,
@@ -464,7 +484,7 @@ function renderTriageMd(t) {
   out.push('', '## 逐条评分理由与验收补全', '')
   for (const it of t.items) {
     out.push(`### ${it.proposal_id} ${it.title}`, '')
-    out.push(`- 结论：**${it.verdict}**｜优先级：${it.priority}｜风险：${it.risk_level}｜domain：${it.domain || '—'}｜proposal_kind：${it.proposal_kind || 'unrecognized'}｜来源：${it.source_role} ${it.source_report}｜去重键：\`${it.dedupe_key}\``)
+    out.push(`- 结论：**${it.verdict}**｜优先级：${it.priority}｜风险：${it.risk_level}${it.risk_level_source === 'review' ? '（评审覆盖）' : ''}｜domain：${it.domain || '—'}｜proposal_kind：${it.proposal_kind || 'unrecognized'}｜来源：${it.source_role} ${it.source_report}｜去重键：\`${it.dedupe_key}\``)
     out.push(`- 机械预检：源验收完整=${it.mechanical.acceptance_complete ? '是' : '否'}；强制结论=${it.mechanical.forced_verdict ?? '—'}${it.mechanical.risk_keyword_flags.length ? `；风险关键词=${it.mechanical.risk_keyword_flags.join('、')}` : ''}`)
     for (const key of SCORE_KEYS) out.push(`- ${SCORE_LABELS[key]}：${it.scores[key].score} — ${it.scores[key].reason}`)
     out.push(`- 理由：${it.rationale}`)

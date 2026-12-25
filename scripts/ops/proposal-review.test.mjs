@@ -250,7 +250,11 @@ test('缺验收强制 pending-info：最终 adopt 必须完成合法 acceptance_
   assert.equal(good.status, 0, good.stderr)
   const triage = JSON.parse(good.stdout)
   assert.equal(triage.items[0].verdict, 'adopt')
-  assert.equal(triage.items[0].mechanical.forced_verdict, 'pending-info')
+  assert.equal(triage.items[0].status, 'collected')
+  assert.equal(triage.items[0].source_status, 'pending-info')
+  assert.equal(triage.items[0].mechanical.forced_verdict, null)
+  assert.equal(triage.items[0].mechanical.acceptance_complete, true)
+  assert.equal(triage.items[0].mechanical.source_forced_verdict_reason, 'missing-acceptance-criteria')
   assert.equal(triage.items[0].acceptance_criteria.length, 2)
 })
 

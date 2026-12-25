@@ -4,7 +4,7 @@
 > `docs/sentinel-logs/提案-策划产出评审闸-2026-11-16.md` 两段式评审岗设计；
 > `docs/sentinel-logs/提案闭环基线-2026-12-18.md` §四（12-18 五条 dry-run）。
 > 输入：L0 机读段（`docs/quality/proposal-format.md`、`scripts/ops/proposal-capture.mjs`）。
-> 实现：`scripts/ops/proposal-review.mjs` + `scripts/ops/proposal-review-domain.mjs`（domain 契约 helper）+ `scripts/ops/proposal-review-kind.mjs`（proposal_kind 契约 helper）；自测：`scripts/ops/proposal-review.test.mjs`、`scripts/ops/proposal-review-domain.test.mjs`、`scripts/ops/proposal-review-kind.test.mjs`。
+> 实现：`scripts/ops/proposal-review.mjs` + `scripts/ops/proposal-review-domain.mjs`（domain 契约 helper）+ `scripts/ops/proposal-review-kind.mjs`（proposal_kind 契约 helper）；自测：`scripts/ops/proposal-review.test.mjs`、`scripts/ops/proposal-review-domain.test.mjs`、`scripts/ops/proposal-review-kind.test.mjs`、`scripts/ops/proposal-review-risk.test.mjs`。
 > `domain` 字段依据：`docs/quality/proposal-import-l3.md` §3.2 / §7.1；`proposal_kind` 字段依据：`docs/quality/proposal-import-l4.md` §8.1/B4（L3 canary 前置）。
 > 本规范只定义 L1 observe 的只读 triage；不建单、不改单、不写平台/台账/公司仓。
 
@@ -71,6 +71,16 @@
 - **去重键校验**：`dedupe_key` 必须 64 位 hex；给 `--in` 时须与 L0 同 `proposal_id` 的键一致，否则拒绝。
 - **机械预检重算**：给 `--in` 时 `mechanical`/`forced_verdict` 一律由 L0 记录重算（`precheck`），忽略 review 文件里的
   `mechanical`/`forced` 字段（防伪造/篡改留痕）；未给 `--in` 时由 review 条目的输入字段重算。
+- **`risk_level` 覆盖（可选，仅 adopt）**：review 项可显式给 `risk_level: low|medium|high`；缺省/空串沿用 L0。
+  仅 `verdict=adopt` 允许覆盖（`pending-info`/`reject` 显式给出即拒绝，exit 1）；非法值/非字符串/大小写变体拒绝；
+  工具**不默认 low、不自动降档**，覆盖理由须写在必填 `rationale` 中（或 review JSON 已有理由）。
+  写入 triage item 的 `risk_level`，并记 `risk_level_source: 'review'|'l0'`；`mechanical.risk_keyword_flags` 原样保留，
+  不因风险覆盖而清除/改写（关键词命中仍由 L3/L4 独立 gate 判定）。
+- **评审后 `status=collected` 语义**：`verdict=adopt` 且合并后验收完整（`review.acceptance_criteria` ∪ L0 已有完整验收）
+  时，triage item `status` 置 `'collected'`（评审补全验收后视为 collected）；`pending-info`/`reject` 仍沿用 L0 原状态。
+  item 另记 `source_status`（L0 原状态）；adopt 的 `mechanical` 同步为**评审后**口径：`acceptance_complete=true`、
+  `forced_verdict=null`、`forced_verdict_reason=null`，同时以 `mechanical.source_acceptance_complete`/
+  `mechanical.source_forced_verdict_reason` 保留 L0 原预检留痕（不伪造/不改写 L0 输入）。
 - **同键只评一次**：进程内重复键跳过并留痕 `duplicate-key-seen`；`--seen <file>`（每行一键 / JSON 数组 / 对象可读，
   对象键兼容裸 64hex 与 `proposal.seen.<key>`）命中同样跳过并留痕；工具不写 `--seen` 文件。
 - **坏 L0 输入**：finalize 的 `--in` 坏行仍跳过并留痕（`l0:invalid-json` 等），不崩溃、不静默吞掉。
@@ -112,6 +122,19 @@
   L0 JSONL 与 `docs/quality/proposal-format.md` 不改；不新增契约/schema/事件词/表。
 - **L4 前置**：L1 显式 `proposal_kind` 列为 L3 canary 前置（与 `domain` 同批或更早，另立批准）；未落地前 L3 全量 skip、零建单为预期 fail-closed；
   feature 边界与试点不在 L3/L4 设计内夹带，`docs/quality/proposal-import-l3.md`、`proposal-import-l4.md` 不改。
+
+### 2.5 `risk_level` 覆盖与评审后 `status`（L3 canary 读取影响）
+
+- **风险口径**：L0 的 `risk_level` 是机械采集值（常见 medium）；L1 独立评审判定低风险时可对 `adopt` 显式覆盖为 `low`，
+  必须保留原 rationale 中的低风险理由，不改 L0 JSONL 与 `proposal-format.md`。`pending-info`/`reject` 不得覆盖。
+- **状态口径**：`status=collected` 是**评审后**口径（adopt 且合并验收完整）；L0 原 `pending-info` 记在 `source_status`。
+  L2 既有 `parseTriage` 忽略未知字段且按 `verdict=adopt`/验收块读取，不回归；历史 triage 无 `risk_level_source`/
+  `source_status`/`source_*` 字段仍可读。
+- **L3/L4 读取影响**：L3 既有严格读取仍独立检查 triage `risk_level=low`、`status=collected`、
+  `mechanical.acceptance_complete=true`/`forced_verdict=null`/`risk_keyword_flags=[]`、`domain`/`proposal_kind`，并**另行**
+  要求 L0 记录 `risk_level=low`（`docs/quality/proposal-import-l3.md` §3.1）；L1 覆盖只改 triage 侧，不改 L3 代码、
+  不改 L0，故 L0 为 medium 的提案是否可自动仍以 L3 自身门控为准（不伪造 L0）。L4 读 triage/索引的
+  `priority=P2`、`risk_level=low`、`proposal_kind='ops'` 语义不变。
 
 ## 3. 评分卡、三档与去重键
 
@@ -185,7 +208,7 @@ node scripts/ops/proposal-review.mjs --finalize --review <worksheet.json> --in <
 # L1 热停：命令行 --kill-switch 或 PROPOSAL_KILL=1（不读 daemon_kv；L2 由 daemon 消费 proposal.kill=1）
 PROPOSAL_KILL=1 node scripts/ops/proposal-review.mjs --finalize --review <worksheet.json>
 # 自测与提交闸
-node --test scripts/ops/proposal-review.test.mjs scripts/ops/proposal-review-domain.test.mjs scripts/ops/proposal-review-kind.test.mjs scripts/ops/proposal-capture.test.mjs
+node --test scripts/ops/proposal-review.test.mjs scripts/ops/proposal-review-risk.test.mjs scripts/ops/proposal-review-domain.test.mjs scripts/ops/proposal-review-kind.test.mjs scripts/ops/proposal-capture.test.mjs
 node scripts/ops/precommit-gate.mjs
 ```
 
@@ -195,7 +218,9 @@ node scripts/ops/precommit-gate.mjs
   A5 `domain`：adopt 合法枚举通过、缺/非法/硬禁止/`other`/宿主路径拒绝并指明 item、pending/reject 可空、
   worksheet 不预填/不推断、历史无 `domain` triage 可读兼容、`schema_version` 保持 `proposal-review-v1`；
   A6 `proposal_kind`：adopt 合法 `ops|feature` 通过、缺/非法/宿主路径/超长拒绝并指明 item、pending/reject 可省略且不默认 feature、
-  worksheet 不预填/不推断、历史无字段视为 `unrecognized` 且不回填、与 `domain` 同时必填、`schema_version` 保持 `proposal-review-v1`。
+  worksheet 不预填/不推断、历史无字段视为 `unrecognized` 且不回填、与 `domain` 同时必填、`schema_version` 保持 `proposal-review-v1`；
+  A7 `risk_level`/status：adopt 显式覆盖生效并记 `risk_level_source`、缺省沿用 L0、非法/非 adopt 覆盖拒绝、
+  adopt 且验收补全后 `status='collected'` 且保留 `source_status`/`source_forced_verdict_reason`、pending/reject 不误置。
 
 ## 8. 不做什么（硬边界）
 
