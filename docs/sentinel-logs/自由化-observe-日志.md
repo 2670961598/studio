@@ -222,3 +222,9 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 生产：pid 25876、health ok、tick 前进、lastStall=None；无在途；S/L3/A canary 开启；`proposal.auto.run.2026-12-24=blocked`（唯一 auto 键）；autoCreated=0；L4 monitor 全零（authorized/dispatched/dispatch-failed=0、release=0、kill/l4Hold/autoHold unset、无降级建议）。
 - 12-25 定时值守 active（scheduledAt 2026-12-25T09:30+08；第 3/7 日）；P1 12-24-01 审批 dry-run 通过（候选 1）；release helper/12-25 triage 模板/人工批审批文件均在；12-25 09:00 报告为下一事件。
 - 下一步：12-25 09:30 值守跑 L0→L1（domain+kind）→L3 候选→Lead release→A→实现→验收；无候选则人工日批继续。
+
+## 2026-12-25 09:30 决议符合性（第 3/7 日）
+- 哨班 ✓（`哨班-2026-12-25-0930.md`）；前沿侦察 ✓（`前沿侦察-2026-12-25.md`）；12:00 前落盘。
+- 生产：pid 25876、health/chain ok；S/L3/A canary 开；12-25 PLN 报告 LOCAL-2116 09:21 已交付（3 提案，散文验收，L0 pending-info；无 P2-low 于 L0；triage 中）。
+- 日批：P1 12-24-01 → LOCAL-2118 09:30:25 已建单/派发 AGENT-1（L2 人工）；L3 12-24 run blocked（旧 L0）无自动单；等 12-25 triage 决定 L3 候选。
+- 1899 A2 第 3/7 日；2058 A5 待 12-25 下槽报告（LOCAL-2116 已出，待复验）；未用 agy。
