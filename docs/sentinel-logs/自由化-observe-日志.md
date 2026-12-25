@@ -239,3 +239,9 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 监控：autoCreated=1、skip not-p2=1/auto-daily-cap=1、failed=0；L4 dispatched=1/release=1/releaseByActor LEAD-0/alerts=[]；health ok、loopLag 78、lastStall None、loop-lag≤3.8s；**未自动 assign/approve/合并/部署/验收**；03 当日 cap skip；01 P1 人工。
 - 文档：`自由化-L3首单自动建单与L4放行-2026-12-25.md`；tag `stable-2026-12-25`=`c1c40d36`（回滚 `stable-2026-12-24d`=`dcda6865`）。
 - 2058 A5 复验仍 need-evidence（12-25 报告无债面节；12-26 再验）；1899 A2 第 3/7 日；12-25 P1 2118 已交付；未用 agy。
+
+## 2026-12-25 11:31 首张策划自动单 LOCAL-2122 已 CLOSE（完整闭环）
+- 11:23:23 done/GATE_PASS→11:23:26 QA_PASS→11:23:30 MERGE 已交付；独立 verifier A1–A4 **pass**（报告 verify-2026-12-25-2122.md）；11:30:17 验收 pass（lead-verifier）；**11:30:45 CLOSE**；in-flight=0；L4 dispatched=1/release=1/alerts=[]。
+- 端到端：09:21 报告→10:33:59 L3 自动建单→10:35:35 Lead release→10:35:43 A DISPATCH→11:23:30 交付→11:30:45 CLOSE；约 2h10m。
+- 12-25 剩余：2058 A5 仍 need-evidence（12-26 下槽补）；1899 A2 第 3/7 日；03（P2-low）当日 cap skip；01 P1 人工（2118 已交付）；12-24 run blocked；12-26 09:30 值守第 4/7 日。
+- 未用 agy；tag stable-2026-12-25=c1c40d36；HEAD 待提交。
