@@ -74,7 +74,7 @@
 | S | L3 来源 hold | §2.1 多信号；命中 L3/疑似/含 proposal_id 未知来源 | `hold:provenance-l3`/`provenance-suspect`/`provenance-unknown`（无写、无 lane/attempt；仅去重 ESCALATE） |
 | A | 前置 S 生效 | `proposalSourceHold=true`；否则 A 不装配 | `hold:source-hold-off`（A 不放行） |
 | A | 开关/停止 | `proposalAutoImplement∈{canary,on}`、`proposal.kill` 未置位、`proposal.l4.hold` 未置位（未知态 fail-closed）、`proposal.auto.hold` 未置位（S2 联动，见 §4.1）、L3 侧交叉闸满足（§4.1） | `hold:l4-off`/`hold:kill`/`hold:l4-hold`/`hold:l3-hold` |
-| A | 优先级/风险 | L3 索引/描述 `priority=P2`、`risk_level=low`（与 L3 资格一致，`proposal-import-l3.md:94-102`） | `hold:not-p2`/`hold:risk-not-low` |
+| A | 优先级/风险 | L3 索引/描述 `priority=P2`、`risk_level=low`（与 L3 资格一致，`proposal-import-l3.md:94-102`）；L3 候选风险权威为 L1 评审后 triage `low`，L0 源 `medium`→评审 `low` 且带 rationale/scores 可进入，L0 `high` 永不自动；L3 建单后索引/描述仍固定 `low`，L4 闸口径不变 | `hold:not-p2`/`hold:risk-not-low` |
 | A | 域白名单 | L3 `domain` 显式值 ∈ L4 默认 `docs,tests,readonly-ops,observability`；与 L3 域枚举一致且为其子集；排除 `scripts,config-ops` 与全部硬禁止域 | `hold:domain-not-allowed` |
 | A | 验收完整 | 票据验收块可被既有 `parseAcceptanceCriteria` 解析且 `criteria` 非空（`acceptance/index.ts:69-116`）；L3 建单必带（`proposal-import-l3.md:99`） | `hold:acceptance-invalid`（release 不可覆盖） |
 | A | 变更边界 | §2.3 可判定规则；票据文本/声明改动路径命中硬禁止或不可判定 | `violation:out-of-scope`/`hold:scope-undecidable`（release 不可覆盖硬禁止） |

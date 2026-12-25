@@ -8,7 +8,7 @@
 
 ## 0. 结论先行
 
-- **L3 = L2 同一条建单路径的自动决策入口**：只处理 `verdict=adopt` + 白名单全通过的提案，**默认仅 P2、`risk_level=low`、显式安全域、验收完整、非高风险**；P0/P1、P2 非 low、缺字段、未知域/禁止域一律**不自动**，留给 L2 人工确认。
+- **L3 = L2 同一条建单路径的自动决策入口**：只处理 `verdict=adopt` + 白名单全通过的提案，**默认仅 P2、L1 评审后 `risk_level=low`、显式安全域、验收完整、非高风险**；P0/P1、triage 非 low、L0 源 `high`、缺字段、未知域/禁止域一律**不自动**，留给 L2 人工确认。**风险权威以 L1 评审后的 triage `item.risk_level` 为准**：独立评审可在 L0 源为 `medium` 时下调为 `low`（须有 rationale/scores 佐证），但 L0 `high` 永不下调自动（`skip:risk-source-high`）。
 - **自动决定不是人工审批**：不读取/不伪造 `approvals`，不伪造 LEAD-0/制作人签名，不写 `approved_at`/`key_id`；审计事件 actor=`daemon:auto-l3`，只记录自动决策与内容 hash；建单仍经既有 `wireGatedPlatform`/wkey 网关，初始态=`新单`、`type=task`、`level=0`、不自动 approve/assign/派发/合并/部署。
 - **开关默认关、渐进放量**：`proposalAutoCreate=false|canary|on`（默认 `false`；兼容现有 bool `false`；bool `true` 视为非法配置 fail-closed）。canary 只放行 P2-low 且全系统自动建单 ≤1/日；on ≤3/日；L2 人工日帽独立。
 - **触发模型（M1）**：不再做「处理日=当日+09:00 且当日未到即 blocked」的硬配对。每拍在 `runAfter` 之后扫描固定目录，选择**最新且未处理**的合法 `triage-<date>.json`（`date` 与文件名一致、`date <= 本地今日`、滞后 ≤ `maxLagDays`、配对 L0 存在且两文件 mtime 稳定、按 `proposal.auto.run.<date>` 幂等）；**无文件=常态，不 blocked、不告警**；坏 JSON/schema/缺配对/不安全才 blocked+告警；可配置 `trigger=posts|ready|manual`（默认 `posts`）。超出 `maxLagDays` 记 `stale` 交 L2 人工。
@@ -28,7 +28,7 @@
 
 ### 1.2 不做什么（硬边界）
 
-- 不自动建 P0/P1/P3，不自动建 `risk_level=medium|high`、缺处/跨部门/契约/权限/安全/生产配置/预算/组织/部署/凭据类提案；这些只能 L2 人工确认。
+- 不自动建 P0/P1/P3，不自动建 triage `risk_level=medium|high`、L0 源 `high`、缺处/跨部门/契约/权限/安全/生产配置/预算/组织/部署/凭据类提案；这些只能 L2 人工确认。L0 源 `medium` 仅当 L1 独立评审显式下调 triage 为 `low` 且有 rationale/scores 佐证时可进入自动候选；L0 `high` 永不自动下调。
 - 不自动 approve/assign/派单/改单/关单/合并/部署/重启；不绕 wkey/平台网关，不新增建单旁路；不改契约/schema/事件词/AGENTS/组织/预算。
 - 不自动删除/归档已建单；不因回滚删索引或改历史事件。
 - 不调用 LLM、不做黑盒评分；不把 triage 分数/自动决定当验收结论；不降低四要件/QA/独立 verifier。
@@ -94,7 +94,7 @@
 ### 3.1 硬门槛（全部满足才可自动建单；任一不满足=跳过并记 skip 原因）
 
 1. **L1 结论**：严格 triage `schema_version='proposal-review-v1'`、`mode` 非 `killed`、`killSwitch` 非真；item `verdict='adopt'`；`status='collected'`（**评审后口径**：见 `proposal-review.md` §2.5，adopt 且合并验收完整时 L1 置 collected 并保留 `source_status`；`pending-info` 状态即使 reviewer 写 adopt 也不自动，交 L2/补料）；`mechanical.schema_ok===true`、`mechanical.acceptance_complete===true`、`mechanical.forced_verdict==null`、`mechanical.risk_keyword_flags` 为空数组；缺 `mechanical` 或字段缺失=不自动。
-2. **优先级/风险**：`priority='P2'`（P0/P1/P3 一律不自动）；triage `risk_level='low'` **且** L0 记录 `risk_level='low'`（两者缺一/不一致/缺失都不自动）；L0 `priority` 亦须为 `P2` 且与 triage 一致。
+2. **优先级/风险**：`priority='P2'`（P0/P1/P3 一律不自动）；**风险权威 = L1 评审后的 triage `item.risk_level`**：triage 须为 `low`；L0 源 `risk_level` 须为 `low` 或 `medium`（独立评审可在 L0 为 `medium` 时下调为 `low`，但须 triage 有非空 `rationale` 或 `scores` 佐证，否则 `skip:risk-override-unsubstantiated`）；L0 `high` **永不**自动下调（`skip:risk-source-high`）；triage 非 `low`→`skip:risk-not-low`，缺失→`skip:risk-missing`；`mechanical.risk_keyword_flags` 非空仍 `skip:mechanical-risk-keyword`；L0 `priority` 亦须为 `P2` 且与 triage 一致。**L1 risk override 前置**：L1 `proposal-review.mjs` 须先支持仅 `adopt` 显式覆盖 `risk_level` 并记 `risk_level_source='review'|'l0'`（见 `proposal-review.md` §2.2），L3 才消费覆盖后的 triage 值。
 3. **白名单域**：item 显式 `domain`（仅 `adopt` 必填）必须为 §3.2 冻结枚举值，且 ∈ `proposalL3.domainAllowlist`（默认 `docs,tests,readonly-ops,scripts,config-ops,observability`），且不在硬禁止集 `cross-dept,contract,permission,security,production-config,budget,organization,deployment,credentials`；`other` 默认拒绝且不得配置放行。**缺 `domain`/未知值/禁止域/`other` 一律跳过**；硬禁止集永不可通过配置放行（配置与禁止集有交集或含 `other` 时 `CONFIG_INVALID` 拒启）。
 4. **验收完整（v3 口径）**：`item.acceptance_criteria` 键**必须存在且为非空数组**（`[]`/缺键/`null` 均不通过；不靠 L0 单方面兜底）；逐项字段/长度/宿主路径规则沿用 L2 `validation.ts`；再做 `mergeAcceptance(l0.acceptance_criteria, item.acceptance_criteria)`，须 `problems` 为空且 `merged` 非空。缺键/空数组→`skip:missing-acceptance-criteria`，字段非法→`skip:invalid-acceptance-criteria`，合并冲突/`problems` 非空→`skip:acceptance-incomplete`；`verdict=adopt` 不得以隐式失败表达。
 5. **L0 一致**：严格 L0 中存在且仅存在一条同 `proposal_id` 记录，`title/source_report/dedupe_key` 与 triage 完全一致且通过 L2 安全校验（相对 POSIX 路径、无宿主路径/绝对路径/`..`）；`source_report` 与实际产物的对应只读校验不在 L3（L2 亦只做字符串一致性）。
@@ -124,7 +124,7 @@
 | 字段 | 来源 | 缺失/非法处理 |
 |---|---|---|
 | `priority` | triage item（L1 `proposal-review-v1`） | 缺失/非 P2 → `skip:not-p2` / `skip:invalid-priority` |
-| `risk_level` | triage item + L0 record（两者都须 `low`） | 缺失/非 low/不一致 → `skip:risk-not-low` / `skip:risk-missing` |
+| `risk_level` | **权威：triage item（L1 评审后）**；L0 record 源风险仅允许 `low`/`medium` | triage 缺失→`risk-missing`；triage 非 low→`risk-not-low`；L0 high→`risk-source-high`；L0 medium→low 但无 rationale/scores→`risk-override-unsubstantiated`；`risk_keyword_flags` 非空→`mechanical-risk-keyword` |
 | `domain` | **triage item 显式冻结枚举**（§3.2） | 缺失 → `skip:white-list-domain-missing`；未知 → `skip:white-list-domain-invalid`；禁止/`other`/不在 allowlist → `skip:white-list-domain-denied` |
 | `acceptance_criteria` | triage item 必须显式非空数组（+ L0 合并）且 `mechanical.acceptance_complete=true` | 缺键/空数组 → `skip:missing-acceptance-criteria`；字段坏 → `skip:invalid-acceptance-criteria`；合并 problem/合并为空 → `skip:acceptance-incomplete` |
 | `mechanical.*` | L1 重算输出（`proposal-review.mjs` 的 `precheck`/mechanical） | 缺失/`acceptance_complete!=true`/`forced_verdict!=null`/`risk_keyword_flags` 非空 → `skip:mechanical-*` |
@@ -401,5 +401,12 @@
 4. **测试**：`apps/daemon/test/v2/control/proposal-import-auto.test.ts`（11 例）、
    `proposal-import-auto-wiring.test.ts`（18 例），覆盖 AC-01..AC-23 的主要单测/集成面；
    施工记录与回滚演练见 `docs/quality/proposal-import-l3-runbook.md`。
+
+5. **风险口径对齐注记（2026-12-25）**：`l3-auto.ts` `evaluateAutoEligibility` 与 `scripts/ops/proposal-auto.mjs` dry-run 同步：
+   风险权威=L1 评审后的 triage `item.risk_level`；triage `low` 且 L0 源 `low|medium` 可进入（L0 `medium`→triage `low`
+   覆盖须 triage 有非空 `rationale` 或 `scores`，否则 `skip:risk-override-unsubstantiated`）；L0 `high` 恒
+   `skip:risk-source-high`；triage 非 `low` 仍 `skip:risk-not-low`；`mechanical.risk_keyword_flags` 非空仍
+   `skip:mechanical-risk-keyword`；P0/P1、feature、非白名单域、domain/kind 缺失等门槛不变；候选/索引/描述仍固定
+   `risk_level='low'`（L2/L4 口径不变）。不改 L0 源/历史 triage；默认关行为不变；L1 risk override 是消费前置。
 
 - **L4 交叉引用**：部件 A（自动放行/白名单/日帽/release）见 `docs/quality/proposal-import-l4.md` §11.2 与 `proposal-import-l4-runbook.md` §4A；A 要求 L3 索引/描述显式 `proposal_kind='ops'`（缺失/未知一律 hold，不自动回填）。L3 建单显式读取 L1 triage `proposal_kind`：仅 `ops` 可建单（缺失/未知=`proposal-kind-unrecognized`、`feature`=`proposal-kind-feature` 走既有 skip），索引/pending/描述写入 `proposal_kind`，旧无字段 triage 全 skip 不回填。

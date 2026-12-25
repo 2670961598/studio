@@ -300,6 +300,8 @@ export function evaluateAutoEligibility(input: {
   if (item.proposal_kind !== 'ops') return { eligible: false, reason: 'proposal-kind-unrecognized' }
   if (item.status !== 'collected') return { eligible: false, reason: 'not-collected' }
   if (item.priority !== 'P2') return { eligible: false, reason: item.priority === undefined ? 'invalid-priority' : 'not-p2' }
+  // 风险权威=L1 评审后的 triage item.risk_level；L0 源为 low/medium 时可被评审下调为 low；
+  // 但 L0 high 永不自动下调。medium→low 覆盖须有 rationale 或 scores 佐证。
   if (item.risk_level === undefined) return { eligible: false, reason: 'risk-missing' }
   if (item.risk_level !== 'low') return { eligible: false, reason: 'risk-not-low' }
   const mech = item.mechanical
@@ -316,7 +318,13 @@ export function evaluateAutoEligibility(input: {
   if (own.problems.length > 0) return { eligible: false, reason: 'invalid-acceptance-criteria' }
   if (l0 === undefined) return { eligible: false, reason: 'l0-missing-record' }
   if (l0.priority !== 'P2') return { eligible: false, reason: 'l0-not-p2' }
-  if (l0.risk_level !== 'low') return { eligible: false, reason: 'risk-not-low' }
+  if (l0.risk_level === 'high') return { eligible: false, reason: 'risk-source-high' }
+  if (l0.risk_level !== 'low' && l0.risk_level !== 'medium') return { eligible: false, reason: 'risk-not-low' }
+  if (l0.risk_level === 'medium') {
+    const hasRationale = typeof item.rationale === 'string' && item.rationale.trim() !== ''
+    const hasScores = isObj(item.scores) && Object.keys(item.scores).length > 0
+    if (!hasRationale && !hasScores) return { eligible: false, reason: 'risk-override-unsubstantiated' }
+  }
   if (l0.title !== item.title || l0.source_report !== item.source_report || l0.dedupe_key !== item.dedupe_key) {
     return { eligible: false, reason: 'triage-l0-mismatch' }
   }

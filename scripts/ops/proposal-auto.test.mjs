@@ -206,3 +206,45 @@ test('monitor CLI 只读运行 exit=0 且输出无宿主路径', () => {
   assert.equal(out.readOnly, true)
   assert.ok(!run.stdout.includes(dir))
 })
+
+test('dry-run 风险权威对齐：L0 medium+triage low 可候选；L0 high skip；triage medium skip；flags block；canary cap1', () => {
+  const dir = tmp()
+  const date = '2026-12-25'
+  const mk = (n, triageRisk, l0Risk, flags = []) => {
+    const pid = `PROP-20261225-0${n}`
+    const dedupe = String(n).repeat(64)
+    const item = {
+      proposal_id: pid, title: `风险样本${n}`, priority: 'P2', risk_level: triageRisk,
+      source_report: 'reports/proposals/plan.md', dedupe_key: dedupe, source_role: 'PLN',
+      status: 'collected', verdict: 'adopt', rationale: '独立评审评估为低风险', scores: { mission: { score: 2, reason: 'x' } },
+      domain: 'docs', proposal_kind: 'ops',
+      mechanical: { schema_ok: true, acceptance_complete: true, forced_verdict: null, risk_keyword_flags: flags },
+      acceptance_criteria: [{ id: 'A1', check: '只读检查', evidence: '只读输出' }],
+    }
+    const l0 = {
+      proposal_id: pid, title: `风险样本${n}`, background: 'b', expected: 'e', acceptance_criteria: [],
+      priority: 'P2', risk_level: l0Risk, source_report: 'reports/proposals/plan.md', dedupe_key: dedupe,
+      source_role: 'PLN', status: 'collected',
+    }
+    return { item, l0 }
+  }
+  const rows = [
+    mk(1, 'low', 'medium'),
+    mk(2, 'low', 'medium'),
+    mk(3, 'low', 'high'),
+    mk(4, 'medium', 'medium'),
+    mk(5, 'low', 'medium', ['凭据']),
+  ]
+  const triagePath = path.join(dir, `triage-${date}.json`)
+  const l0Path = path.join(dir, `l0-${date}.jsonl`)
+  writeFileSync(triagePath, JSON.stringify({ schema_version: 'proposal-review-v1', date, mode: 'observe', killSwitch: false, items: rows.map((r) => r.item) }))
+  writeFileSync(l0Path, `${rows.map((r) => JSON.stringify(r.l0)).join('\n')}\n`)
+  const run = spawnSync(process.execPath, [DRY, '--triage', triagePath, '--l0', l0Path, '--date', date, '--mode', 'canary', '--now', '2026-12-25T15:30:00Z'], { encoding: 'utf8' })
+  assert.equal(run.status, 0)
+  const out = JSON.parse(run.stdout)
+  assert.deepEqual(out.wouldCreate.map((w) => w.proposal_id), ['PROP-20261225-01'])
+  assert.ok(out.skipped.some((s) => s.proposal_id === 'PROP-20261225-02' && s.reason === 'auto-daily-cap'))
+  assert.equal(out.skipped.find((s) => s.proposal_id === 'PROP-20261225-03')?.reason, 'risk-source-high')
+  assert.equal(out.skipped.find((s) => s.proposal_id === 'PROP-20261225-04')?.reason, 'risk-not-low')
+  assert.equal(out.skipped.find((s) => s.proposal_id === 'PROP-20261225-05')?.reason, 'mechanical-risk-keyword')
+})

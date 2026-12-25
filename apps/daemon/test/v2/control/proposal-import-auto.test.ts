@@ -115,8 +115,33 @@ describe('L3 资格/白名单/验收/历史 triage（AC-09/10/11）', () => {
     }
     const mismatch = { ...(okItem.triage.items[0] as StrictTriageItem) }
     expect(evaluateAutoEligibility({ item: mismatch, l0: { ...l0, title: '不同标题' } as StrictL0Record, config: base })).toEqual({ eligible: false, reason: 'triage-l0-mismatch' })
-    expect(evaluateAutoEligibility({ item: mismatch, l0: { ...l0, risk_level: 'medium' } as StrictL0Record, config: base })).toEqual({ eligible: false, reason: 'risk-not-low' })
+    expect(evaluateAutoEligibility({ item: mismatch, l0: { ...l0, risk_level: 'medium' } as StrictL0Record, config: base })).toMatchObject({ eligible: true, domain: 'docs' })
     expect(evaluateAutoEligibility({ item: mismatch, l0: { ...l0, priority: 'P1' } as StrictL0Record, config: base })).toEqual({ eligible: false, reason: 'l0-not-p2' })
+  })
+
+  it('风险权威：L1 triage low 覆盖 L0 medium 可进入；L0 high 永不自动；triage 非 low/无佐证/flags 均 skip', () => {
+    const parseOne = (item: Record<string, unknown>) => {
+      const r = parseStrictTriageForAuto(JSON.stringify({ schema_version: 'proposal-review-v1', date: '2026-12-22', mode: 'observe', killSwitch: false, items: [item] }), '2026-12-22')
+      expect(r.ok).toBe(true)
+      return r.ok ? (r.triage.items[0] as StrictTriageItem) : undefined
+    }
+    const l0Of = (risk: string) => ({ ...makeL0({ risk_level: risk }), raw: makeL0({ risk_level: risk }) }) as StrictL0Record
+    const lowReview = parseOne(makeItem({ risk_level: 'low', rationale: '独立评审评估为低风险' }))!
+    expect(evaluateAutoEligibility({ item: lowReview, l0: l0Of('low'), config: base })).toMatchObject({ eligible: true, domain: 'docs' })
+    expect(evaluateAutoEligibility({ item: lowReview, l0: l0Of('medium'), config: base })).toMatchObject({ eligible: true, domain: 'docs' })
+    expect(evaluateAutoEligibility({ item: lowReview, l0: l0Of('high'), config: base })).toEqual({ eligible: false, reason: 'risk-source-high' })
+    const mediumTriage = parseOne(makeItem({ risk_level: 'medium' }))!
+    expect(evaluateAutoEligibility({ item: mediumTriage, l0: l0Of('medium'), config: base })).toEqual({ eligible: false, reason: 'risk-not-low' })
+    expect(evaluateAutoEligibility({ item: mediumTriage, l0: l0Of('low'), config: base })).toEqual({ eligible: false, reason: 'risk-not-low' })
+    const flagged = parseOne(makeItem({
+      risk_level: 'low',
+      mechanical: { schema_ok: true, acceptance_complete: true, forced_verdict: null, risk_keyword_flags: ['凭据'] },
+    }))!
+    expect(evaluateAutoEligibility({ item: flagged, l0: l0Of('medium'), config: base })).toEqual({ eligible: false, reason: 'mechanical-risk-keyword' })
+    const bare = makeItem({ risk_level: 'low' })
+    delete bare['rationale']
+    delete bare['scores']
+    expect(evaluateAutoEligibility({ item: parseOne(bare)!, l0: l0Of('medium'), config: base })).toEqual({ eligible: false, reason: 'risk-override-unsubstantiated' })
   })
 
   it('proposal_kind：仅显式 ops 可建；feature 拒（proposal-kind-feature）；缺失/未知/非法=unrecognized skip', async () => {

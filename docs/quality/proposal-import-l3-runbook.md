@@ -50,7 +50,7 @@
 
 - [ ] 默认关：组合面 `undefined`，零读取/零日志/零建单/零索引。
 - [ ] 非法配置拒启（bool true/未知枚举/cap=4/坏时区/白名单含 security/other/坏 trigger）。
-- [ ] 历史 triage（无 domain）dry-run 全 skip；带 domain 临时 fixture：P2-low 通过，P0/P1/medium/high/禁止域/other 不通过。
+- [ ] 历史 triage（无 domain）dry-run 全 skip；带 domain 临时 fixture：P2-triagerisk low 通过（L0 源 medium→评审 low 带 rationale/scores 可进入），P0/P1/triage medium/L0 high/禁止域/other 不通过，risk_keyword_flags 非空不通过。
 - [ ] 迟到/无文件/坏 JSON/坏 L0/缺配对/日期不一致/符号链接/权限过宽：正常候选可处理；坏文件 blocked+ALERT；无文件无告警。
 - [ ] settle/grace：文件太新等待且 firstSeen 持久；超 grace 仍不稳定 blocked；重启不重置计时。
 - [ ] 幂等/并发：同拍并发仅建一单；平台整行二次校验 `PROP-...-2` 不命中 `PROP-...-20`；命中跳过并补索引。
