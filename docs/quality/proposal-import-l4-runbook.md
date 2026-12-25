@@ -56,6 +56,15 @@
    - `node scripts/ops/proposal-l4-monitor.mjs --ledger <sqlite> --company <slug> --now <ISO> --json`
    - `proposal.l4.*` 不被 L3 索引/日帽扫描误计；真实只读回放当前生产无 L3 单时应输出零自动动作。
 
+## 4B. Lead/制作人 release 代签命令（定时自动优化放行用）
+
+- 固化入口：`scripts/ops/proposal-release.mjs`（替代 12-25 一次性 helper；逻辑复用 `apps/daemon/src/control/proposal-import/l4-policy.ts` 的 `l4ReleaseContentHash`/`l4ReleaseSigningString`/`parseL4ReleaseRequest`/`verifyL4ReleaseRequest`）。
+- 用法：
+  `node scripts/ops/proposal-release.mjs --root <rootDir> --ticket <LOCAL-...> --proposal <PROP-...> --assignee <具名> --reason <原因> [--hours 12] [--keys <approval-keys.json>] [--actor LEAD-0] [--check]`
+- 参数/缺省：`--root` 必填或取 env `STUDIO_ROOT`；`--keys` 缺省 `<root>/control/proposal-import.approval-keys.json`；`--hours` 缺省 12，须 `0<n≤24`；`--actor` 缺省 `LEAD-0`，按 keys 中 `actor` 匹配唯一 Lead/制作人并用其 `keyId`/`role`/`secret` 签名；`--check` 只做 parse+verify 自检不写文件。
+- 输出：`<root>/control/proposal-import.release.json`（0600，原子写；JSON 含 `schema_version='proposal-import-release-v1'`、`ticket`、`proposal_id`、`assignee`、`actor`、`role`、`reason`、`at`、`expires_at`、`nonce`、`content_hash`、`key_id`、`signature`）；自检通过才写。输出摘要 JSON 不含 secret/签名原文。
+- 安全：密钥文件须为常规文件（非符号链接）、属主=当前用户、禁组/其他写（0600）、≤64KiB；`assignee`/`reason` 非空、无控制符、无宿主路径且有长度上限；脚本无硬编码宿主路径；错误清晰且 exit≠0（2=参数/输入，1=密钥/IO/自检失败）；不打印密钥。生产执行前先用 `--check` 自检，再按 §4A-4 由 daemon 消费。
+
 ## 5. 演练清单（fake/staging，另批后执行）
 
 - [ ] 默认关：wire 返回 `undefined`，零读取/零写/零日志；L3/L2/普通单与现状一致。
