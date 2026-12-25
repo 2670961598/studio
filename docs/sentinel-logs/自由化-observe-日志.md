@@ -233,3 +233,9 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 独立 verifier 复核 2058：A1–A4 回归仍满足；**A5 未满足**（12-25 LOCAL-2116 REPORT 无债面节；plan §三跟踪表缺 1390/L2 三坏单，未跑 debt-measure.py）；维持 need-evidence；建议 12-26 下槽报告增设三行债面节并注入任务书（2116 brief 未带 2058 A5 续表义务）。
 - L3 canary：12-25 triage 02/03 low/collected（L1 独立评审）；L3 风险权威修复（L0 high 不自动/medium→low 需佐证）已提交并经独立复验通过（HEAD 9b0157af）；**须先部署再复制 12-25 triage/L0**；当前等 2118/2120/2121 在途清零后部署；尚未把 12-25 triage/L0 复制到公司（避免旧 L3 把 12-25 标记 done）。
 - 未用 agy。
+
+## 2026-12-25 10:40 首单 L3 自动建单→Lead release→A 放行→DISPATCH（里程碑）
+- 12-25 triage 02/03 low/collected（L1 独立评审）→ L3 风险权威修复（L0 high永不自动；medium→low需佐证）部署（10:32 c1c40d36/pid 57672）→ 复制 12-25 triage/L0 → 10:33:59 **L3 自动建单 LOCAL-2122**（PROP-20261225-02，P2/low/ops/readonly-ops）→ S hold unassigned → 10:35:35 **Lead 代签 release**（AGENT-1；HMAC 一次性）→ 10:35:43 **A canary 自动放行/DISPATCH**（AGENT-1/dsh-high；`proposal.l4.dispatch.LOCAL-2122` dispatched）→ work running。
+- 监控：autoCreated=1、skip not-p2=1/auto-daily-cap=1、failed=0；L4 dispatched=1/release=1/releaseByActor LEAD-0/alerts=[]；health ok、loopLag 78、lastStall None、loop-lag≤3.8s；**未自动 assign/approve/合并/部署/验收**；03 当日 cap skip；01 P1 人工。
+- 文档：`自由化-L3首单自动建单与L4放行-2026-12-25.md`；tag `stable-2026-12-25`=`c1c40d36`（回滚 `stable-2026-12-24d`=`dcda6865`）。
+- 2058 A5 复验仍 need-evidence（12-25 报告无债面节；12-26 再验）；1899 A2 第 3/7 日；12-25 P1 2118 已交付；未用 agy。
