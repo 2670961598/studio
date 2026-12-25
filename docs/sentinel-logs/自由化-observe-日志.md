@@ -228,3 +228,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 生产：pid 25876、health/chain ok；S/L3/A canary 开；12-25 PLN 报告 LOCAL-2116 09:21 已交付（3 提案，散文验收，L0 pending-info；无 P2-low 于 L0；triage 中）。
 - 日批：P1 12-24-01 → LOCAL-2118 09:30:25 已建单/派发 AGENT-1（L2 人工）；L3 12-24 run blocked（旧 L0）无自动单；等 12-25 triage 决定 L3 候选。
 - 1899 A2 第 3/7 日；2058 A5 待 12-25 下槽报告（LOCAL-2116 已出，待复验）；未用 agy。
+
+## 2026-12-25 10:10 2058 A5 复验仍 need-evidence
+- 独立 verifier 复核 2058：A1–A4 回归仍满足；**A5 未满足**（12-25 LOCAL-2116 REPORT 无债面节；plan §三跟踪表缺 1390/L2 三坏单，未跑 debt-measure.py）；维持 need-evidence；建议 12-26 下槽报告增设三行债面节并注入任务书（2116 brief 未带 2058 A5 续表义务）。
+- L3 canary：12-25 triage 02/03 low/collected（L1 独立评审）；L3 风险权威修复（L0 high 不自动/medium→low 需佐证）已提交并经独立复验通过（HEAD 9b0157af）；**须先部署再复制 12-25 triage/L0**；当前等 2118/2120/2121 在途清零后部署；尚未把 12-25 triage/L0 复制到公司（避免旧 L3 把 12-25 标记 done）。
+- 未用 agy。
