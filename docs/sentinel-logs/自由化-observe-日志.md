@@ -245,3 +245,10 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 端到端：09:21 报告→10:33:59 L3 自动建单→10:35:35 Lead release→10:35:43 A DISPATCH→11:23:30 交付→11:30:45 CLOSE；约 2h10m。
 - 12-25 剩余：2058 A5 仍 need-evidence（12-26 下槽补）；1899 A2 第 3/7 日；03（P2-low）当日 cap skip；01 P1 人工（2118 已交付）；12-24 run blocked；12-26 09:30 值守第 4/7 日。
 - 未用 agy；tag stable-2026-12-25=c1c40d36；HEAD 待提交。
+
+## 2026-12-25 15:00 端到端确认 + 低频持续自动优化节奏
+- 制作人 14:56 确认端到端已通，要求持续自动优化但控频、省订阅、等刷新。
+- 已设：自动优化日 **周二/周五 09:35**（首次 12-29；26 次；`schedule-53208493…`），每自动日≤1张（≤2/周）；非自动日不 triage/不建单/不跑额外 builder；P0/P1 人工（不再每日批量）；feature 不自动；release 仍 Lead 代签；独立验收；不自动合并/部署。
+- 12-30 09:30 一次性复核（`schedule-f16e2aae…`）：1899 A2 7/7→pass/CLOSE；2058 A5 检查。
+- 订阅纪律：仅 GLM/opencode-go 订阅；429/1310 等刷新；不换付费、不用 agy；不跑重型/额外评测；一次只一重型任务。
+- 已归档：`自由化-持续自动优化节奏-2026-12-25.md`；首单 2122 已 CLOSE；旧 goal 已 complete。
