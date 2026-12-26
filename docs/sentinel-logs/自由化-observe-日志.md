@@ -252,3 +252,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 12-30 09:30 一次性复核（`schedule-f16e2aae…`）：1899 A2 7/7→pass/CLOSE；2058 A5 检查。
 - 订阅纪律：仅 GLM/opencode-go 订阅；429/1310 等刷新；不换付费、不用 agy；不跑重型/额外评测；一次只一重型任务。
 - 已归档：`自由化-持续自动优化节奏-2026-12-25.md`；首单 2122 已 CLOSE；旧 goal 已 complete。
+
+## 2026-12-26 09:30 决议符合性（第 4/7 日）
+- 哨班 ✓（`哨班-2026-12-26-0930.md`）；前沿侦察 ✓（`前沿侦察-2026-12-26.md`）；12:00 前落盘。
+- 低频节奏：12-26 非自动日，未 triage/未复制/未建自动单；autoCreatedTotal=1（仅 12-25）；12-26 PLN LOCAL-2175 09:29 已交付（未 triage，留 12-29/12-30）。
+- 首单 2122 已 CLOSE；1899 A2 第 4/7 日；2058 A5 still need-evidence；12-30 复核；12-29 首个自动优化日；未用 agy。
