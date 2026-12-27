@@ -257,3 +257,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 哨班 ✓（`哨班-2026-12-26-0930.md`）；前沿侦察 ✓（`前沿侦察-2026-12-26.md`）；12:00 前落盘。
 - 低频节奏：12-26 非自动日，未 triage/未复制/未建自动单；autoCreatedTotal=1（仅 12-25）；12-26 PLN LOCAL-2175 09:29 已交付（未 triage，留 12-29/12-30）。
 - 首单 2122 已 CLOSE；1899 A2 第 4/7 日；2058 A5 still need-evidence；12-30 复核；12-29 首个自动优化日；未用 agy。
+
+## 2026-12-27 09:30 决议符合性（第 5/7 日）
+- 哨班 ✓（`哨班-2026-12-27-0930.md`）；前沿侦察 ✓（`前沿侦察-2026-12-27.md`）；12:00 前落盘。
+- 低频节奏：12-27 非自动日，未 triage/未建单；autoCreatedTotal=1（仅 12-25）；12-27 PLN LOCAL-2232 09:20 已交付（未 triage）；12-26 的 2175 同样留 12-29/12-30。
+- 1899 A2 第 5/7 日；2058 A5 still need-evidence；12-29 自动日、12-30 复核；未用 agy。
