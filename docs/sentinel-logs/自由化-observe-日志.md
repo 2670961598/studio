@@ -273,3 +273,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 每日 1-2 张：第一张 L3 canary 自动 ≤1/日（release/A 照旧）；第二张仅在 triage 有第 2 个可验收 P2 时由 Lead L2 人工代签（不占 A 帽）；总计 ≤2；P0/P1 不自动、feature 不自动、不自动合并/部署；订阅纪律不变（等刷新、不换付费、不用 agy）。
 - 12-28 报告无新增提案；12-27 的 1 张 P2-low（PROP-20261227-01）今日补收（triage→L3→release→A）；12-26 待收队列留 12-29 补审 1 份；12-29 起每日 1-2 张。
 - 12-30 复核不变（1899 A2、2058 A5）。
+
+## 2026-12-28 11:40 每日1-2张执行：12-27补收单 LOCAL-2296 已自动建单/放行/DISPATCH
+- 12-27 triage（PROP-20261227-01，adopt/P2/low/readonly-ops/ops，独立评审风险覆盖理由：只读观察面+单 kv 写可逆）→ 12-28 11:37:35 **L3 自动建单 LOCAL-2296**（run.2026-12-27 done; created=1; skipped=0）→ S hold unassigned → 11:39:17 **Lead 代签 release**（仓库 `proposal-release.mjs`；LEAD-0；OPS-1；12h）→ 11:39:29 **A canary DISPATCH**（`proposal.l4.dispatch.LOCAL-2296`=dispatched；OPS-1/dsh-high；work running）。
+- 今日（12-28）已出 **1 张**（区间 1-2 内）；12-28 报告无新增提案；12-26 待收队列留 12-29 补审 1 份（triage 12-26 报告）+ 12-29 报告；12-29 起每日 1-2 张（L3 自动≤1/日 + 可选第2张 L2 人工；A 自动≤1/日）。
+- 12-29 每日自动优化 09:35（`schedule-53208493…` 已改 FREQ=DAILY;COUNT=30）；12-30 复核不变；订阅纪律不变。
