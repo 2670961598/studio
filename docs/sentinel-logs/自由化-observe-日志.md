@@ -278,3 +278,10 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 12-27 triage（PROP-20261227-01，adopt/P2/low/readonly-ops/ops，独立评审风险覆盖理由：只读观察面+单 kv 写可逆）→ 12-28 11:37:35 **L3 自动建单 LOCAL-2296**（run.2026-12-27 done; created=1; skipped=0）→ S hold unassigned → 11:39:17 **Lead 代签 release**（仓库 `proposal-release.mjs`；LEAD-0；OPS-1；12h）→ 11:39:29 **A canary DISPATCH**（`proposal.l4.dispatch.LOCAL-2296`=dispatched；OPS-1/dsh-high；work running）。
 - 今日（12-28）已出 **1 张**（区间 1-2 内）；12-28 报告无新增提案；12-26 待收队列留 12-29 补审 1 份（triage 12-26 报告）+ 12-29 报告；12-29 起每日 1-2 张（L3 自动≤1/日 + 可选第2张 L2 人工；A 自动≤1/日）。
 - 12-29 每日自动优化 09:35（`schedule-53208493…` 已改 FREQ=DAILY;COUNT=30）；12-30 复核不变；订阅纪律不变。
+
+## 2026-12-29 09:30 值守第 7/7 日：12-28 事故发现 + 2296 卡死 + auto-opt 暂停
+- 发现：12-28 12:32–16:35 发生 fence-heartbeat 滞后/`STALL/writer-fence-expired` 滚动重启（`chain-reverify` 120s 超时、localplatform 慢调用 28s、workbench 高 CPU 背景）；当前 daemon 51882（16:35 起）health ok。
+- 影响：L3 单 **LOCAL-2296** 12:32 boot-orphan 回退新单；A/S `already-dispatched` 卡死；无在途 work；未交付/未验收。
+- auto-opt 定时 **paused**（09:30:53）；12-29 报告 LOCAL-2347 已交付未 triage；12-26 待收队列未审；12-28 无新增；本轮不建新自动单。
+- 处置：A 孤儿重派修复（builder→独立复验→部署）→ 2296 重派 OPS-1→交付/验收；恢复每日 1-2；12-30 复核（1899 A2 7/7、2058 A5、2118 missing）；未用 agy。
+- 事故档：`事故-2026-12-28-daemon-fence过期滚动重启与2296孤儿卡死.md`；哨班/前沿第 7 日已落盘。
