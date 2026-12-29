@@ -164,6 +164,13 @@
 - **不自动的硬红线（程序 `:142-149`）**：不自动合并、不自动部署/重启/回滚生产、不 force push/改历史；不绕 wkey/平台网关；不自动 approve/assign/关单/改单/验收；不自动改契约/AGENTS/规则/组织/人事/预算/模型配置/生产 yaml；不自动删除/归档存量单；不降低四要件/QA/独立 verifier/`acceptanceEnforce`；不写密钥/宿主路径。
 - **验收/关闭**：L4 不写 `APPROVE`/验收结论、不触发关单；`pass/waived` 须具名独立验收人且非交付者（`acceptance/index.ts:241-268`），CLOSE 仍由既有验收闸/独立 verifier/Lead/制作人决定。
 
+### 4.2.1 boot-orphan 受控重派（2026-12-28 事故修订）
+
+- **唯一触发**：`proposal.l4.dispatch.<ticket>` 记录 `status='dispatched'`，且平台票据被 `boot-orphan-recovery` 退回 `新单`（仅 `issue.state==='新单'`），且记录具备非空 `assignee` 字符串、非空 `authorization_ref` 字符串及合法 `proposal_id`/`domain`/`mode` 时，A 允许按同一授权重派一次；eligibility 直接复用记录原 `proposal_id`/`domain`/`mode`/`assignee`/`authorization_ref`。
+- **授权复用边界**：不新建/不消费 release、不重放 release 文件、不自动选人、不写平台 assignee、不删除 dispatch 键；`reserve` 覆写同一键为 `status='authorized'`（保留原 `assignee`/`authorization_ref`，记录标记 `redispatch:'orphan-redispatch'`），后续 `markDispatched` 回 `dispatched`；日帽沿用今日计数规则且该票自身不新增计数（同日已计该票不重复占帽，其他票仍受帽约束）。
+- **仍 hold**：`issue.state∈{已派发,在途,return,need-evidence,...}`、`authorized`（`already-authorized`）、`dispatch-failed`（`dispatch-failed`）、缺 `assignee`/`authorization_ref` 或 `proposal_id`/`domain`/`mode` 非法 → 保持原 `already-dispatched`/原 reason；正常首次派发、重复派发防误、日帽与 `lookupDispatchFact`/`reconcileAuthorized` 语义不变；默认关（A 不装配）零副作用。
+- **审计**：重派 `reserve` 的 `PATROL` note 追加 `redispatch=orphan-redispatch`，`actor='daemon:auto-l4'`；记录保留 `authorization_ref` 与 `redispatch` 标记。
+
 ### 4.3 人工放行唯一通道（B2）
 
 - **唯一入口**：复用 L2 受控请求面 `<rootDir>/control/`（`control/channel/protocol.ts:2`、`paths.ts:15-23`），Lead/制作人原子写一次性签名放行请求 `<rootDir>/control/proposal-import.release.json`（0600、属主=daemon 运行用户、禁组/其他写、非符号链接、大小有界，校验同 L2 通道）；**禁止人手直写 `daemon_kv`/SQLite/平台字段**。
@@ -185,7 +192,7 @@
 
 ### 5.2 失败、`return` 与自动回流
 
-- **默认不自动重派**：`return`/`need-evidence`/GATE_FAIL/验收打回 → 该单交人工/Lead 复核，不以同一 L4 自动路径重派（避免无限重试与把验收失败误判为可重跑）。已存在 `proposal.l4.dispatch.<ticket>` 终态的不再放行；`dispatch-failed` 为终态（§4.2）。L4 不自动改验收结论、不自动改单。
+- **默认不自动重派**：`return`/`need-evidence`/GATE_FAIL/验收打回 → 该单交人工/Lead 复核，不以同一 L4 自动路径重派（避免无限重试与把验收失败误判为可重跑）。已存在 `proposal.l4.dispatch.<ticket>` 终态的不再放行；`dispatch-failed` 为终态（§4.2）。L4 不自动改验收结论、不自动改单。唯一例外是 §4.2.1 的 boot-orphan 受控重派（已派发记录被平台退回 `新单`、记录含完整授权字段时复用原授权）。
 - **不自动降格**：不满足白名单/字段/开关时停在 `新单` 等 L2 人工路径/人工放行，不自动降级绕过。
 - **停止条件（任一即停新 L4 自动动作）**：`proposal.kill` 置位；`proposal.l4.hold` 置位；`proposalAutoImplement=false`；`proposal.auto.hold` 置位或 L3 关闭/`proposalAutoCreate=false`（已建 L3 单停新派发、留在 `新单`）；总闸/l2/import 通道关；日帽满；越权改动/事故/重复派发检测；平台/台账读异常或审计写失败（fail-closed）；L4 来源/索引不可信。停止不杀在途、不删已建/索引/审计；已派发单按常规收口或人工处理。
 

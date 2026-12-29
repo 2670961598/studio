@@ -39,6 +39,7 @@ import {
   PROPOSAL_L4_RELEASE_PREFIX,
   PROPOSAL_L4_VIOLATION_PREFIX,
   PROPOSAL_AUTO_HOLD_KV_KEY,
+  PROP_ID_RE,
   type ProposalApprovalKey,
   type ProposalImportStore,
 } from './types.ts'
@@ -156,6 +157,25 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
   const writeDispatchShared = (ticket: string, status: 'authorized' | 'dispatched' | 'dispatch-failed', base: Record<string, unknown>, reason?: string): void => {
     const next = { ...base, status, ...(reason !== undefined ? { reason } : {}), updated_at: new Date(deps.clock()).toISOString() }
     deps.store.kvSet(`${PROPOSAL_L4_DISPATCH_PREFIX}${ticket}`, JSON.stringify(next))
+  }
+
+  // boot-orphan 受控重派：仅「已派发记录 + 平台回退新单 + 完整授权字段」复用同一授权，
+  // 不新建 release、不自动选人；其余已派发记录一律保持 already-dispatched。
+  const orphanEligibility = (issue: IssueRecord, existing: Record<string, unknown>): (L4Eligibility & { allow: true }) | undefined => {
+    if (issue.state !== '新单') return undefined
+    if (existing['status'] !== 'dispatched') return undefined
+    const assignee = existing['assignee']
+    const authorizationRef = existing['authorization_ref']
+    const proposalId = existing['proposal_id']
+    const domain = existing['domain']
+    const mode = existing['mode']
+    if (typeof assignee !== 'string' || assignee.trim() === '') return undefined
+    if (typeof authorizationRef !== 'string' || authorizationRef.trim() === '') return undefined
+    if (typeof proposalId !== 'string' || !PROP_ID_RE.test(proposalId)) return undefined
+    if (typeof domain !== 'string' || !isL4DomainAllowed(domain)) return undefined
+    if (!(deps.allowedDomains ?? PROPOSAL_L4_ALLOWED_DOMAINS).includes(domain)) return undefined
+    if (mode !== 'canary' && mode !== 'on') return undefined
+    return { allow: true, proposalId, domain, mode, assignee, authorizationRef }
   }
 
   const autoHoldReasons = new Set<string>()
@@ -448,7 +468,11 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
           const status = existing['status']
           if (status === 'authorized') return { allow: false, reason: 'already-authorized' }
           if (status === 'dispatch-failed') return { allow: false, reason: 'dispatch-failed' }
-          return { allow: false, reason: 'already-dispatched' }
+          const orphan = orphanEligibility(issue, existing)
+          if (orphan === undefined) return { allow: false, reason: 'already-dispatched' }
+          const selfToday = existing['created_day'] === today ? 1 : 0
+          if (em.todayCount - selfToday + (reserved ? 1 : 0) >= effectiveCap) return { allow: false, reason: 'daily-cap' }
+          return orphan
         }
         const rec = em.byIssue.get(issue.id)
         const index = rec?.index
@@ -519,14 +543,19 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
           // 同拍复用 beginTick 的映射（每拍 ≤1 次列表读）；仅跨日边界需按新日期重读。
           const fresh = today2 === today ? em : entryMap(today2)
           if (fresh.unavailable) { engageAutoHold('state-unavailable', issue.id); return { ok: false, reason: 'state-unavailable' } }
-          if (fresh.dispatchByTicket.has(issue.id)) { engageAutoHold('duplicate-dispatch', issue.id); return { ok: false, reason: 'already-dispatched' } }
-          if (fresh.todayCount > effectiveCap) { engageAutoHold('daily-cap-overrun', issue.id); return { ok: false, reason: 'daily-cap' } }
-          if (fresh.todayCount >= effectiveCap) return { ok: false, reason: 'daily-cap' }
+          const existing = fresh.dispatchByTicket.get(issue.id)
+          const orphan = existing !== undefined ? orphanEligibility(issue, existing) : undefined
+          if (existing !== undefined && orphan === undefined) { engageAutoHold('duplicate-dispatch', issue.id); return { ok: false, reason: 'already-dispatched' } }
+          const selfToday = orphan !== undefined && existing?.['created_day'] === today2 ? 1 : 0
+          const usedToday = fresh.todayCount - selfToday
+          if (usedToday > effectiveCap) { engageAutoHold('daily-cap-overrun', issue.id); return { ok: false, reason: 'daily-cap' } }
+          if (usedToday >= effectiveCap) return { ok: false, reason: 'daily-cap' }
           const base: Record<string, unknown> = {
             proposal_id: eligibility.proposalId, domain: eligibility.domain, mode: eligibility.mode,
             created_day: today2, actor: PROPOSAL_L4_ACTOR, at: new Date(now2).toISOString(),
             assignee: eligibility.assignee,
             ...(eligibility.authorizationRef !== undefined ? { authorization_ref: eligibility.authorizationRef } : {}),
+            ...(orphan !== undefined ? { redispatch: 'orphan-redispatch' } : {}),
             reason: 'authorized',
           }
           try {
@@ -538,7 +567,7 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
             return { ok: false, reason: 'state-unavailable' }
           }
           const dedupe = sha256HexText(canonicalJson({ ticket: issue.id, proposal: eligibility.proposalId, day: today2, mode: eligibility.mode, domain: eligibility.domain }))
-          const note = `intent=proposal-auto-implement;class=proposal;proposal=${safePart(eligibility.proposalId)};ticket=${safePart(issue.id)};dedupe=${dedupe};mode=${eligibility.mode};domain=${safePart(eligibility.domain)};created_day=${today2};reason=authorized${eligibility.authorizationRef !== undefined ? `;authorization_ref=${eligibility.authorizationRef}` : ''}`
+          const note = `intent=proposal-auto-implement;class=proposal;proposal=${safePart(eligibility.proposalId)};ticket=${safePart(issue.id)};dedupe=${dedupe};mode=${eligibility.mode};domain=${safePart(eligibility.domain)};created_day=${today2};reason=authorized${eligibility.authorizationRef !== undefined ? `;authorization_ref=${eligibility.authorizationRef}` : ''}${orphan !== undefined ? ';redispatch=orphan-redispatch' : ''}`
           if (!patrol(issue.id, note, issue)) {
             try { deps.store.kvDelete?.(`${PROPOSAL_L4_DISPATCH_PREFIX}${issue.id}`) } catch { /* 取消失败由终态/审计兜底 */ }
             auditFailure.count += 1
