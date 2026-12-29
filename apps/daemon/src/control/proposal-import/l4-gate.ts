@@ -558,9 +558,11 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
             ...(orphan !== undefined ? { redispatch: 'orphan-redispatch' } : {}),
             reason: 'authorized',
           }
+          const dkey = `${PROPOSAL_L4_DISPATCH_PREFIX}${issue.id}`
+          const prevRaw = orphan !== undefined ? (deps.store.kvGet(dkey) ?? JSON.stringify(existing)) : null
           try {
             deps.writeMode?.assertWritable('proposal-l4:dispatch-write')
-            deps.store.kvSet(`${PROPOSAL_L4_DISPATCH_PREFIX}${issue.id}`, JSON.stringify({ ...base, status: 'authorized' }))
+            deps.store.kvSet(dkey, JSON.stringify({ ...base, status: 'authorized' }))
           } catch (err) {
             log(`[proposal-l4][ALERT] 占帽写失败（不派发）ticket=${safePart(issue.id)}：${err instanceof Error ? err.name : 'Error'}`)
             engageAutoHold('state-unavailable', issue.id)
@@ -569,7 +571,13 @@ export function createProposalL4Gate(deps: ProposalL4GateDeps): ProposalL4GateFa
           const dedupe = sha256HexText(canonicalJson({ ticket: issue.id, proposal: eligibility.proposalId, day: today2, mode: eligibility.mode, domain: eligibility.domain }))
           const note = `intent=proposal-auto-implement;class=proposal;proposal=${safePart(eligibility.proposalId)};ticket=${safePart(issue.id)};dedupe=${dedupe};mode=${eligibility.mode};domain=${safePart(eligibility.domain)};created_day=${today2};reason=authorized${eligibility.authorizationRef !== undefined ? `;authorization_ref=${eligibility.authorizationRef}` : ''}${orphan !== undefined ? ';redispatch=orphan-redispatch' : ''}`
           if (!patrol(issue.id, note, issue)) {
-            try { deps.store.kvDelete?.(`${PROPOSAL_L4_DISPATCH_PREFIX}${issue.id}`) } catch { /* 取消失败由终态/审计兜底 */ }
+            if (orphan !== undefined) {
+              try { deps.store.kvSet(dkey, prevRaw ?? JSON.stringify(existing)) } catch (err) {
+                log(`[proposal-l4][ALERT] 孤儿 dispatch 恢复失败（不删键）ticket=${safePart(issue.id)}：${err instanceof Error ? err.name : 'Error'}`)
+              }
+            } else {
+              try { deps.store.kvDelete?.(dkey) } catch { /* 取消失败由终态/审计兜底 */ }
+            }
             auditFailure.count += 1
             engageAutoHold('audit-write-failed', issue.id)
             return { ok: false, reason: 'audit-write-failed' }

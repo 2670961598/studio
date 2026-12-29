@@ -212,6 +212,58 @@ describe('A boot-orphan 受控重派（dispatched + 平台回退新单 + 完整�
     expect(evs.some((e) => e.event === 'PATROL' && e.note?.includes('reason=dispatched'))).toBe(true)
   })
 
+  it('孤儿重派 + PATROL 审计写失败：恢复原 dispatched 记录（assignee/auth_ref 保留）、hold audit-write-failed、不派发', () => {
+    const raw = JSON.stringify(orphanRecord())
+    const f = memStore([
+      { key: `proposal.${PID}`, value: indexL3('T-1') },
+      { key: 'proposal.l4.dispatch.T-1', value: raw },
+    ])
+    f.store.appendEvent = () => { throw new Error('audit down') }
+    const gate = createProposalL4Gate({ mode: 'canary', dailyCap: 1, store: f.store, company: 'demo', rootDir: tmp(), clock: () => T0, makeId: f.makeId, approvalKeys: [KEY], timezone: 'UTC' })!
+    const t = gate.beginTick()
+    const issue = contractIssue({ id: 'T-1', state: '新单' })
+    expect(t.evaluate(issue, 'provenance-l3')).toEqual({ allow: true })
+    expect(t.reserve(issue)).toEqual({ ok: false, reason: 'audit-write-failed' })
+    expect(f.kv.has('proposal.l4.dispatch.T-1')).toBe(true)
+    expect(f.kv.get('proposal.l4.dispatch.T-1')).toBe(raw)
+    expect(JSON.parse(f.kv.get('proposal.l4.dispatch.T-1') ?? '{}')).toMatchObject({ status: 'dispatched', assignee: 'AGENT-1', authorization_ref: AUTH })
+    expect(JSON.parse(f.kv.get('proposal.l4.hold') ?? '{}')).toMatchObject({ reason: 'audit-write-failed', actor: 'daemon:auto-l4' })
+  })
+
+  it('孤儿重派审计失败且原记录恢复写失败：不删键、仍 hold audit-write-failed', () => {
+    const raw = JSON.stringify(orphanRecord())
+    const f = memStore([
+      { key: `proposal.${PID}`, value: indexL3('T-1') },
+      { key: 'proposal.l4.dispatch.T-1', value: raw },
+    ])
+    f.store.appendEvent = () => { throw new Error('audit down') }
+    const set = f.store.kvSet
+    f.store.kvSet = (k, v) => {
+      if (k === 'proposal.l4.dispatch.T-1' && v === raw) throw new Error('restore fail')
+      set(k, v)
+    }
+    const gate = createProposalL4Gate({ mode: 'canary', dailyCap: 1, store: f.store, company: 'demo', rootDir: tmp(), clock: () => T0, makeId: f.makeId, approvalKeys: [KEY], timezone: 'UTC' })!
+    const t = gate.beginTick()
+    const issue = contractIssue({ id: 'T-1', state: '新单' })
+    expect(t.evaluate(issue, 'provenance-l3')).toEqual({ allow: true })
+    expect(t.reserve(issue)).toEqual({ ok: false, reason: 'audit-write-failed' })
+    expect(f.kv.has('proposal.l4.dispatch.T-1')).toBe(true)
+    expect(JSON.parse(f.kv.get('proposal.l4.dispatch.T-1') ?? '{}')).toMatchObject({ assignee: 'AGENT-1', authorization_ref: AUTH })
+    expect(JSON.parse(f.kv.get('proposal.l4.hold') ?? '{}')).toMatchObject({ reason: 'audit-write-failed' })
+  })
+
+  it('正常首次派发 + PATROL 审计写失败：仍删除新占帽键、不派发、hold audit-write-failed', () => {
+    const f = memStore([{ key: `proposal.${PID}`, value: indexL3('T-1') }])
+    f.store.appendEvent = () => { throw new Error('audit down') }
+    const gate = createProposalL4Gate({ mode: 'canary', dailyCap: 1, store: f.store, company: 'demo', rootDir: tmp(), clock: () => T0, makeId: f.makeId, approvalKeys: [KEY], timezone: 'UTC' })!
+    const t = gate.beginTick()
+    const issue = contractIssue({ id: 'T-1' })
+    expect(t.evaluate(issue, 'provenance-l3')).toEqual({ allow: true })
+    expect(t.reserve(issue)).toEqual({ ok: false, reason: 'audit-write-failed' })
+    expect(f.kv.has('proposal.l4.dispatch.T-1')).toBe(false)
+    expect(JSON.parse(f.kv.get('proposal.l4.hold') ?? '{}')).toMatchObject({ reason: 'audit-write-failed', actor: 'daemon:auto-l4' })
+  })
+
   it('集成 default off：A 不装配零动作，孤儿记录不被改写，S 仍 hold 在 新单', async () => {
     const s = buildEngine('orphan-off', { implement: 'false', sourceHold: true })
     expect(s.gate).toBeUndefined()
