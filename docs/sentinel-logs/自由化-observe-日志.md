@@ -285,3 +285,9 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - auto-opt 定时 **paused**（09:30:53）；12-29 报告 LOCAL-2347 已交付未 triage；12-26 待收队列未审；12-28 无新增；本轮不建新自动单。
 - 处置：A 孤儿重派修复（builder→独立复验→部署）→ 2296 重派 OPS-1→交付/验收；恢复每日 1-2；12-30 复核（1899 A2 7/7、2058 A5、2118 missing）；未用 agy。
 - 事故档：`事故-2026-12-28-daemon-fence过期滚动重启与2296孤儿卡死.md`；哨班/前沿第 7 日已落盘。
+
+## 2026-12-29 09:57 2296 恢复（A 孤儿重派修复部署）
+- A 孤儿重派修复：初审需修订→修（审计失败恢复原 dispatched 键）→delta 复验 **通过**；09:55:56 部署 `73aebd6a`/pid 79231（health 45s）；tag `stable-2026-12-29`（回滚 `stable-2026-12-25`=c1c40d36）。
+- 2296 09:54:56/57 自动重派 `orphan-redispatch`（OPS-1/dsh-high；authorization_ref 保留；created_day 2026-12-29；attempt 2 running；无新 release/ticket）；ticket 已派发；health ok。
+- auto-opt 仍在 paused；拟定 12-30 09:30 复核（1899 A2 7/7→pass/CLOSE；2058 A5；2118 missing）后恢复 12-30 09:35 每日 1-2；12-29 报告未 triage、12-26 队列待审；2296 交付/验收优先。
+- 12-28 事故根因（fence 过期/主线程停顿/chain-reverify/高负载）继续观察；当前稳定；未用 agy。
