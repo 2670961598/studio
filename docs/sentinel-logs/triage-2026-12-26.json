@@ -1,0 +1,209 @@
+{
+  "schema_version": "proposal-review-v1",
+  "date": "2026-12-26",
+  "mode": "observe",
+  "observe": true,
+  "reviewer": "PR-1",
+  "proposalAutoCreate": false,
+  "killSwitch": false,
+  "counts": {
+    "total": 3,
+    "adopt": 1,
+    "pending-info": 1,
+    "reject": 1,
+    "skipped": 0
+  },
+  "items": [
+    {
+      "proposal_id": "PROP-20261226-01",
+      "source_role": "PLN",
+      "title": "部署双通道记录对齐件（P2，ops）",
+      "priority": "P2",
+      "risk_level": "medium",
+      "risk_level_source": "review",
+      "domain": "observability",
+      "proposal_kind": "ops",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-2175/att1/deliverables/plan.md",
+      "dedupe_key": "afb0e075502860a1758208b541f7977b93766efce5abf08362e9ba525a456fc1",
+      "status": "collected",
+      "source_status": "pending-info",
+      "verdict": "adopt",
+      "total_score": 9,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "部署留痕双通道分叉已 36.27 日（deploy.log 末条 11-23T18:32Z，deploy-state 12-29T01:55Z/73aebd6a），12-28 事故与 12-29 直启修复部署进一步暴露审计盲区，直击部署/事故留痕债 #20。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "补 A1–A5 将当前双通道对账、对齐/退役规格、下次部署双读数实测、直启/事故边界与移交边界定为可测动作+落盘证据，均可只读复测。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "只读对账+一份规格/验收，近零成本，可把部署留痕收敛为单源并覆盖直启通道，避免事故复盘无事件可查。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "承 #20 部署断流与 12-22-01/12-23-01 部署对账线，增量是 12-28 事故/直启通道与两通道对齐规格，应并入原债避免双轨。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "纯只读对账与规格无前置，但 A3 需等下次部署（或退役决定）并由 OPS/Lead 授权部署面改动，存在时序/授权前置。"
+        },
+        "contract_security": {
+          "score": 1,
+          "reason": "若实施事件流写入或退役，会改部署工具/运维留痕路径，需 OPS/Lead 授权并注意不涉凭据/契约；本件只出规格与验收，不直接改生产。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "双通道现状对账行：deploy-state.json 末条（12-29T01:55:56Z/73aebd6a/pid 79231）与 deploy.log 末条（11-23T18:32:06Z deploy-done）逐字段对照并算分叉日数 36.27，且记 12-28 事故直启与 12-29 修复部署未入 deploy.log",
+          "evidence": "两文件实测读数（关键字段+读时刻）＋报告相对路径与行号（标注读时刻）"
+        },
+        {
+          "id": "A2",
+          "check": "对齐或退役规格成文：每次部署两通道各写一行（ts/commit/pid/health/soak）或明文退役 deploy.log 并指向 deploy-state 单一事实源，并写明 12-28 事故/直启是否入流及边界",
+          "evidence": "规格文档相对路径＋关键条款行号"
+        },
+        {
+          "id": "A3",
+          "check": "实测对齐行：下次部署（含直启通道）后两通道记录齐且 commit/pid/时刻一致；若采用退役方案则 deploy.log 不再作为事实源且读取入口指向 deploy-state",
+          "evidence": "部署后两文件双读数+对照表（标注读时刻），或退役生效后的读取路径证据"
+        },
+        {
+          "id": "A4",
+          "check": "事故/直启通道边界行：12-28 fence 事故与 12-29 直启通道的留痕缺口在规格中单列，明确“部署”与“非部署重启”的入流口径",
+          "evidence": "事故档相对路径＋行号＋规格对应条款行号"
+        },
+        {
+          "id": "A5",
+          "check": "移交行：与守护/崩溃环留痕（PROP-20261225-01）及 #20 部署断流债的边界说明，明确不重复建单",
+          "evidence": "报告移交段相对路径＋行号"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "部署留痕双通道分叉 36.27 日且 12-28 事故/12-29 直启未入 deploy.log，审计盲区仍在；补 A1–A5 可测验收 adopt P2，独立评风险 medium（涉及部署留痕通道/直启口径变更，需 OPS/Lead 授权，但不触凭据/契约），并入 #20 原债。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": [
+          "deploy",
+          "部署"
+        ],
+        "source_acceptance_complete": false,
+        "source_forced_verdict_reason": "missing-acceptance-criteria"
+      }
+    },
+    {
+      "proposal_id": "PROP-20261226-02",
+      "source_role": "PLN",
+      "title": "验收挂起家族核收件·第 3 版（P2，readonly-ops；承 12-22-01/12-23-01/12-24-01/12-25-02 执行线）",
+      "priority": "P2",
+      "risk_level": "medium",
+      "risk_level_source": "l0",
+      "domain": "readonly-ops",
+      "proposal_kind": "ops",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-2175/att1/deliverables/plan.md",
+      "dedupe_key": "4474fcd6561ce5b10eb36f2d1e596a7a998305d462fd4b1abbfda456ac9f0d55",
+      "status": "pending-info",
+      "source_status": "pending-info",
+      "verdict": "reject",
+      "total_score": 6,
+      "scores": {
+        "mission": {
+          "score": 1,
+          "reason": "12-30 复核后原核收对象 1899/2058/2118 均已 CLOSE、2122 早已退出，家族收口只剩拦截/返工残余，使命相关性已大幅下降。"
+        },
+        "acceptance": {
+          "score": 1,
+          "reason": "原 A1–A4 以 12-26 的 11 张快照为口径，状态/年龄/错误行基线已过时，需按当前存活单重编才可测；本评审不补全。"
+        },
+        "value_cost": {
+          "score": 0,
+          "reason": "主要收益（1899/2058/2118 核收、2122 出口配方）已由 12-30 复核与 12-25-02 兑现，再立项重做不划算。"
+        },
+        "duplication": {
+          "score": 0,
+          "reason": "与已 adopt 的 12-25-02 执行线及 12-25/12-30 独立验收报告重复，第 3 版增量已失效。"
+        },
+        "dependency": {
+          "score": 2,
+          "reason": "纯只读无前置依赖（但对象已关闭，无执行必要）。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "只读台账/报告，不写平台台账、不代签。"
+        }
+      },
+      "acceptance_criteria": [],
+      "acceptance_suggestion": "若仍有存活挂起单（1897/1898、1999/2000/2001/2057、2081/2082 等），请按 12-30 后实况以当前状态/错误行基线重提新件（新 dedupe_key），不沿用 12-26 快照；2122 出口配方引用既有 verify 件即可。",
+      "rationale": "第 3 版核收对象多已关闭：1899/2058/2118 于 12-30 pass→CLOSE，2122 于 12-25 已 CLOSE 且出口配方已由 12-25-02 与 verify-2026-12-25-2122 成文；12-26 快照与错误行基线已过时，与既有执行线重复，reject 留档；存活单如需跟踪按当前实况重提。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": false,
+        "acceptance_reason": "missing-acceptance-criteria",
+        "forced_verdict": "pending-info",
+        "forced_verdict_reason": "missing-acceptance-criteria",
+        "risk_keyword_flags": []
+      }
+    },
+    {
+      "proposal_id": "PROP-20261226-03",
+      "source_role": "PLN",
+      "title": "HOLD 噪声降噪规格件（P3，observability）",
+      "priority": "P3",
+      "risk_level": "medium",
+      "risk_level_source": "l0",
+      "domain": "observability",
+      "proposal_kind": "ops",
+      "source_report": ".AIWS/departments/研发部/PLN-1/tickets/LOCAL-2175/att1/deliverables/plan.md",
+      "dedupe_key": "0706e45b60bdc90aa7f5f378893ea836ceff8146b451e36c07d85d16826bc71f",
+      "status": "pending-info",
+      "source_status": "pending-info",
+      "verdict": "pending-info",
+      "total_score": 8,
+      "scores": {
+        "mission": {
+          "score": 1,
+          "reason": "HOLD tick 噪声 26,232 行/窗（44.7%）是真实可观测性成本，但不直击当前可用性/收口头号风险，属次线。"
+        },
+        "acceptance": {
+          "score": 1,
+          "reason": "原 A1–A4 只有散文口径，N 拍阈值、保留字段、降噪前后对照窗未定义，补规格与基线后可测。"
+        },
+        "value_cost": {
+          "score": 1,
+          "reason": "降噪可降日志量并保状态可回放，收益真实；但需 serve 循环改造、节流参数与验证窗，成本/排期待评估。"
+        },
+        "duplication": {
+          "score": 2,
+          "reason": "与 12-25-01 崩溃环留痕一补缺一减多，首次成案的 HOLD 噪声规格，不重复。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "仅只读规格无前置，但实施须 serve 循环/OPS 面改动与 Lead 排期，当前无 owner/窗口。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "只定规格不改运行时，不触契约/权限/凭据；实施阶段再评审生产改动。"
+        }
+      },
+      "acceptance_criteria": [],
+      "acceptance_suggestion": "补 N 拍阈值与保留字段清单、降噪前后对照窗（行数/状态可回放）、实施 owner 与排期（serve/OPS 授权），并确认不改契约/生产；维持 P3 排队，待升 P2 或运维窗口立项后再复审。",
+      "rationale": "报告标 P3（L0 机械解析为 P2，按材料独立改判 P3）：HOLD 噪声降噪属可观测性次线规格，不满足 adopt（adopt 限 P0–P2），维持 P3 pending-info；需补 N 拍阈值/保留字段/基线与 owner 排期后再评，不硬凑 adopt。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": false,
+        "acceptance_reason": "missing-acceptance-criteria",
+        "forced_verdict": "pending-info",
+        "forced_verdict_reason": "missing-acceptance-criteria",
+        "risk_keyword_flags": []
+      }
+    }
+  ],
+  "skipped_details": []
+}

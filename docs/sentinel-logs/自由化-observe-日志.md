@@ -296,3 +296,9 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 7/7 双件齐；1899 09:31:08 pass→**09:31:23 CLOSE**；2058 A5 独立 verifier pass→**09:40:00 CLOSE**；2118 独立 verifier pass→**09:40:37 CLOSE**；报告 verify-2026-12-30-{2058,2118}.md。
 - 2296（12-28 事故单）12-29 10:29 已交付、验收 missing；待 12-30 自动日（09:35）独立 verifier/验收收口；不重复建单。
 - 12-28 fence 事故部署修复后（pid 79231）稳定；guardian 无新重启；auto-opt 已恢复（12-30 09:35 每日 1-2）；12-29 报告/12-30 报告待 triage；12-26 队列待审；控频/订阅/独立验收不变；未用 agy。
+
+## 2026-12-30 09:50 自动日：2296 验收 return；12-26 队列补审（01 manual 2406）；无 L3-low
+- 12-30 自动日（09:35）：先收口 2296——独立 verifier **return**（A1 观察键未写入 0 行；A2 12-27/28 日报槽无零样本申报；A3 12-30 复核/降级未落盘；A4 满足；零样本/证据/只读/未伪造成立；报告 verify-2026-12-30-2296.md）；2296 仍 已交付/ACCEPTANCE_HOLD(return)，不 CLOSE；需返工/新范围（A1 控制面写键、A2 历史槽不可补、A3 复核记录）。
+- 12-26 队列补审（L1 独立）：01 部署双通道记录对齐 **adopt/P2/medium/observability/ops**（非 low，不进 L3）→ Lead **L2 人工代签**建单 **LOCAL-2406**（09:48:12；已派发 PLN-1；dsh-high running）；02 验收挂起家族第3版 **reject**（1899/2058/2118 已 CLOSE、2122 已闭环，过时重复）；03 HOLD 降噪 **pending-info**（P3，按规则不 adopt）。
+- 12-29/12-30 报告均无新增提案；**今日 L3 自动 0 张**（无 P2-low 候选）；今日总 1 张（manual 2406，区间 1-2 内）；12-26 队列已清（01 人工/02 reject/03 pending）；12-29 报告仍无 triage 必要（无 PROP）。
+- 2296 事故修复后稳定；2296 返工/控制面写键待办；12-31 09:35 自动日；未用 agy。
