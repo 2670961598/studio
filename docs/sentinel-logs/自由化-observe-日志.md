@@ -291,3 +291,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 2296 09:54:56/57 自动重派 `orphan-redispatch`（OPS-1/dsh-high；authorization_ref 保留；created_day 2026-12-29；attempt 2 running；无新 release/ticket）；ticket 已派发；health ok。
 - auto-opt 仍在 paused；拟定 12-30 09:30 复核（1899 A2 7/7→pass/CLOSE；2058 A5；2118 missing）后恢复 12-30 09:35 每日 1-2；12-29 报告未 triage、12-26 队列待审；2296 交付/验收优先。
 - 12-28 事故根因（fence 过期/主线程停顿/chain-reverify/高负载）继续观察；当前稳定；未用 agy。
+
+## 2026-12-30 09:40 复核日：A2 7/7；1899/2058/2118 全部 pass→CLOSE
+- 7/7 双件齐；1899 09:31:08 pass→**09:31:23 CLOSE**；2058 A5 独立 verifier pass→**09:40:00 CLOSE**；2118 独立 verifier pass→**09:40:37 CLOSE**；报告 verify-2026-12-30-{2058,2118}.md。
+- 2296（12-28 事故单）12-29 10:29 已交付、验收 missing；待 12-30 自动日（09:35）独立 verifier/验收收口；不重复建单。
+- 12-28 fence 事故部署修复后（pid 79231）稳定；guardian 无新重启；auto-opt 已恢复（12-30 09:35 每日 1-2）；12-29 报告/12-30 报告待 triage；12-26 队列待审；控频/订阅/独立验收不变；未用 agy。
