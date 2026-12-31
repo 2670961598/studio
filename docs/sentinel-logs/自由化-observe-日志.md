@@ -302,3 +302,10 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 12-26 队列补审（L1 独立）：01 部署双通道记录对齐 **adopt/P2/medium/observability/ops**（非 low，不进 L3）→ Lead **L2 人工代签**建单 **LOCAL-2406**（09:48:12；已派发 PLN-1；dsh-high running）；02 验收挂起家族第3版 **reject**（1899/2058/2118 已 CLOSE、2122 已闭环，过时重复）；03 HOLD 降噪 **pending-info**（P3，按规则不 adopt）。
 - 12-29/12-30 报告均无新增提案；**今日 L3 自动 0 张**（无 P2-low 候选）；今日总 1 张（manual 2406，区间 1-2 内）；12-26 队列已清（01 人工/02 reject/03 pending）；12-29 报告仍无 triage 必要（无 PROP）。
 - 2296 事故修复后稳定；2296 返工/控制面写键待办；12-31 09:35 自动日；未用 agy。
+
+## 2026-12-31 09:40 自动日：无新提案；2406 need-evidence；2296 return；12-30 晚 fence 再发；auto 暂停
+- 2406（12-30 L2 人工 P2）已交付；独立 verifier **need-evidence**（A1/A2/A4/A5 满足；A3 待 OPS/Lead 批复→实施→下次部署实测）；12-31 09:38 记录 need-evidence；不 CLOSE。
+- 2296 仍 return HOLD；1899/2058/2118 已 12-30 CLOSE；2122 CLOSE；12-26 队列清（01 manual 2406/02 reject/03 pending）。
+- 12-31 报告 LOCAL-2462 已交付但**无新 PROP**；12-29/30/31 连续无新提案；L3 自动 0；今日新单 0（未硬凑）；每日 1-2 未达（上游 PLN）。
+- 12-30 22:21–23:08 fence 再发（主线程停顿 27.6min、`STALL/writer-fence-expired`、多次重启）；当前 pid 75889 自 23:08 稳定 10h+；12-28 根因未闭合。
+- 处置：auto 暂停（连续无候选 + 事故再发）；2406 A3/2296 返工/PLN 提案恢复/主线程停顿排查列为待办；未用 agy。
