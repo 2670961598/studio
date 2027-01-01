@@ -333,3 +333,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 2406 A3 生产实测 pass→CLOSE（00:40）；根因快照再次实证 172ms；tag stable-2027-01-02=c24f1e06。
 - 2296 新范围：Lead 指令 PROP-20270102-03（#23 零复发只读核收，放弃不可达原 A1 键/12-27..28 历史槽；不写键、不冒充原 A1/A2）→ L1 adopt/P2/low/readonly-ops → **L2 人工代签建单 LOCAL-2558**（00:46，已派发 PLN-2，dsh-high running；区别于 L3 自动）；原 2296 保持 return，不记 pass；新单交付/验收后决定 2296 waived/新单承接留痕。
 - 01-02 自动日：01-02 报告待 09:00；triage/L0 待 09:35 自动日；已预置 2552 的 2 个 PROP（ops 01 与 feature 02）；2296 rework 用独立 triage 文件不占 L3；auto schedule active 01-02 09:35；2552 A4 待 01-02；feature 02 不自动，走 feature 试点边界；未用 agy。
+
+## 2027-01-02 01:56 2296 收口：新范围 2558 pass/CLOSE；原 2296 waived（非 pass）
+- LOCAL-2558（#23 零复发只读核收；P2/low/readonly-ops；PLN-2）独立 verifier **pass**（A1-A4；alerts 尾条 12-24T10:43:27.312Z、12-25..01-02 brake=0；12-28/12-30/01-01 fence 重启不计入；2296 保持 return；不写键；只读）→ 01:53 记录 pass → **01:54:51 CLOSE**。
+- 原 LOCAL-2296：Lead/制作人代签 **waived**（非 pass；signoff=producer）：原 A1 观察键控制面另案、A2 12-27/28 历史槽不可补、A3 由 2558/12-30 复核覆盖；独立 return 与 2558 pass 证据在位；不伪造。
+- 2406 已 CLOSE；2599?；2552 need-evidence（A4 待 01-02）；auto 01-02 09:35；feature 02 待 L2/六步；未用 agy。
