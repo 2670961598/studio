@@ -314,3 +314,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 根因：12-30 1.7M ms harvest-recon 全量重建同窗 fence 过期（12-28 重建 31–75s 为放大）；修复 `2b6834fb`（快照/增量/90s 超时/60s 退避）独立复验 **通过**（带残留）；待零在途部署+首次快照验证；01-01 22:46–22:53 同族重启（pid 55123 当前稳定）。
 - **PLN 提案恢复**：Lead 指令提案 PROP-20270101-01（P2/low/docs/ops）→ L1 adopt → **L3 自动建单 LOCAL-2552**（22:58:06）→ 我代签 release（PLN-1）→ A DISPATCH（23:05:23；PLN-1/dsh-high running）；验收要求 01-02 计划 §四含 ≥2 个新 PROP（≥1 feature 自 FEAT-001..006、≥1 ops；不重复 12-26/27），并恢复每槽固定「今日提案」节。
 - 今日自动/人工：2552（L3 自动，1 张）；2406（12-30 人工）need-evidence；2296 return；auto-opt 暂停；根因修复部署后观察快照+心跳，再决定恢复每日 1-2。
+
+## 2027-01-01 23:55 根因修复部署+快照生效；策划提案恢复（2 个新 PROP）；2552 need-evidence；auto 01-02 恢复
+- 根因修复部署：23:37 零在途 deploy `5ecc588c`（pid 70518，health 53s）；首启 `harvest-recon` 全量预热 19.68s，随后增量 3ms；`harvest.recon.index.snapshot` 写入（约 2.36MB）；health/loop-lag 正常；tag `stable-2027-01-01`=`5ecc588c`（回滚 `stable-2026-12-29`=`73aebd6a`）；独立复验通过（带残留，见 review）。
+- 2552（Lead 指令提案，L3 自动建单 22:58→release→A dispatch 23:05，PLN-1/dsh-high）23:34 已交付：plan §四含 **PROP-20270102-01（ops/docs/low，PLN 日报告固定节落档）** 与 **PROP-20270102-02（feature/observability/low，FEAT-001 自由化闭环看板候选；不自动/六步/独立 spike/制作人过审声明）**；L0 回放 found=2/parsed=2；独立 verifier：**A1-A3 满足，A4 待 01-02 09:00 报告固定节，verdict need-evidence**；不 CLOSE；01-02 报告后补验。
+- 01-01 22:46–22:53 同族重启（修复部署前）已并入事故；修复后当前稳定；auto-opt 已恢复 **01-02 09:35**（prompt 已更新：feature 不自动/不建实现单，第二张仅 ops；出 fence 再停）；2406 need-evidence、2296 return 待办；未用 agy。
