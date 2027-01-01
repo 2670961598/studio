@@ -596,3 +596,11 @@ SOAK_FAIL 回滚。即生产那次后台复核本身 77.1s 跑完并 verified；
 - **不做什么**：不把台账写搬 worker／不改 `synchronous`／`wal_autocheckpoint`／不跳过或延迟心跳事件（事件语义）／不动 fence 与拍龄判据。
   修法登记如实：台账热路径迁内置盘＝**HEAD 既有登记**（§8.6①／§9.6④，task-187／190 所留，非本单新立）；搬 worker／改 `synchronous`／checkpoint／心跳语义
   四项均属**另议、未登记为已决**（§8.3「不把 SQLite 台账写搬到 worker（另议）」），留制作人裁定；未裁定前主线程同步 SQLite 写遇盘级停顿仍会再出现同签名 stall。
+
+## 12. 2026-12-28/12-30 重启后 harvest-recon 全量重建 → fence 过期 → 滚动重启（根因修复）
+
+**根因结论**：`warmReconIndex` 启动后无条件全量重建落位对账索引（1.9M 行，12-30 实测 1703730ms；12-28 多次
+36–75s），主线程/fence 心跳被拖过 120s TTL → `STALL/writer-fence-expired` → 重启再做全量 → 死循环；非 S/A
+扫描。**修复**：索引快照持久化（`daemon_kv` `harvest.recon.index.snapshot`，16 MiB 上限、损坏/游标不一致回退）
+重启优先读快照 + 增量追平；无快照才流式全量，带 90s 可中止超时、批间让出与 60s 失败/中止退避；测试证明
+全量重建期间 fence 心跳可真实续期。详见 `docs/quality/harvest-recon-index-snapshot.md`。

@@ -84,7 +84,7 @@ describe('harvest-recon 增量扫描', () => {
     ledger.close()
   })
 
-  it('kv 游标跨 ledger 重开持久化（重开首扫全量修复/续跑；之后增量）', async () => {
+  it('kv 游标+索引快照跨 ledger 重开持久化（重启读快照增量追平，不再全量重建；之后增量）', async () => {
     const db = path.join(ROOT, 'restart.sqlite')
     const companyDir = path.join(ROOT, 'restart-company')
     const firstLedger = openLedger(db)
@@ -92,10 +92,13 @@ describe('harvest-recon 增量扫描', () => {
     await recon(firstLedger, companyDir)
     const cursor = firstLedger.kvGet(HARVEST_RECON_CURSOR_KEY)
     firstLedger.close()
-    // 新进程/新 ledger 对象：kv 游标仍在；首扫全量（缓存缺失）并修复游标；随后增量
+    // 新进程/新 ledger 对象：kv 游标+快照仍在；首扫读快照增量追平（零新增），不走全量重建
     const secondLedger = openLedger(db)
+    const streamSpy = vi.spyOn(secondLedger, 'streamEvents')
     const reopened = await recon(secondLedger, companyDir)
-    expect(reopened.scanMode).toBe('full')
+    expect(reopened.scanMode).toBe('delta')
+    expect(reopened.newEvents).toBe(0)
+    expect(streamSpy).not.toHaveBeenCalled()
     expect(secondLedger.kvGet(HARVEST_RECON_CURSOR_KEY)).toBe(cursor)
     const next = await recon(secondLedger, companyDir)
     expect(next.scanMode).toBe('delta')

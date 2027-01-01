@@ -282,12 +282,13 @@ export async function runHarvestRecon(deps: HarvestReconDeps): Promise<HarvestRe
   try {
     // 事件派生索引（studio-dev-812 后续：增量——缓存+kv chain-seq 游标命中只扫新增；
     // 缺失/超前/空洞/ts 乱序回退全量并修复游标；失败抛出由本函数 catch 明报，不漏事件）。
-    // 全量重建分批让出（task-179）：首拍此处 await 数秒至十余秒，期间事件循环保持应答。
+    // 重启优先读持久化快照（12-28/12-30 修复：快照一致即增量追平，不再每次全量重建）；
+    // 无快照才走流式全量（批间让出，task-179）。
     const indexStartedAt = performance.now()
     // 预热在飞 ⇒ 本拍不等重建（拍长不越过 healthz 拍龄判据），跳过本轮；下一轮取用（task-179）
     const indexOutcome = await reconIndexForTick(ledger)
     if (indexOutcome === undefined) {
-      console.log('[harvest-recon] 索引预热在飞：本轮跳过（拍不等重建；下一轮取用）')
+      console.log('[harvest-recon] 索引预热在飞/退避：本轮跳过（拍不等重建；下一轮取用或重试）')
       result.skipped = 'index-warming'
       return result
     }
