@@ -26,19 +26,18 @@
  *   node scripts/ops/deploy.mjs deploy --repo <主仓> --deploy <部署树> --ref <commit|ref>
  *        [--state <state.json>] [--label io.studionext.daemon] [--health-url http://127.0.0.1:8788/healthz]
  *        [--node <node>] [--bun <bun>] [--skip-install] [--skip-restart] [--health-timeout-ms 300000]
- *        [--health-soak-ms 90000] [--daemon-log <daemon.log|none>] [--relax-gate <原因>] [--log <deploy.log>] [--json]
- *   node scripts/ops/deploy.mjs status --deploy <部署树> [--state <state.json>] [--json]
+ *        [--health-soak-ms 90000] [--daemon-log <daemon.log|none>] [--relax-gate <原因>] [--log <deploy.log|none>] [--json]
+ *   node scripts/ops/deploy.mjs status --deploy <部署树> [--state <state.json>] [--health-url <url>] [--log <file|none>] [--json]
  *
  * 退出码：0=成功；1=用法/配置错误；2=preflight 拒绝（部署树不干净/漂移）；3=部署步骤失败；4=健康检查失败。
  */
-import { spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 
 import { bunLockSha, installDeps } from './deploy-deps.mjs'
+import { createDeployLog, logPathOf } from './deploy-events.mjs'
 import {
   DEPLOY_GATE_DEFAULT_HEALTH_TIMEOUT_MS,
   DEPLOY_GATE_FLOOR,
@@ -51,9 +50,32 @@ import {
   validateDeployGate,
   waitForReplacedDaemon,
 } from './deploy-health.mjs'
-import { baseState, readState, rollbackDeployTree, STATE_SCHEMA, statePathOf, writeState } from './deploy-state.mjs'
+import {
+  EXIT,
+  DeployError,
+  absPath,
+  assertClean,
+  assertDeployOutsideRepo,
+  checkoutCommit,
+  dirtyEntries,
+  ensureCommitAvailable,
+  ensureDeployRepo,
+  headInfo,
+  isGitWorkTree,
+  nowIso,
+  parseArgs,
+  requireEntryPoints,
+  requireOpt,
+  resolveCommit,
+  restartGuardian,
+  runCmd,
+  sha256File,
+  verifyDeployTree,
+} from './deploy-runtime.mjs'
+import { baseState, readState, rollbackDeployTree, statePathOf, writeState } from './deploy-state.mjs'
+import { createInspectCommands } from './deploy-status.mjs'
 
-export const EXIT = Object.freeze({ ok: 0, usage: 1, preflight: 2, deploy: 3, health: 4 })
+export { EXIT }
 
 const USAGE = `用法：node scripts/ops/deploy.mjs <check|deploy|status|help> [选项]
 
@@ -81,8 +103,14 @@ const USAGE = `用法：node scripts/ops/deploy.mjs <check|deploy|status|help> [
   --daemon-log <file|none>   部署窗口内扫写者围栏失效行（STALL/writer-fence-*）；缺省 ~/Library/Logs/studio-next/daemon.log
                              （不存在=unchecked 如实报）；none=关闭
   --relax-gate <原因>        演练/测试放宽下限（原因落盘 state/日志；生产禁用）
-  --log <file>               追加结构化部署日志（JSON lines）
-  --json                     stdout 输出 JSON 摘要
+  --log <file|none>          追加结构化部署日志（JSON lines）；缺省 <部署树>.deploy.log（与 .deploy-state.json 同级；
+                             默认开启）；none=关闭；显式路径兼容（旧 ~/Library/Logs/.../deploy.log 不迁移/不回填）
+  --json                     stdout 输出 JSON 摘要（含 log:{path,error}）
+
+状态（读取入口；只读观测，不写 state）：
+  --log <file|none>          要读取的部署日志路径（缺省 <部署树>.deploy.log）
+  --health-url <url>         实时 healthz（缺省取 state.healthUrl 或 http://127.0.0.1:8788/healthz）
+  --json                     stdout 输出 JSON（含 log:{path,lastEvent} 与 live:{healthUrl,pid,pidStale}）
 
 示例（路径全部由调用方给出；仓内不写主机绝对路径）：
   # 首次准备（部署窗口、一次性）：clone 独立部署树并显式 checkout 到已验证 commit
@@ -101,18 +129,6 @@ const USAGE = `用法：node scripts/ops/deploy.mjs <check|deploy|status|help> [
     --deploy <部署树路径> --ref <上一 commit sha>
 `
 
-class DeployError extends Error {
-  constructor(code, message) {
-    super(message)
-    this.name = 'DeployError'
-    this.code = code
-  }
-}
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-const nowIso = () => new Date().toISOString()
-const sha256File = (file) => createHash('sha256').update(readFileSync(file)).digest('hex')
-
 /** 缺省 daemon 日志（guardian 把子进程 stdout/stderr 追加到 <logDir>/daemon.log）；不存在 → undefined（如实 unchecked） */
 function defaultDaemonLog() {
   const home = process.env.HOME
@@ -121,279 +137,12 @@ function defaultDaemonLog() {
   return existsSync(file) ? file : undefined
 }
 
-function parseArgs(argv) {
-  const command = argv[0]
-  const opts = {}
-  for (let i = 1; i < argv.length; i += 1) {
-    const token = argv[i]
-    if (!token.startsWith('--')) throw new DeployError(EXIT.usage, `未知参数：${token}`)
-    const eq = token.indexOf('=')
-    const key = eq === -1 ? token.slice(2) : token.slice(2, eq)
-    if (eq !== -1) {
-      opts[key] = token.slice(eq + 1)
-      continue
-    }
-    if (key === 'json' || key === 'skip-install' || key === 'skip-restart') {
-      opts[key] = true
-      continue
-    }
-    const value = argv[i + 1]
-    if (value === undefined || value.startsWith('--')) throw new DeployError(EXIT.usage, `参数缺值：--${key}`)
-    opts[key] = value
-    i += 1
-  }
-  return { command, opts }
-}
-
-function requireOpt(opts, key) {
-  const value = opts[key]
-  if (typeof value !== 'string' || value === '') throw new DeployError(EXIT.usage, `缺少必填参数 --${key}`)
-  return value
-}
-
-function absPath(value, what) {
-  const resolved = path.resolve(value)
-  if (what !== undefined && !existsSync(resolved)) throw new DeployError(EXIT.usage, `${what} 不存在：${resolved}`)
-  return resolved
-}
-
-function runCmd(argv, { cwd, timeoutMs = 600_000, env } = {}) {
-  const result = spawnSync(argv[0], argv.slice(1), {
-    cwd,
-    timeout: timeoutMs,
-    encoding: 'utf8',
-    env: { ...process.env, ...(env ?? {}) },
-  })
-  if (result.error !== undefined) {
-    throw new DeployError(EXIT.deploy, `命令启动失败（${argv[0]}）：${result.error.message}`)
-  }
-  return {
-    status: result.status,
-    stdout: result.stdout ?? '',
-    stderr: result.stderr ?? '',
-    output: `${result.stdout ?? ''}${result.stderr ?? ''}`.trim(),
-  }
-}
-
-function git(dir, args, opts) {
-  return runCmd(['git', '-C', dir, ...args], opts)
-}
-
-function gitOut(dir, args, opts) {
-  const result = git(dir, args, opts)
-  if (result.status !== 0) {
-    throw new DeployError(EXIT.deploy, `git ${args.join(' ')} 失败（cwd=${dir}）：${result.output}`)
-  }
-  return result.stdout.trim()
-}
-
-function isGitWorkTree(dir) {
-  if (!existsSync(dir)) return false
-  const result = git(dir, ['rev-parse', '--is-inside-work-tree'])
-  return result.status === 0 && result.stdout.trim() === 'true'
-}
-
-function headInfo(dir) {
-  return {
-    commit: gitOut(dir, ['rev-parse', 'HEAD']),
-    tree: gitOut(dir, ['rev-parse', 'HEAD^{tree}']),
-  }
-}
-
-function dirtyEntries(dir) {
-  const result = git(dir, ['status', '--porcelain=v1', '--untracked-files=normal'])
-  if (result.status !== 0) throw new DeployError(EXIT.deploy, `读取工作树状态失败（${dir}）：${result.output}`)
-  return result.stdout.split('\n').map((line) => line.trimEnd()).filter(Boolean)
-}
-
-function assertClean(dir, what) {
-  const dirty = dirtyEntries(dir)
-  if (dirty.length > 0) {
-    throw new DeployError(
-      EXIT.preflight,
-      `${what}不干净（${dirty.length} 项未提交/未跟踪改动）——拒绝运行未提交代码：\n${dirty.slice(0, 10).join('\n')}`,
-    )
-  }
-}
-
-function assertDeployOutsideRepo(repo, deploy) {
-  if (repo === deploy) throw new DeployError(EXIT.usage, '部署树不能等于主仓（部署树必须是独立检出）')
-  const rel = path.relative(repo, deploy)
-  const inside = rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
-  if (inside) throw new DeployError(EXIT.usage, `部署树必须在主仓之外：repo=${repo} deploy=${deploy}`)
-}
-
-function ensureDeployRepo(deploy) {
-  if (!existsSync(deploy)) {
-    throw new DeployError(
-      EXIT.usage,
-      `部署树不存在：${deploy}\n首次准备：git clone --no-checkout <主仓> ${deploy} 然后 checkout 到已验证 commit`,
-    )
-  }
-  if (!isGitWorkTree(deploy)) {
-    throw new DeployError(EXIT.usage, `部署树不是 git 工作树（需要 clone/worktree）：${deploy}`)
-  }
-}
-
-function resolveCommit(repo, ref) {
-  const result = git(repo, ['rev-parse', '--verify', `${ref}^{commit}`])
-  if (result.status !== 0) {
-    throw new DeployError(EXIT.usage, `目标不是主仓中的 commit：${ref}\n${result.output}`)
-  }
-  return result.stdout.trim()
-}
-
-function ensureCommitAvailable(repo, deploy, commit) {
-  if (git(deploy, ['cat-file', '-e', `${commit}^{commit}`]).status === 0) return 'present'
-  const fetched = git(deploy, ['fetch', '--no-tags', repo, commit])
-  if (fetched.status === 0 && git(deploy, ['cat-file', '-e', `${commit}^{commit}`]).status === 0) return 'fetched'
-  throw new DeployError(
-    EXIT.deploy,
-    `部署树缺少目标 commit（${commit}）且 fetch 失败——请先在部署树 checkout 到该 commit 或修复 remote：\n${fetched.output}`,
-  )
-}
-
-function checkoutCommit(deploy, commit) {
-  const result = git(deploy, ['-c', 'advice.detachedHead=false', 'checkout', '--detach', commit, '--'])
-  if (result.status !== 0) {
-    throw new DeployError(EXIT.deploy, `部署树 checkout 失败（${commit}）：\n${result.output}`)
-  }
-}
-
-function verifyDeployTree(repo, deploy, commit) {
-  const expectedTree = gitOut(repo, ['rev-parse', `${commit}^{tree}`])
-  const head = headInfo(deploy)
-  if (head.commit !== commit) {
-    throw new DeployError(EXIT.deploy, `部署树 HEAD 不符：期望 ${commit}，实际 ${head.commit}`)
-  }
-  if (head.tree !== expectedTree) {
-    throw new DeployError(EXIT.deploy, `部署树 tree digest 不符：主仓 ${expectedTree}，部署树 ${head.tree}`)
-  }
-  return head
-}
-
-function guiDomain() {
-  const uid = typeof process.getuid === 'function' ? process.getuid() : 0
-  return `gui/${uid}`
-}
-
-function restartGuardian(label, opts) {
-  if (opts['skip-restart'] === true) return { restarted: false, skipped: true }
-  const target = `${guiDomain()}/${label}`
-  const result = runCmd(['launchctl', 'kickstart', '-k', target], { timeoutMs: 60_000 })
-  if (result.status !== 0) {
-    throw new DeployError(EXIT.deploy, `launchctl kickstart 失败（${target}）：\n${result.output}`)
-  }
-  return { restarted: true, target }
-}
-
-function appendDeployLog(logPath, entry) {
-  if (typeof logPath !== 'string' || logPath === '') return
-  try {
-    mkdirSync(path.dirname(logPath), { recursive: true })
-    appendFileSync(logPath, `${JSON.stringify({ ts: nowIso(), ...entry })}\n`, 'utf8')
-  } catch {
-    /* 日志失败不炸部署（部署结果以 stdout/state 为准） */
-  }
-}
-
 function emit(opts, payload, humanLines) {
   if (opts.json === true) {
     process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
     return
   }
   for (const line of humanLines) process.stdout.write(`${line}\n`)
-}
-
-function requireEntryPoints(deploy) {
-  const entries = ['apps/boot/src/main.ts', 'apps/daemon/src/index.ts', 'scripts/guardian.mjs', 'package.json']
-  const missing = entries.filter((entry) => !existsSync(path.join(deploy, entry)))
-  if (missing.length > 0) {
-    throw new DeployError(EXIT.preflight, `部署树缺少入口文件：${missing.join(', ')}`)
-  }
-}
-
-function cmdCheck(opts) {
-  const deploy = absPath(requireOpt(opts, 'deploy'), '部署树')
-  const statePath = statePathOf(opts, deploy)
-  ensureDeployRepo(deploy)
-  const state = readState(statePath)
-  if (state === null) {
-    throw new DeployError(EXIT.preflight, `部署状态文件缺失（${statePath}）——未经部署脚本记录的树不允许启动`)
-  }
-  if (state.schema !== STATE_SCHEMA) {
-    throw new DeployError(EXIT.preflight, `部署状态文件 schema 不符（期望 ${STATE_SCHEMA}）`)
-  }
-  if (typeof state.deployDir === 'string' && path.resolve(state.deployDir) !== deploy) {
-    throw new DeployError(EXIT.preflight, `状态文件属于另一部署树：${state.deployDir} != ${deploy}`)
-  }
-  assertClean(deploy, '部署树')
-  const head = headInfo(deploy)
-  if (head.commit !== state.targetCommit) {
-    throw new DeployError(EXIT.preflight, `部署树 HEAD 漂移：HEAD=${head.commit} 已验证 commit=${String(state.targetCommit)}`)
-  }
-  if (head.tree !== state.tree) {
-    throw new DeployError(EXIT.preflight, `部署树 tree digest 漂移：实际=${head.tree} 已验证=${String(state.tree)}`)
-  }
-  requireEntryPoints(deploy)
-  if (state.depsInstalled === true && !existsSync(path.join(deploy, 'node_modules'))) {
-    throw new DeployError(EXIT.preflight, '部署树 node_modules 缺失（state 记录已安装依赖）')
-  }
-  const payload = {
-    ok: true,
-    command: 'check',
-    checkedAt: nowIso(),
-    deployDir: deploy,
-    statePath,
-    commit: head.commit,
-    tree: head.tree,
-    depsInstalled: state.depsInstalled === true,
-    deployedAt: state.deployedAt ?? null,
-  }
-  emit(opts, payload, [
-    `[deploy:check] OK  deploy=${deploy}`,
-    `  commit=${payload.commit}`,
-    `  tree=${payload.tree}`,
-    `  state=${statePath}`,
-  ])
-  return EXIT.ok
-}
-
-function cmdStatus(opts) {
-  const deploy = absPath(requireOpt(opts, 'deploy'), '部署树')
-  const statePath = statePathOf(opts, deploy)
-  const state = readState(statePath)
-  let head = null
-  let dirty = null
-  let isRepo = false
-  try {
-    isRepo = isGitWorkTree(deploy)
-    if (isRepo) {
-      head = headInfo(deploy)
-      dirty = dirtyEntries(deploy).length
-    }
-  } catch (err) {
-    dirty = `不可读（${err instanceof Error ? err.message : String(err)}）`
-  }
-  const payload = {
-    command: 'status',
-    checkedAt: nowIso(),
-    deployDir: deploy,
-    exists: existsSync(deploy),
-    isGitWorkTree: isRepo,
-    head,
-    dirtyEntries: dirty,
-    statePath,
-    state,
-    drifted:
-      state !== null && head !== null ? head.commit !== state.targetCommit || head.tree !== state.tree : null,
-  }
-  emit(opts, payload, [
-    `[deploy:status] deploy=${deploy}`,
-    `  isGitWorkTree=${String(isRepo)} head=${head === null ? 'n/a' : head.commit}`,
-    `  dirty=${String(dirty)} state=${state === null ? '缺失' : `commit=${String(state.targetCommit)}`}`,
-  ])
-  return EXIT.ok
 }
 
 /** 787：读取多 label 目标（JSON 数组或 {label: healthUrl} 映射；fail-closed 校验） */
@@ -441,9 +190,32 @@ async function probeLabelPreviousPids(targets) {
 }
 
 async function cmdDeploy(opts) {
-  const repo = absPath(requireOpt(opts, 'repo'), '主仓')
   const deploy = absPath(requireOpt(opts, 'deploy'), '部署树')
-  const ref = requireOpt(opts, 'ref')
+  const log = createDeployLog(logPathOf(opts, deploy))
+  const run = { stage: 'preflight', targetCommit: null, previousCommit: null, rollback: { ok: false, commit: null }, terminal: false }
+  try {
+    const repo = absPath(requireOpt(opts, 'repo'), '主仓')
+    const ref = requireOpt(opts, 'ref')
+    return await deployOnce(opts, { repo, deploy, ref }, log, run)
+  } catch (err) {
+    if (!run.terminal) {
+      const code = err instanceof DeployError ? err.code : typeof err?.code === 'number' ? err.code : EXIT.deploy
+      log.append({
+        event: 'deploy-failed',
+        code,
+        stage: run.stage,
+        targetCommit: run.targetCommit,
+        previousCommit: run.previousCommit,
+        rollback: run.rollback,
+      })
+      run.terminal = true
+    }
+    if (err !== null && typeof err === 'object') err.deployLog = log.info()
+    throw err
+  }
+}
+
+async function deployOnce(opts, { repo, deploy, ref }, log, run) {
   const label = typeof opts.label === 'string' && opts.label !== '' ? opts.label : 'io.studionext.daemon'
   const healthUrl = typeof opts['health-url'] === 'string' && opts['health-url'] !== '' ? opts['health-url'] : 'http://127.0.0.1:8788/healthz'
   const labelTargets = loadLabelTargets(opts) // null=单 label 兼容路径
@@ -470,7 +242,6 @@ async function cmdDeploy(opts) {
   const daemonLog = daemonLogOpt === undefined ? defaultDaemonLog() : daemonLogOpt === 'none' ? undefined : daemonLogOpt
   const gate = { healthTimeoutMs, soakMs: healthSoakMs, ...(relaxGate !== undefined ? { relaxedReason: relaxGate } : {}) }
   const statePath = statePathOf(opts, deploy)
-  const logPath = typeof opts.log === 'string' ? opts.log : ''
   const startedAt = nowIso()
 
   if (!existsSync(repo) || !isGitWorkTree(repo)) throw new DeployError(EXIT.usage, `主仓不是 git 工作树：${repo}`)
@@ -478,6 +249,8 @@ async function cmdDeploy(opts) {
   ensureDeployRepo(deploy)
   const previousState = readState(statePath)
   const previousHead = headInfo(deploy)
+  run.previousCommit = previousHead.commit
+  run.targetCommit = resolveCommit(repo, ref)
   // 部署树与 state 必须一致（717 事故：失败部署会留下「tree=新 commit / state=旧 commit」漂移，
   // guardian preflight 随即 fail-closed 死循环 → daemon 停摆；本检查在动手前列出恢复指令）
   if (previousState !== null && previousState.targetCommit !== previousHead.commit) {
@@ -487,21 +260,26 @@ async function cmdDeploy(opts) {
         `恢复：git -C ${deploy} checkout --detach ${String(previousState.targetCommit)} 使树回到 state 记录，或手工修正 state 后再跑 deploy`,
     )
   }
-  const targetCommit = resolveCommit(repo, ref)
-  appendDeployLog(logPath, { event: 'deploy-start', repo, deploy, ref, targetCommit, startedAt, previousCommit: previousHead.commit })
+  const targetCommit = run.targetCommit
+  log.append({ event: 'deploy-start', repo, deploy, ref, targetCommit, startedAt, previousCommit: previousHead.commit })
 
   // ① 部署树必须干净（fail-closed：不覆盖未提交改动）
+  run.stage = 'clean'
   assertClean(deploy, '部署树')
+  run.stage = 'preflight'
 
   // ② 目标 commit 可见 + checkout；③ 树 digest 校验
   const commitSource = ensureCommitAvailable(repo, deploy, targetCommit)
   checkoutCommit(deploy, targetCommit)
   const verified = verifyDeployTree(repo, deploy, targetCommit)
+  run.stage = 'clean'
   assertClean(deploy, '部署树（checkout 后）')
+  run.stage = 'preflight'
   requireEntryPoints(deploy)
-  appendDeployLog(logPath, { event: 'tree-verified', commit: verified.commit, tree: verified.tree })
+  log.append({ event: 'tree-verified', commit: verified.commit, tree: verified.tree })
 
   // ④ 依赖（失败即回滚部署树到上一 commit；state 未动——保持「树=state」一致）
+  run.stage = 'deps'
   let deps
   try {
     deps = installDeps({
@@ -515,7 +293,8 @@ async function cmdDeploy(opts) {
       },
     })
   } catch (err) {
-    rollbackDeployTree({ repo, deploy, previousState, previousHead, inTree: checkoutCommit, verify: verifyDeployTree, clean: assertClean, entryCheck: requireEntryPoints })
+    const rollback = rollbackDeployTree({ repo, deploy, previousState, previousHead, inTree: checkoutCommit, verify: verifyDeployTree, clean: assertClean, entryCheck: requireEntryPoints })
+    run.rollback = { ok: rollback.ok, commit: rollback.commit }
     throw err
   }
 
@@ -557,12 +336,13 @@ async function cmdDeploy(opts) {
       : { ok: false, pending: true, previousPid: previousHealthPid },
   })
   writeState(statePath, deployingState)
-  appendDeployLog(logPath, { event: 'state-deploying', ...deployingState })
+  log.append({ event: 'state-deploying', ...deployingState })
 
   // ⑦ 重启守护核（launchd kickstart -k → guardian 重启；此时 preflight 读到的 state 已是新值）
   //    787 多 label：逐 label kickstart + 逐 health（pid≠各 label 部署前 pid），任一失败=回滚树/state。
   // 重启前记 daemon 日志偏移：只扫本次部署窗口内新增的行（历史 STALL 行不误判）
   const daemonLogOffsetBytes = daemonLog !== undefined ? logFileBytes(daemonLog) : 0
+  run.stage = 'restart'
   let restart
   if (multilabel) {
     const restarts = []
@@ -572,6 +352,7 @@ async function cmdDeploy(opts) {
       }
     } catch (err) {
       const rollback = rollbackDeployTree({ repo, deploy, previousState, previousHead, inTree: checkoutCommit, verify: verifyDeployTree, clean: assertClean, entryCheck: requireEntryPoints })
+      run.rollback = { ok: rollback.ok, commit: rollback.commit }
       if (rollback.ok && previousState !== null) writeState(statePath, previousState)
       throw new DeployError(
         EXIT.deploy,
@@ -588,6 +369,7 @@ async function cmdDeploy(opts) {
   //    连续健康满 healthSoakMs（另计；缺省 ≥90s / ≥2 续期周期，task-174 门禁：防首探 200 后在续期窗自杀假成功）；
   //    再扫 daemon 日志窗口内新增行：写者围栏失效（STALL/writer-fence-*）= 部署失败（task-177 门禁），
   //    writer-lease-held 过渡态只记不判（guardian 退避自愈，717 口径）。
+  run.stage = 'health'
   let health = { replaced: false, skipped: true, reason: '--skip-restart' }
   let fenceLog = 'unchecked'
   if (multilabel) {
@@ -634,12 +416,16 @@ async function cmdDeploy(opts) {
         )
       }
     }
-    appendDeployLog(logPath, {
+    run.rollback = { ok: rollback.ok, commit: rollback.commit }
+    log.append({
       event: 'health-failed-rollback',
+      targetCommit: verified.commit,
+      previousCommit: previousHead.commit,
       summary: multilabel ? JSON.stringify(health.labels ?? {}) : summarizeHealthWait(health),
       fenceLog: fenceLog === 'unchecked' ? 'unchecked' : { ...fenceLogSummary, hits: fenceLog.hits },
       rollback,
     })
+    run.terminal = true
     const head = fenceBroken
       ? `部署已切换且新 daemon 已通过健康等待，但 daemon 日志在部署窗口内出现写者围栏失效行（task-177 门禁，fail-closed）：\n  ${fenceLog.hits.join('\n  ')}\n`
       : `部署已切换但 ${String(healthTimeoutMs)}ms 内未等到「healthz 200∧ok=true∧pid≠部署前 pid」的新 daemon：\n  ${multilabel ? `labels=${JSON.stringify(health.labels ?? {})}` : summarizeHealthWait(health)}\n` +
@@ -662,7 +448,7 @@ async function cmdDeploy(opts) {
     restart,
     health:
       restart.restarted !== true
-        ? { ok: false, skipped: true }
+        ? { ok: false, skipped: true, pid: null, previousPid: null, waitedMs: null, totalMs: null, soakMs: null, probes: null }
         : multilabel
           ? { ok: true, labels: health.labels, deployedCommit: verified.commit }
           : {
@@ -679,7 +465,8 @@ async function cmdDeploy(opts) {
             },
   })
   writeState(statePath, state)
-  appendDeployLog(logPath, { event: 'deploy-done', ...state })
+  log.append({ event: 'deploy-done', ...state })
+  run.terminal = true
   const payload = {
     command: 'deploy',
     ok: true,
@@ -691,7 +478,8 @@ async function cmdDeploy(opts) {
     deps,
     restart,
     health: state.health,
-    logPath: logPath === '' ? null : logPath,
+    logPath: log.path,
+    log: log.info(),
   }
   emit(opts, payload, [
     `[deploy] OK  ${deploy}`,
@@ -704,6 +492,21 @@ async function cmdDeploy(opts) {
   ])
   return EXIT.ok
 }
+
+const { cmdCheck, cmdStatus } = createInspectCommands({
+  DeployError,
+  EXIT,
+  absPath,
+  requireOpt,
+  ensureDeployRepo,
+  assertClean,
+  headInfo,
+  isGitWorkTree,
+  dirtyEntries,
+  requireEntryPoints,
+  emit,
+  nowIso,
+})
 
 export async function main(argv) {
   let parsed
@@ -721,13 +524,14 @@ export async function main(argv) {
   try {
     if (command === 'check') return cmdCheck(opts)
     if (command === 'deploy') return await cmdDeploy(opts)
-    if (command === 'status') return cmdStatus(opts)
+    if (command === 'status') return await cmdStatus(opts)
     throw new DeployError(EXIT.usage, `未知子命令：${command}`)
   } catch (err) {
     const code = err instanceof DeployError ? err.code : typeof err?.code === 'number' ? err.code : EXIT.deploy
     const message = err instanceof Error ? err.message : String(err)
     if (opts.json === true) {
-      process.stdout.write(`${JSON.stringify({ ok: false, command, code, error: message }, null, 2)}\n`)
+      const payload = { ok: false, command, code, error: message, ...(err?.deployLog !== undefined ? { log: err.deployLog } : {}) }
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
     }
     process.stderr.write(`[deploy:${command ?? '?'}] 失败（exit ${String(code)}）：${message}\n`)
     return code

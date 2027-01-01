@@ -80,6 +80,8 @@ node scripts/ops/release.mjs status --repo <repo> --deploy <deploy-tree> --json
 - tag：本地 annotated tag `git tag -a <version> -m "release ..."`；**默认不 push**，execute 输出 push 命令；
   `--push` 显式才推（已推送 tag 的重发需制作人批，禁止 force push）。
 - 部署事实仍以 `deploy.mjs` 的 state（`<deploy>.deploy-state.json`）为准；本工具不复制/不改写 state。
+- `execute`/`rollback` 调 `deploy.mjs deploy` 不传 `--log`，走默认事件流 `<deploy>.deploy.log`（与 state 同级）；
+  读取入口用 `deploy.mjs status --deploy <deploy> --json` 的 `log.lastEvent` / `live`。
 
 ## 六、回退
 

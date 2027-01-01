@@ -102,6 +102,18 @@ node <主仓>/scripts/ops/deploy.mjs deploy --repo <主仓> --deploy <部署树>
 **施工期主工作区可脏**：builder 未提交改动不会进入部署树，daemon 也不会加载它；
 `deploy.mjs check`（guardian preflight）只校验部署树干净 + HEAD/`tree` 与 state 一致。
 
+### 部署留痕（LOCAL-2406 方案 A；默认开启）
+
+- 部署事件流缺省写 **`<部署树>.deploy.log`**（与 `<部署树>.deploy-state.json` 同级、部署树外）；
+  以上部署/回滚示例不传 `--log` 即走默认。`--log none` 显式关闭；显式 `--log <path>` 兼容。
+- 旧 `~/Library/Logs/studio-next/deploy.log` 保留为只读历史，不自动迁移/不回填；新文件首行写
+  `channel-reopened` 声明。
+- 每次部署恰 1 行终态：`deploy-done`（成功，全量镜像 state 的 deployedAt/targetCommit/health.pid 等）／
+  `health-failed-rollback`（健康失败已回滚）／`deploy-failed`（被拒/步骤失败）；日志写失败不改部署结果，
+  stderr 明示且 `--json` payload 带 `log:{path,error}`。
+- 读取入口：`deploy.mjs status --deploy <部署树> --json` 返回 `log:{path,lastEvent}` 与
+  `live:{healthUrl,pid,pidStale}`（pid 陈旧只观测不写 state）。详见 `docs/quality/deploy-dual-channel.md`。
+
 ## 4. 演练（部署窗口内完成并留痕）
 
 1. **kill -9 自动恢复**：`kill -9 $(cat ~/Library/Logs/studio-next/daemon.pid)` →

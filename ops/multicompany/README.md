@@ -97,6 +97,8 @@ node scripts/ops/deploy.mjs deploy --repo <REPO> --deploy <DEPLOY> --ref <COMMIT
 ```
 - 行为：一次树切换 → **逐 label** `launchctl kickstart -k` → 逐 healthz（pid≠该 label 部署前 pid）→ 任一失败回滚树/state；
 - 不带 `--labels-file` 时与 719 release CLI 完全兼容（单 label 路径不变）。
+- 留痕：省略 `--log` 默认写 `<DEPLOY>.deploy.log`（与 `<DEPLOY>.deploy-state.json` 同级）；`--log none` 才关闭；
+  读取入口 `deploy.mjs status --deploy <DEPLOY> --json`（`log.lastEvent` / `live.pidStale`）。
 
 ### 4) overview 单实例 + 鉴权边界（P0-4）
 - overview CLI 自带 **单实例锁**（`<logDir>/overview.<port>.lock`；死 pid 自动清）；第二实例启动即拒；
