@@ -319,3 +319,7 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 根因修复部署：23:37 零在途 deploy `5ecc588c`（pid 70518，health 53s）；首启 `harvest-recon` 全量预热 19.68s，随后增量 3ms；`harvest.recon.index.snapshot` 写入（约 2.36MB）；health/loop-lag 正常；tag `stable-2027-01-01`=`5ecc588c`（回滚 `stable-2026-12-29`=`73aebd6a`）；独立复验通过（带残留，见 review）。
 - 2552（Lead 指令提案，L3 自动建单 22:58→release→A dispatch 23:05，PLN-1/dsh-high）23:34 已交付：plan §四含 **PROP-20270102-01（ops/docs/low，PLN 日报告固定节落档）** 与 **PROP-20270102-02（feature/observability/low，FEAT-001 自由化闭环看板候选；不自动/六步/独立 spike/制作人过审声明）**；L0 回放 found=2/parsed=2；独立 verifier：**A1-A3 满足，A4 待 01-02 09:00 报告固定节，verdict need-evidence**；不 CLOSE；01-02 报告后补验。
 - 01-01 22:46–22:53 同族重启（修复部署前）已并入事故；修复后当前稳定；auto-opt 已恢复 **01-02 09:35**（prompt 已更新：feature 不自动/不建实现单，第二张仅 ops；出 fence 再停）；2406 need-evidence、2296 return 待办；未用 agy。
+
+## 2027-01-01 23:51 快照重启实证：171ms 增量恢复（不再全量）；auto 01-02 恢复
+- 受控重启 `84eb0e2f`/pid 73453（health 55.7s）：`harvest-recon 索引快照恢复（预热） newEvents=8 耗时=171ms（增量追平）`；对照首启 19,680ms/事故 1,703,730ms；snapshot 2,355,877B 保留；health ok/lastStall None。根因修复生产重启路径实证生效。
+- 2552 need-evidence（A1-A3 满足；A4 待 01-02 09:00 固定节）；auto 01-02 09:35 起恢复每日 1-2（feature 不自动/不建实现单；第二张仅 ops）；2406 need-evidence/2296 return 仍 HOLD；1899/2058/2118/2122 已 CLOSE；未用 agy。
