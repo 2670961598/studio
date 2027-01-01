@@ -1,0 +1,95 @@
+{
+  "schema_version": "proposal-review-v1",
+  "date": "2027-01-02",
+  "mode": "observe",
+  "observe": true,
+  "reviewer": "PR-1",
+  "proposalAutoCreate": false,
+  "killSwitch": false,
+  "counts": {
+    "total": 1,
+    "adopt": 1,
+    "pending-info": 0,
+    "reject": 0,
+    "skipped": 0
+  },
+  "items": [
+    {
+      "proposal_id": "PROP-20270102-03",
+      "source_role": "unknown",
+      "title": "2296 新范围返工：崩溃环 #23 零复发只读核收（放弃不可达原 A1 键/12-27..28 历史槽）",
+      "priority": "P2",
+      "risk_level": "low",
+      "risk_level_source": "review",
+      "domain": "readonly-ops",
+      "proposal_kind": "ops",
+      "source_report": "company/reports/proposals/2296-rework-2027-01-02.md",
+      "dedupe_key": "fde818c0e34c2e520bbcbf9eef2f27da33b0385967db709d2878d9498577e49e",
+      "status": "collected",
+      "source_status": "pending-info",
+      "verdict": "adopt",
+      "total_score": 10,
+      "scores": {
+        "mission": {
+          "score": 2,
+          "reason": "#23 崩溃环是当前可用性观察债；2296 独立验收 return 后以只读零复发核收收口、不伪造 pass，直击当前 #23 观察债闭环与可用性主线。"
+        },
+        "acceptance": {
+          "score": 2,
+          "reason": "补全 A1–A4：alerts.jsonl 尾条与 12-25..01-02 区间 brake 计数复算、12-28/12-30 fence/guardian 重启事故区分、2296 return 记录与控制面落键建议、只读/12-30 复核/移交，均可只读实测并留路径行号读时刻。"
+        },
+        "value_cost": {
+          "score": 2,
+          "reason": "仅只读查询 alerts/日志/报告并产出核收件，近零成本、<$0.05，关闭 #23 观察债并留下 2296 return 根因与后续控制面落键依据。"
+        },
+        "duplication": {
+          "score": 1,
+          "reason": "承 12-27 adopt（PROP-20261227-01）/LOCAL-2296 的原 #23 观察义务，本件是 return 后的新范围收敛而非另起炉灶；增量仅只读核收、事故区分与落键建议，应并入 #23 观察线不重复建单。"
+        },
+        "dependency": {
+          "score": 1,
+          "reason": "无审批/配置备份阻塞，可立即只读执行；观察键落键属控制面另案、不在本单写键，A3 建议与 12-30 复核结论为移交前置。"
+        },
+        "contract_security": {
+          "score": 2,
+          "reason": "纯只读 alerts/日志/报告核收，不改生产/代码/配置、不写 daemon_kv 键、不自动建单、不触契约/权限/凭据/部署面；2296 保持 return 不记 pass。"
+        }
+      },
+      "acceptance_criteria": [
+        {
+          "id": "A1",
+          "check": "只读核收证据：alerts.jsonl 尾条 #23 crash-loop-brake 告警时刻为 2026-12-24T10:43:27.312Z，12-25..2027-01-02 区间 crash-loop-brake 新增计数=0；逐项给出读时刻、文件相对路径/行号/只读命令，独立复算（末条/行数/窗内计数/零样本跨度）与之一致",
+          "evidence": "核收件 REPORT/plan 相对路径＋行号＋读时刻＋alerts.jsonl 尾条行号与总行数＋区间 brake 计数=0 的只读命令输出＋独立复算输出（与尾条 ts/计数逐项一致）"
+        },
+        {
+          "id": "A2",
+          "check": "事故区分：12-28 fence-heartbeat 滞后/STALL(writer-fence-expired) 滚动重启与 12-30 22:21–23:08 fence 再发（含 guardian 重启、01-01 同族重启）逐一列为 fence/guardian 事故，不计入 crash-loop-brake；逐项列证据来源与计数，不混算、不伪造、不改写 counts",
+          "evidence": "核收件事故区分表/段相对路径＋行号；12-28、12-30 事故档相对路径＋行号；alerts.jsonl/guardian.jsonl/daemon 日志对 fence 重启与 crash-loop-brake 分别计数的只读命令输出（标注读时刻），显式写明不计入 brake"
+        },
+        {
+          "id": "A3",
+          "check": "2296 return 记录：写明原 A1（观察键未写）A2（12-27/28 日报槽无零样本申报）A3（12-30 复核/降级未落盘）未达原因与 A4 满足；不将 2296 记 pass（保持 return/ACCEPTANCE_HOLD）；给出观察键 debt.crashloop.last_zero_run 的控制面落键建议（另案，本单不写键）",
+          "evidence": "核收件 return 记录段相对路径＋行号（对照 verify-2026-12-30-2296.md 与 A1/A2/A3 判据）；2296 状态只读查询或记录显示仍 return 未记 pass；落键建议段相对路径＋行号并注明另案，daemon_kv 查询该键 0 行的只读输出"
+        },
+        {
+          "id": "A4",
+          "check": "只读/不改生产代码/不自动建单；12-30 复核与零回归结论落盘（窗内 brake=0＋末条保持＋旁证）；移交债表/后续观察；不 feature/合并/部署",
+          "evidence": "变更清单仅含工位 REPORT/plan（及核收证据），无生产代码/配置/daemon_kv/平台/台账改动与建单记录；12-30 复核记录相对路径＋行号＋读时刻＋窗内 brake=0 查询输出；移交债表/后续观察行号"
+        }
+      ],
+      "acceptance_suggestion": "",
+      "rationale": "2296 独立验收 return 后，本件为 #23 崩溃环观察债的可完成新范围只读核收：以 alerts/日志复算零复发、区分 12-28/12-30 fence 与 guardian 事故、如实记录 2296 return 根因并给控制面落键建议，不写键/不改生产/不自动建单、不冒充原 A1/A2/pass；补全 A1–A4 后可测，adopt P2、domain=readonly-ops、proposal_kind=ops，与 12-27/LOCAL-2296 同线收敛不重复立项。独立评估风险 low：全程只读 alerts/日志/报告与工位核收件，零生产/代码/配置/daemon_kv/平台写，不自动建单/不自动 feature/合并/部署；2296 保持 return，控制面落键另案。",
+      "mechanical": {
+        "schema_ok": true,
+        "acceptance_complete": true,
+        "acceptance_reason": null,
+        "forced_verdict": null,
+        "forced_verdict_reason": null,
+        "risk_keyword_flags": [],
+        "source_acceptance_complete": false,
+        "source_forced_verdict_reason": "missing-acceptance-criteria"
+      }
+    }
+  ],
+  "skipped_details": []
+}
