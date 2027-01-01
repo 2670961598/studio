@@ -323,3 +323,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 ## 2027-01-01 23:51 快照重启实证：171ms 增量恢复（不再全量）；auto 01-02 恢复
 - 受控重启 `84eb0e2f`/pid 73453（health 55.7s）：`harvest-recon 索引快照恢复（预热） newEvents=8 耗时=171ms（增量追平）`；对照首启 19,680ms/事故 1,703,730ms；snapshot 2,355,877B 保留；health ok/lastStall None。根因修复生产重启路径实证生效。
 - 2552 need-evidence（A1-A3 满足；A4 待 01-02 09:00 固定节）；auto 01-02 09:35 起恢复每日 1-2（feature 不自动/不建实现单；第二张仅 ops）；2406 need-evidence/2296 return 仍 HOLD；1899/2058/2118/2122 已 CLOSE；未用 agy。
+
+## 2027-01-02 00:40 2406 A3 闭环：部署双通道对齐 → 验证 pass
+- 实现（`1fa9f35a`，review 通过）：deploy.mjs 默认 `<部署树>.deploy.log`、`--log none`、终态对齐 state、写失败可见、status 加 log/live；拆 deploy-runtime/events/status（deploy.mjs 554行）；测试 18+10。
+- 部署（新 deploy.mjs，00:32→00:35，`c24f1e06`，pid 97337 previous 73453，health 55.6s）：新 log `/Volumes/BigDisk/StudioNext-deploy.deploy.log` 首行 channel-reopened、终态 deploy-done 与 state 一致（deployedAt 等、pid 97337、ts-deployedAt=+2ms）；旧 log 未迁移/回填（156行封存）；`deploy.mjs status` drifted=false/pidStale=false；独立 verifier **A3 pass**（A1/A2/A4/A5 回归成立）→ 00:39 记录 pass → **CLOSE**。
+- 根因快照在本次部署再次实证：`harvest-recon 索引快照恢复（预热）newEvents=20 耗时=172ms`；health/loop-lag 正常；tag `stable-2027-01-02`=`c24f1e06`；auto 01-02 09:35；2552 A4 待 01-02；2296 return 待新范围；feature 02 待 feature 流程；未用 agy。
