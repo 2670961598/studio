@@ -309,3 +309,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 12-31 报告 LOCAL-2462 已交付但**无新 PROP**；12-29/30/31 连续无新提案；L3 自动 0；今日新单 0（未硬凑）；每日 1-2 未达（上游 PLN）。
 - 12-30 22:21–23:08 fence 再发（主线程停顿 27.6min、`STALL/writer-fence-expired`、多次重启）；当前 pid 75889 自 23:08 稳定 10h+；12-28 根因未闭合。
 - 处置：auto 暂停（连续无候选 + 事故再发）；2406 A3/2296 返工/PLN 提案恢复/主线程停顿排查列为待办；未用 agy。
+
+## 2027-01-01 23:05 根因修复（harvest-recon 快照）+PLN 提案恢复单 2552
+- 根因：12-30 1.7M ms harvest-recon 全量重建同窗 fence 过期（12-28 重建 31–75s 为放大）；修复 `2b6834fb`（快照/增量/90s 超时/60s 退避）独立复验 **通过**（带残留）；待零在途部署+首次快照验证；01-01 22:46–22:53 同族重启（pid 55123 当前稳定）。
+- **PLN 提案恢复**：Lead 指令提案 PROP-20270101-01（P2/low/docs/ops）→ L1 adopt → **L3 自动建单 LOCAL-2552**（22:58:06）→ 我代签 release（PLN-1）→ A DISPATCH（23:05:23；PLN-1/dsh-high running）；验收要求 01-02 计划 §四含 ≥2 个新 PROP（≥1 feature 自 FEAT-001..006、≥1 ops；不重复 12-26/27），并恢复每槽固定「今日提案」节。
+- 今日自动/人工：2552（L3 自动，1 张）；2406（12-30 人工）need-evidence；2296 return；auto-opt 暂停；根因修复部署后观察快照+心跳，再决定恢复每日 1-2。
