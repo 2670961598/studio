@@ -328,3 +328,8 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - 实现（`1fa9f35a`，review 通过）：deploy.mjs 默认 `<部署树>.deploy.log`、`--log none`、终态对齐 state、写失败可见、status 加 log/live；拆 deploy-runtime/events/status（deploy.mjs 554行）；测试 18+10。
 - 部署（新 deploy.mjs，00:32→00:35，`c24f1e06`，pid 97337 previous 73453，health 55.6s）：新 log `<部署树>.deploy.log` 首行 channel-reopened、终态 deploy-done 与 state 一致（deployedAt 等、pid 97337、ts-deployedAt=+2ms）；旧 log 未迁移/回填（156行封存）；`deploy.mjs status` drifted=false/pidStale=false；独立 verifier **A3 pass**（A1/A2/A4/A5 回归成立）→ 00:39 记录 pass → **CLOSE**。
 - 根因快照在本次部署再次实证：`harvest-recon 索引快照恢复（预热）newEvents=20 耗时=172ms`；health/loop-lag 正常；tag `stable-2027-01-02`=`c24f1e06`；auto 01-02 09:35；2552 A4 待 01-02；2296 return 待新范围；feature 02 待 feature 流程；未用 agy。
+
+## 2027-01-02 00:52 2296 新范围返工建单 2558；2406 已 CLOSE；auto 01-02 待跑
+- 2406 A3 生产实测 pass→CLOSE（00:40）；根因快照再次实证 172ms；tag stable-2027-01-02=c24f1e06。
+- 2296 新范围：Lead 指令 PROP-20270102-03（#23 零复发只读核收，放弃不可达原 A1 键/12-27..28 历史槽；不写键、不冒充原 A1/A2）→ L1 adopt/P2/low/readonly-ops → **L2 人工代签建单 LOCAL-2558**（00:46，已派发 PLN-2，dsh-high running；区别于 L3 自动）；原 2296 保持 return，不记 pass；新单交付/验收后决定 2296 waived/新单承接留痕。
+- 01-02 自动日：01-02 报告待 09:00；triage/L0 待 09:35 自动日；已预置 2552 的 2 个 PROP（ops 01 与 feature 02）；2296 rework 用独立 triage 文件不占 L3；auto schedule active 01-02 09:35；2552 A4 待 01-02；feature 02 不自动，走 feature 试点边界；未用 agy。
