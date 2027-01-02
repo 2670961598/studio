@@ -338,3 +338,10 @@ node scripts/ops/proposal-review.mjs --finalize --in /tmp/props.jsonl --review <
 - LOCAL-2558（#23 零复发只读核收；P2/low/readonly-ops；PLN-2）独立 verifier **pass**（A1-A4；alerts 尾条 12-24T10:43:27.312Z、12-25..01-02 brake=0；12-28/12-30/01-01 fence 重启不计入；2296 保持 return；不写键；只读）→ 01:53 记录 pass → **01:54:51 CLOSE**。
 - 原 LOCAL-2296：Lead/制作人代签 **waived**（非 pass；signoff=producer）：原 A1 观察键控制面另案、A2 12-27/28 历史槽不可补、A3 由 2558/12-30 复核覆盖；独立 return 与 2558 pass 证据在位；不伪造。
 - 2406 已 CLOSE；2599?；2552 need-evidence（A4 待 01-02）；auto 01-02 09:35；feature 02 待 L2/六步；未用 agy。
+
+## 2027-01-02 10:00 01-02 自动日：2552 A4 pass→CLOSE；L3 自动单 2580；feature 试点待批
+- 2552 A4 复验 pass（01-02 报告固定节+2 PROP 承接；L0 found=2/skipped=0）→ 09:39 pass→**09:39:51 CLOSE**。
+- 01-02 L1 triage：01 adopt/P2/low/docs/ops；02 adopt/P2/low/observability/feature（FEAT-001）；干跑 wouldCreate=01、feature skip。
+- L3 auto 01-02：`proposal.auto.run.2027-01-02` done；**LOCAL-2580**（PROP-20270102-01）09:41 建单→我代签 release→A 09:42:25 DISPATCH（PLN-1/dsh-high running）；feature 02 不自动、不建实现单。今日 1 张（auto）。
+- **FEAT-001 feature 试点**：六步 Step1-4 文档 + 立项确认已产出；独立复验 **needs-revision**，R1（阻断）阶段 A 早于 L4 on 须制作人书面批准；**撤回 L2 立项确认**，FEAT-001 保持 L1 adopt 候选，暂停待批（R2-R4 待修）；不伪造批准。需制作人一句话批准提前进入阶段 A，否则按原排期 L4 on 后（2027-03）。
+- 2580 运行中；2406/2296/2558/2552 已 CLOSE；2552 A4 done；auto 01-03 09:35；未用 agy。
